@@ -1,0 +1,848 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  AlertCircle,
+  Calendar,
+  Check,
+  CheckCircle2,
+  CreditCard,
+  Lock,
+  Power,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Store,
+  UserCheck,
+  X,
+} from "lucide-react";
+import {
+  subscribeAllSaasTenants,
+  subscribePlanRequests,
+  updatePlanRequestBySuperAdmin,
+  updateSaasTenantBySuperAdmin,
+} from "../lib/saasStore";
+import { formatFirestoreUserError } from "../lib/firebase";
+import { formatARS } from "../lib/storage";
+import {
+  getPlanPresetConfig,
+  isTenantExpired,
+  SUPER_ADMIN_EMAIL,
+  type PlanRequest,
+  type PlanRequestStatus,
+  type SaasModuleFlags,
+  type SaasPlanId,
+  type SaasTenant,
+} from "../types/saas";
+
+interface SuperAdminViewProps {
+  currentUserEmail: string;
+}
+
+const PLAN_LABELS: Record<SaasPlanId, string> = {
+  trial: "Prueba / Trial",
+  inicial: "Plan Inicial",
+  comercio: "Plan Comercio",
+  full: "Plan Full",
+};
+
+const MODULE_LABELS: Array<{
+  key: keyof SaasModuleFlags;
+  title: string;
+  desc: string;
+}> = [
+  {
+    key: "posSales",
+    title: "Módulo de Ventas / Caja POS",
+    desc: "Habilita Caja POS, cobros rápidos y pantalla de Ventas.",
+  },
+  {
+    key: "publicCatalog",
+    title: "Módulo de Catálogo Online",
+    desc: "Habilita publicación del catálogo público y enlace corto.",
+  },
+  {
+    key: "webOrders",
+    title: "Módulo de Pedidos Web",
+    desc: "Habilita recepción y gestión de pedidos entrantes desde el catálogo.",
+  },
+  {
+    key: "advancedReports",
+    title: "Módulo de Reportes Avanzados",
+    desc: "Habilita analíticas completas, historial de ventas, compras y exportaciones.",
+  },
+];
+
+export default function SuperAdminView({
+  currentUserEmail,
+}: SuperAdminViewProps) {
+  const isAuthorized =
+    currentUserEmail.trim().toLowerCase() === SUPER_ADMIN_EMAIL;
+
+  const [subTab, setSubTab] = useState<"tenants" | "requests">("tenants");
+  const [tenants, setTenants] = useState<SaasTenant[]>([]);
+  const [requests, setRequests] = useState<PlanRequest[]>([]);
+  const [loadingTenants, setLoadingTenants] = useState(true);
+  const [loadingRequests, setLoadingRequests] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<
+    "all" | "active" | "suspended" | "expired"
+  >("all");
+
+  const [selectedTenantUid, setSelectedTenantUid] = useState<string | null>(null);
+  const [draft, setDraft] = useState<SaasTenant | null>(null);
+  const [savingDraft, setSavingDraft] = useState(false);
+
+  useEffect(() => {
+    if (!isAuthorized) return;
+    setLoadingTenants(true);
+    setLoadingRequests(true);
+
+    const unsubTenants = subscribeAllSaasTenants(
+      (list) => {
+        setTenants(list);
+        setLoadingTenants(false);
+        setSelectedTenantUid((prev) => {
+          if (prev && list.some((t) => t.ownerUid === prev)) return prev;
+          return list[0]?.ownerUid ?? null;
+        });
+      },
+      (err) => {
+        setLoadingTenants(false);
+        setErrorMsg(
+          formatFirestoreUserError(err, "Error al cargar cuentas SaaS.")
+        );
+      }
+    );
+
+    const unsubRequests = subscribePlanRequests(
+      (list) => {
+        setRequests(list);
+        setLoadingRequests(false);
+      },
+      (err) => {
+        setLoadingRequests(false);
+        setErrorMsg(
+          formatFirestoreUserError(err, "Error al cargar solicitudes de compra.")
+        );
+      }
+    );
+
+    return () => {
+      unsubTenants();
+      unsubRequests();
+    };
+  }, [isAuthorized]);
+
+  useEffect(() => {
+    if (!selectedTenantUid) {
+      setDraft(null);
+      return;
+    }
+    const found = tenants.find((t) => t.ownerUid === selectedTenantUid) ?? null;
+    setDraft(found ? { ...found, modules: { ...found.modules } } : null);
+  }, [selectedTenantUid, tenants]);
+
+  const filteredTenants = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return tenants.filter((t) => {
+      const expired = isTenantExpired(t);
+      if (statusFilter === "active" && (t.status !== "active" || expired))
+        return false;
+      if (statusFilter === "suspended" && t.status !== "suspended") return false;
+      if (statusFilter === "expired" && !expired) return false;
+      if (!q) return true;
+      return (
+        t.ownerEmail.toLowerCase().includes(q) ||
+        t.storeName.toLowerCase().includes(q) ||
+        t.ownerUid.toLowerCase().includes(q) ||
+        t.planId.toLowerCase().includes(q)
+      );
+    });
+  }, [search, statusFilter, tenants]);
+
+  const stats = useMemo(() => {
+    const activeCount = tenants.filter(
+      (t) => t.status === "active" && !isTenantExpired(t)
+    ).length;
+    const suspendedCount = tenants.filter((t) => t.status === "suspended").length;
+    const pendingReqCount = requests.filter((r) => r.status === "pending").length;
+    return {
+      total: tenants.length,
+      activeCount,
+      suspendedCount,
+      pendingReqCount,
+    };
+  }, [requests, tenants]);
+
+  if (!isAuthorized) {
+    return (
+      <div className="bg-white border border-[#FECACA] rounded-2xl p-8 text-center max-w-lg mx-auto my-8 flex flex-col items-center gap-3">
+        <Lock className="w-8 h-8 text-[#B91C1C]" />
+        <h2 className="font-serif text-2xl font-semibold text-[#171412]">
+          Acceso restringido
+        </h2>
+        <p className="text-sm text-[#6E655F]">
+          Este panel maestro es exclusivo del Super-Administrador de la plataforma.
+        </p>
+      </div>
+    );
+  }
+
+  const handleApplyPlanPreset = (planId: SaasPlanId) => {
+    if (!draft) return;
+    const preset = getPlanPresetConfig(planId);
+    setDraft({
+      ...draft,
+      planId: preset.planId,
+      modules: { ...preset.modules },
+      limite_productos: preset.limite_productos,
+      limite_ventas_mes: preset.limite_ventas_mes,
+      limite_empleados: preset.limite_empleados,
+    });
+  };
+
+  const handleSaveDraft = async () => {
+    if (!draft || savingDraft) return;
+    setSavingDraft(true);
+    setErrorMsg(null);
+    setFeedbackMsg(null);
+    try {
+      await updateSaasTenantBySuperAdmin(draft);
+      setFeedbackMsg(
+        `Licencia de «${draft.storeName || draft.ownerEmail}» actualizada en la nube.`
+      );
+    } catch (err) {
+      setErrorMsg(
+        formatFirestoreUserError(err, "No se pudo actualizar la licencia del comercio.")
+      );
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
+  const handleRequestStatusChange = async (
+    req: PlanRequest,
+    nextStatus: PlanRequestStatus
+  ) => {
+    setErrorMsg(null);
+    setFeedbackMsg(null);
+    try {
+      await updatePlanRequestBySuperAdmin(req.id, nextStatus, req.notes);
+      setFeedbackMsg(`Solicitud de «${req.storeName}» marcada como ${nextStatus}.`);
+    } catch (err) {
+      setErrorMsg(
+        formatFirestoreUserError(err, "No se pudo actualizar la solicitud.")
+      );
+    }
+  };
+
+  const handleActivatePlanFromRequest = async (req: PlanRequest) => {
+    const matchedTenant = tenants.find(
+      (t) => t.ownerEmail.toLowerCase() === req.contactEmail.toLowerCase()
+    );
+    if (!matchedTenant) {
+      setErrorMsg(
+        `El usuario ${req.contactEmail} todavía no inició sesión con Google en CavaScan. Pedile que ingrese primero y luego aplicá el plan.`
+      );
+      return;
+    }
+    const preset = getPlanPresetConfig(req.planId);
+    const nextExpDate = new Date();
+    nextExpDate.setDate(nextExpDate.getDate() + 30);
+    const nextExpIso = nextExpDate.toISOString().slice(0, 10);
+
+    setErrorMsg(null);
+    setFeedbackMsg(null);
+    try {
+      await updateSaasTenantBySuperAdmin({
+        ...matchedTenant,
+        storeName: req.storeName || matchedTenant.storeName,
+        planId: preset.planId,
+        status: "active",
+        expiresAt: nextExpIso,
+        modules: preset.modules,
+        limite_productos: preset.limite_productos,
+        limite_ventas_mes: preset.limite_ventas_mes,
+        limite_empleados: preset.limite_empleados,
+      });
+      await updatePlanRequestBySuperAdmin(
+        req.id,
+        "activated",
+        `Plan ${req.planName} activado hasta ${nextExpIso}`
+      );
+      setSelectedTenantUid(matchedTenant.ownerUid);
+      setSubTab("tenants");
+      setFeedbackMsg(
+        `Plan ${req.planName} activado para ${matchedTenant.ownerEmail} hasta ${nextExpIso}.`
+      );
+    } catch (err) {
+      setErrorMsg(
+        formatFirestoreUserError(err, "No se pudo activar el plan en la cuenta.")
+      );
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-5">
+      {/* Header Banner */}
+      <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="w-11 h-11 rounded-xl bg-[#7A1C2E] text-white flex items-center justify-center shrink-0">
+            <ShieldCheck className="w-5 h-5" />
+          </div>
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#7A1C2E]">
+              Panel Maestro SaaS · Super-Administrador
+            </p>
+            <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#171412] leading-tight">
+              Control de Licencias, Módulos y Límites
+            </h1>
+            <p className="text-xs text-[#6E655F] mt-0.5">
+              Sesión verificada: {currentUserEmail}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 p-1 bg-[#F2EEE8] rounded-xl shrink-0">
+          <button
+            type="button"
+            onClick={() => setSubTab("tenants")}
+            className={`min-h-[40px] px-3.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              subTab === "tenants"
+                ? "bg-white text-[#171412] shadow-sm"
+                : "text-[#6E655F] hover:text-[#171412]"
+            }`}
+          >
+            Comercios ({stats.total})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab("requests")}
+            className={`min-h-[40px] px-3.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
+              subTab === "requests"
+                ? "bg-white text-[#171412] shadow-sm"
+                : "text-[#6E655F] hover:text-[#171412]"
+            }`}
+          >
+            <span>Solicitudes de Plan</span>
+            {stats.pendingReqCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-[#7A1C2E] text-white text-[10px] font-mono">
+                {stats.pendingReqCount}
+              </span>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* Metrics */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="bg-white border border-[#E6DFD5] rounded-xl p-4">
+          <p className="text-xs text-[#6E655F]">Comercios registrados</p>
+          <p className="text-2xl font-mono font-semibold tabular-nums text-[#171412] mt-1">
+            {stats.total}
+          </p>
+        </div>
+        <div className="bg-white border border-[#E6DFD5] rounded-xl p-4">
+          <p className="text-xs text-[#6E655F]">Licencias activas</p>
+          <p className="text-2xl font-mono font-semibold tabular-nums text-[#1E6B43] mt-1">
+            {stats.activeCount}
+          </p>
+        </div>
+        <div className="bg-white border border-[#E6DFD5] rounded-xl p-4">
+          <p className="text-xs text-[#6E655F]">Cuentas suspendidas</p>
+          <p className="text-2xl font-mono font-semibold tabular-nums text-[#B91C1C] mt-1">
+            {stats.suspendedCount}
+          </p>
+        </div>
+        <div className="bg-white border border-[#E6DFD5] rounded-xl p-4">
+          <p className="text-xs text-[#6E655F]">Solicitudes pendientes</p>
+          <p className="text-2xl font-mono font-semibold tabular-nums text-[#7A1C2E] mt-1">
+            {stats.pendingReqCount}
+          </p>
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-4 py-3 text-xs sm:text-sm text-[#B91C1C] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+          <button type="button" onClick={() => setErrorMsg(null)}>
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {feedbackMsg && (
+        <div className="rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] px-4 py-3 text-xs sm:text-sm text-[#065F46] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{feedbackMsg}</span>
+          </div>
+          <button type="button" onClick={() => setFeedbackMsg(null)}>
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {subTab === "tenants" ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Left Tenant List */}
+          <div className="lg:col-span-5 bg-white border border-[#E6DFD5] rounded-2xl overflow-hidden flex flex-col">
+            <div className="p-4 border-b border-[#E6DFD5] flex flex-col gap-2.5">
+              <div className="relative">
+                <Search className="w-4 h-4 text-[#6E655F] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Buscar por email, comercio o plan..."
+                  className="w-full min-h-[42px] pl-9 pr-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs sm:text-sm focus:outline-none focus:border-[#7A1C2E]"
+                />
+              </div>
+              <div className="flex items-center gap-1.5 overflow-x-auto">
+                {[
+                  { id: "all" as const, label: "Todos" },
+                  { id: "active" as const, label: "Activos" },
+                  { id: "suspended" as const, label: "Suspendidos" },
+                  { id: "expired" as const, label: "Vencidos" },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setStatusFilter(f.id)}
+                    className={`min-h-[34px] px-3 rounded-lg text-xs font-medium whitespace-nowrap ${
+                      statusFilter === f.id
+                        ? "bg-[#171412] text-white"
+                        : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#6E655F]"
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {loadingTenants ? (
+              <div className="p-6 text-center text-xs text-[#6E655F]">
+                Cargando clientes SaaS...
+              </div>
+            ) : filteredTenants.length === 0 ? (
+              <div className="p-6 text-center text-xs text-[#6E655F]">
+                No se encontraron comercios con ese filtro.
+              </div>
+            ) : (
+              <div className="divide-y divide-[#F2EEE8] max-h-[620px] overflow-y-auto">
+                {filteredTenants.map((t) => {
+                  const expired = isTenantExpired(t);
+                  const isSel = t.ownerUid === selectedTenantUid;
+                  return (
+                    <button
+                      key={t.ownerUid}
+                      type="button"
+                      onClick={() => setSelectedTenantUid(t.ownerUid)}
+                      className={`w-full text-left p-4 transition-colors flex items-start justify-between gap-3 ${
+                        isSel
+                          ? "bg-[#7A1C2E]/[0.06]"
+                          : "hover:bg-[#FAF8F5]"
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold text-[#171412] truncate">
+                          {t.storeName || "Comercio sin nombre"}
+                        </p>
+                        <p className="text-xs text-[#6E655F] truncate">
+                          {t.ownerEmail || t.ownerUid}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2 mt-1.5 text-[11px] font-mono text-[#6E655F]">
+                          <span className="font-semibold text-[#7A1C2E]">
+                            {PLAN_LABELS[t.planId]}
+                          </span>
+                          <span>· {t.limite_productos} prod</span>
+                          <span>· {t.limite_empleados} emp</span>
+                        </div>
+                      </div>
+                      <span
+                        className={`text-[11px] font-semibold px-2 py-0.5 rounded-md shrink-0 ${
+                          t.status === "suspended"
+                            ? "bg-[#FEF2F2] text-[#B91C1C]"
+                            : expired
+                              ? "bg-[#FFFBEB] text-[#B45309]"
+                              : "bg-[#ECFDF5] text-[#065F46]"
+                        }`}
+                      >
+                        {t.status === "suspended"
+                          ? "Suspendido"
+                          : expired
+                            ? "Vencido"
+                            : "Activo"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Right Granular Control Editor */}
+          <div className="lg:col-span-7 bg-white border border-[#E6DFD5] rounded-2xl p-5 sm:p-6">
+            {!draft ? (
+              <div className="py-12 text-center text-sm text-[#6E655F]">
+                Seleccioná un comercio del listado para administrar su licencia, módulos y topes.
+              </div>
+            ) : (
+              <div className="flex flex-col gap-5">
+                <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[#E6DFD5]">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <Store className="w-4 h-4 text-[#7A1C2E]" />
+                      <h2 className="font-serif text-2xl font-semibold text-[#171412] truncate">
+                        {draft.storeName || "Comercio"}
+                      </h2>
+                    </div>
+                    <p className="text-xs text-[#6E655F] mt-0.5">
+                      {draft.ownerEmail} · UID:{" "}
+                      <span className="font-mono">{draft.ownerUid}</span>
+                    </p>
+                  </div>
+
+                  {/* Active / Suspended Switch */}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        status:
+                          draft.status === "active" ? "suspended" : "active",
+                      })
+                    }
+                    className={`min-h-[42px] px-4 rounded-xl text-xs font-semibold inline-flex items-center gap-2 transition-colors ${
+                      draft.status === "active"
+                        ? "bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] hover:bg-[#D1FAE5]"
+                        : "bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] hover:bg-[#FEE2E2]"
+                    }`}
+                  >
+                    <Power className="w-4 h-4" />
+                    <span>
+                      {draft.status === "active"
+                        ? "Estado: ACTIVO (clic para suspender)"
+                        : "Estado: SUSPENDIDO (clic para activar)"}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Quick Plan Presets */}
+                <div className="flex flex-col gap-2">
+                  <label className="text-xs font-semibold text-[#171412]">
+                    Aplicar preset rápido de Plan
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {(["trial", "inicial", "comercio", "full"] as SaasPlanId[]).map(
+                      (pid) => (
+                        <button
+                          key={pid}
+                          type="button"
+                          onClick={() => handleApplyPlanPreset(pid)}
+                          className={`min-h-[40px] px-3 rounded-xl border text-xs font-semibold transition-colors ${
+                            draft.planId === pid
+                              ? "border-[#7A1C2E] bg-[#7A1C2E] text-white"
+                              : "border-[#E6DFD5] bg-[#FAF8F5] text-[#171412] hover:bg-[#F2EEE8]"
+                          }`}
+                        >
+                          {PLAN_LABELS[pid]}
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+
+                {/* Store Name + Expiration Date */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="text-xs font-semibold text-[#171412] block mb-1">
+                      Nombre comercial
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={draft.storeName}
+                      onChange={(e) =>
+                        setDraft({ ...draft, storeName: e.target.value })
+                      }
+                      className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm focus:outline-none focus:border-[#7A1C2E]"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-semibold text-[#171412] mb-1 flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Calendar className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                        Fecha de vencimiento
+                      </span>
+                      {draft.expiresAt && (
+                        <button
+                          type="button"
+                          onClick={() => setDraft({ ...draft, expiresAt: "" })}
+                          className="text-[11px] text-[#7A1C2E] hover:underline"
+                        >
+                          Sin vencimiento
+                        </button>
+                      )}
+                    </label>
+                    <input
+                      type="date"
+                      value={draft.expiresAt}
+                      onChange={(e) =>
+                        setDraft({ ...draft, expiresAt: e.target.value })
+                      }
+                      className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono focus:outline-none focus:border-[#7A1C2E]"
+                    />
+                  </div>
+                </div>
+
+                {/* 4 Modular Toggles */}
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex items-center gap-2">
+                    <SlidersHorizontal className="w-4 h-4 text-[#7A1C2E]" />
+                    <h3 className="text-sm font-semibold text-[#171412]">
+                      Interruptores modulares del cliente
+                    </h3>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {MODULE_LABELS.map((mod) => {
+                      const enabled = draft.modules[mod.key];
+                      return (
+                        <button
+                          key={mod.key}
+                          type="button"
+                          onClick={() =>
+                            setDraft({
+                              ...draft,
+                              modules: {
+                                ...draft.modules,
+                                [mod.key]: !enabled,
+                              },
+                            })
+                          }
+                          className={`text-left p-3.5 rounded-xl border transition-colors flex items-start justify-between gap-3 ${
+                            enabled
+                              ? "border-[#7A1C2E]/40 bg-[#FAF8F5]"
+                              : "border-[#E6DFD5] bg-white opacity-75"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-[#171412]">
+                              {mod.title}
+                            </p>
+                            <p className="text-[11px] text-[#6E655F] mt-0.5 leading-snug">
+                              {mod.desc}
+                            </p>
+                          </div>
+                          <span
+                            className={`shrink-0 px-2 py-0.5 rounded text-[11px] font-bold ${
+                              enabled
+                                ? "bg-[#7A1C2E] text-white"
+                                : "bg-[#E6DFD5] text-[#6E655F]"
+                            }`}
+                          >
+                            {enabled ? "ON" : "OFF"}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Numeric Limits */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="text-xs font-semibold text-[#171412] block mb-1">
+                      Límite de productos
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100000}
+                      value={draft.limite_productos}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          limite_productos: Math.max(
+                            0,
+                            Math.round(Number(e.target.value) || 0)
+                          ),
+                        })
+                      }
+                      className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#7A1C2E]"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-semibold text-[#171412] block mb-1">
+                      Límite ventas / mes
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1000000}
+                      value={draft.limite_ventas_mes}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          limite_ventas_mes: Math.max(
+                            0,
+                            Math.round(Number(e.target.value) || 0)
+                          ),
+                        })
+                      }
+                      className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#7A1C2E]"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-semibold text-[#171412] block mb-1">
+                      Límite de empleados
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={500}
+                      value={draft.limite_empleados}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          limite_empleados: Math.max(
+                            0,
+                            Math.round(Number(e.target.value) || 0)
+                          ),
+                        })
+                      }
+                      className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#7A1C2E]"
+                    />
+                  </div>
+                </div>
+
+                {/* Notes */}
+                <div>
+                  <label className="text-xs font-semibold text-[#171412] block mb-1">
+                    Notas internas de suscripción
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={1000}
+                    value={draft.notes}
+                    onChange={(e) =>
+                      setDraft({ ...draft, notes: e.target.value })
+                    }
+                    placeholder="Ej: Abonó por Mercado Pago hasta fin de mes..."
+                    className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm focus:outline-none focus:border-[#7A1C2E]"
+                  />
+                </div>
+
+                <div className="pt-2 border-t border-[#E6DFD5] flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-[11px] text-[#6E655F] flex items-center gap-1.5">
+                    <ShieldAlert className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                    Solo el Super-Admin puede modificar este documento en Firestore.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={savingDraft}
+                    onClick={() => void handleSaveDraft()}
+                    className="min-h-[44px] px-5 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors disabled:opacity-60"
+                  >
+                    {savingDraft ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Check className="w-4 h-4" />
+                    )}
+                    <span>
+                      {savingDraft
+                        ? "Guardando..."
+                        : "Guardar cambios de licencia"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        /* Plan Requests Tab */
+        <div className="bg-white border border-[#E6DFD5] rounded-2xl overflow-hidden">
+          {loadingRequests ? (
+            <div className="p-8 text-center text-sm text-[#6E655F]">
+              Cargando solicitudes de compra...
+            </div>
+          ) : requests.length === 0 ? (
+            <div className="p-8 text-center text-sm text-[#6E655F]">
+              Todavía no ingresaron solicitudes desde la landing comercial.
+            </div>
+          ) : (
+            <div className="divide-y divide-[#F2EEE8]">
+              {requests.map((req) => (
+                <div
+                  key={req.id}
+                  className="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                >
+                  <div className="flex flex-col gap-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-[#171412]">
+                        {req.storeName}
+                      </span>
+                      <span className="text-xs font-semibold text-[#7A1C2E]">
+                        · {req.planName} ({formatARS(req.monthlyPriceArs)}/mes)
+                      </span>
+                      <span className="text-[11px] font-mono text-[#6E655F]">
+                        · {req.paymentGateway}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#6E655F]">
+                      Email: <strong className="text-[#171412]">{req.contactEmail}</strong>{" "}
+                      · WhatsApp:{" "}
+                      <strong className="text-[#171412]">{req.whatsapp}</strong>
+                    </p>
+                    {req.notes && (
+                      <p className="text-xs text-[#6E655F] italic">
+                        Nota: {req.notes}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <select
+                      value={req.status}
+                      onChange={(e) =>
+                        void handleRequestStatusChange(
+                          req,
+                          e.target.value as PlanRequestStatus
+                        )
+                      }
+                      aria-label={`Estado de solicitud de ${req.storeName}`}
+                      className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412]"
+                    >
+                      <option value="pending">Pendiente</option>
+                      <option value="contacted">Contactado</option>
+                      <option value="activated">Activado</option>
+                      <option value="rejected">Rechazado</option>
+                    </select>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleActivatePlanFromRequest(req)}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <UserCheck className="w-3.5 h-3.5" />
+                      <span>Activar plan (30 días)</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

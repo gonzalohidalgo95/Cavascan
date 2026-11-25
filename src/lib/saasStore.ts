@@ -1,0 +1,633 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+} from "firebase/firestore";
+import type { User } from "firebase/auth";
+import {
+  db,
+  handleFirestoreError,
+  isFirestoreOfflineError,
+  isFirestoreQuotaError,
+  OperationType,
+  subscribeResilientDoc,
+  subscribeResilientQuery,
+} from "./firebase";
+import { sanitizeFirestoreId } from "./firestoreStore";
+import {
+  DEFAULT_TRIAL_TENANT_CONFIG,
+  getPlanPresetConfig,
+  isSuperAdminEmail,
+  SAAS_PLANS,
+  type EmployeeLink,
+  type PaymentGatewayChoice,
+  type PlanRequest,
+  type PlanRequestStatus,
+  type ResolvedTenantSession,
+  type SaasModuleFlags,
+  type SaasPlanId,
+  type SaasTenant,
+  type SaasTenantStatus,
+} from "../types/saas";
+
+function clampStr(val: unknown, maxLen: number): string {
+  if (typeof val !== "string") return "";
+  return val.trim().slice(0, maxLen);
+}
+
+function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof val === "number" ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function tsToIso(value: unknown): string {
+  if (value instanceof Timestamp) return value.toDate().toISOString();
+  if (typeof value === "string") return value;
+  return new Date().toISOString();
+}
+
+export function normalizeEmailDocId(email: string): string {
+  return (email || "").trim().toLowerCase().slice(0, 200);
+}
+
+export function isValidEmployeeEmailFormat(email: string): boolean {
+  const clean = normalizeEmailDocId(email);
+  return /^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/.test(clean);
+}
+
+const SESSION_CACHE_PREFIX = "cavascan_session_cache_v1:";
+const TENANT_CACHE_PREFIX = "cavascan_tenant_cache_v1:";
+
+export function loadCachedTenantSession(userUid: string): ResolvedTenantSession | null {
+  if (typeof localStorage === "undefined" || !userUid) return null;
+  try {
+    const raw = localStorage.getItem(`${SESSION_CACHE_PREFIX}${userUid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ResolvedTenantSession;
+    if (!parsed || typeof parsed.cuentaPadreId !== "string") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedTenantSession(
+  userUid: string,
+  session: ResolvedTenantSession
+): void {
+  if (typeof localStorage === "undefined" || !userUid) return;
+  try {
+    localStorage.setItem(`${SESSION_CACHE_PREFIX}${userUid}`, JSON.stringify(session));
+  } catch {
+    // Ignore storage quota
+  }
+}
+
+export function loadCachedSaasTenant(tenantUid: string): SaasTenant | null {
+  if (typeof localStorage === "undefined" || !tenantUid) return null;
+  try {
+    const raw = localStorage.getItem(`${TENANT_CACHE_PREFIX}${tenantUid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SaasTenant;
+    if (!parsed || typeof parsed.ownerUid !== "string") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedSaasTenant(tenantUid: string, tenant: SaasTenant): void {
+  if (typeof localStorage === "undefined" || !tenantUid) return;
+  try {
+    localStorage.setItem(`${TENANT_CACHE_PREFIX}${tenantUid}`, JSON.stringify(tenant));
+  } catch {
+    // Ignore storage quota
+  }
+}
+
+function docToSaasTenant(id: string, data: Record<string, unknown>): SaasTenant {
+  const planIdRaw = data.planId;
+  const planId: SaasPlanId =
+    planIdRaw === "inicial" ||
+    planIdRaw === "comercio" ||
+    planIdRaw === "full" ||
+    planIdRaw === "trial"
+      ? planIdRaw
+      : "trial";
+
+  const status: SaasTenantStatus =
+    data.status === "suspended" ? "suspended" : "active";
+
+  const modRaw = (data.modules as Record<string, unknown> | undefined) ?? {};
+  const modules: SaasModuleFlags = {
+    posSales: modRaw.posSales !== false,
+    publicCatalog: modRaw.publicCatalog !== false,
+    webOrders: modRaw.webOrders !== false,
+    advancedReports: modRaw.advancedReports !== false,
+  };
+
+  return {
+    ownerUid: clampStr(data.ownerUid, 128) || id,
+    ownerEmail: clampStr(data.ownerEmail, 200),
+    storeName: clampStr(data.storeName, 120),
+    planId,
+    status,
+    expiresAt: clampStr(data.expiresAt, 32),
+    modules,
+    limite_productos: clampInt(data.limite_productos, 0, 100_000, 150),
+    limite_ventas_mes: clampInt(data.limite_ventas_mes, 0, 1_000_000, 300),
+    limite_empleados: clampInt(data.limite_empleados, 0, 500, 2),
+    notes: clampStr(data.notes, 1000),
+    createdAt: tsToIso(data.createdAt),
+    updatedAt: tsToIso(data.updatedAt),
+  };
+}
+
+function docToEmployeeLink(id: string, data: Record<string, unknown>): EmployeeLink {
+  return {
+    id,
+    email: normalizeEmailDocId(String(data.email || id)),
+    displayName: clampStr(data.displayName, 120) || id,
+    cuenta_padre_id: clampStr(data.cuenta_padre_id, 128),
+    ownerEmail: clampStr(data.ownerEmail, 200),
+    ownerStoreName: clampStr(data.ownerStoreName, 120),
+    role: "employee",
+    active: data.active !== false,
+    createdAt: tsToIso(data.createdAt),
+    updatedAt: tsToIso(data.updatedAt),
+  };
+}
+
+function docToPlanRequest(id: string, data: Record<string, unknown>): PlanRequest {
+  const planIdRaw = data.planId;
+  const planId: Exclude<SaasPlanId, "trial"> =
+    planIdRaw === "inicial" || planIdRaw === "comercio" || planIdRaw === "full"
+      ? planIdRaw
+      : "comercio";
+  const gwRaw = data.paymentGateway;
+  const paymentGateway: PaymentGatewayChoice =
+    gwRaw === "mercadopago" || gwRaw === "stripe" || gwRaw === "transferencia"
+      ? gwRaw
+      : "mercadopago";
+  const statusRaw = data.status;
+  const status: PlanRequestStatus =
+    statusRaw === "contacted" ||
+    statusRaw === "activated" ||
+    statusRaw === "rejected"
+      ? statusRaw
+      : "pending";
+
+  return {
+    id,
+    planId,
+    planName: clampStr(data.planName, 80) || "Plan Comercio",
+    monthlyPriceArs: clampInt(data.monthlyPriceArs, 0, 1_000_000_000, 0),
+    storeName: clampStr(data.storeName, 120),
+    contactEmail: clampStr(data.contactEmail, 200),
+    whatsapp: clampStr(data.whatsapp, 30),
+    paymentGateway,
+    applicantUid: clampStr(data.applicantUid, 128),
+    status,
+    notes: clampStr(data.notes, 500),
+    createdAt: tsToIso(data.createdAt),
+    updatedAt: tsToIso(data.updatedAt),
+  };
+}
+
+export async function resolveUserTenantSession(
+  user: User
+): Promise<ResolvedTenantSession> {
+  const emailLower = normalizeEmailDocId(user.email || "");
+  const superAdmin = isSuperAdminEmail(emailLower);
+
+  const fallbackOwner: ResolvedTenantSession = {
+    userUid: user.uid,
+    userEmail: emailLower,
+    role: "owner",
+    cuentaPadreId: user.uid,
+    isSuperAdmin: superAdmin,
+    employeeRecord: null,
+    accessBlockedReason: null,
+  };
+
+  if (superAdmin || !isValidEmployeeEmailFormat(emailLower)) {
+    saveCachedTenantSession(user.uid, fallbackOwner);
+    return fallbackOwner;
+  }
+
+  const empPath = `employeeDirectory/${emailLower}`;
+  try {
+    const empSnap = await getDoc(doc(db, "employeeDirectory", emailLower));
+    if (empSnap.exists()) {
+      const emp = docToEmployeeLink(
+        empSnap.id,
+        empSnap.data() as Record<string, unknown>
+      );
+      if (emp.cuenta_padre_id && emp.cuenta_padre_id !== user.uid) {
+        const session: ResolvedTenantSession = {
+          userUid: user.uid,
+          userEmail: emailLower,
+          role: "employee",
+          cuentaPadreId: emp.cuenta_padre_id,
+          isSuperAdmin: false,
+          employeeRecord: emp,
+          accessBlockedReason: emp.active ? null : "employee_paused",
+        };
+        saveCachedTenantSession(user.uid, session);
+        return session;
+      }
+    }
+    saveCachedTenantSession(user.uid, fallbackOwner);
+    return fallbackOwner;
+  } catch (err) {
+    if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) {
+      return loadCachedTenantSession(user.uid) ?? fallbackOwner;
+    }
+    console.warn(`Employee lookup warning (${empPath}):`, err);
+    return loadCachedTenantSession(user.uid) ?? fallbackOwner;
+  }
+}
+
+export async function ensureSaasTenantForOwner(
+  user: User,
+  storeName?: string
+): Promise<SaasTenant> {
+  const safeUid = sanitizeFirestoreId(user.uid, "user");
+  const path = `saasTenants/${safeUid}`;
+  const ref = doc(db, "saasTenants", safeUid);
+  const superAdmin = isSuperAdminEmail(user.email);
+  const cleanEmail = normalizeEmailDocId(user.email || "");
+  const cleanStoreName =
+    clampStr(storeName || user.displayName || cleanEmail.split("@")[0] || "Mi Comercio", 120);
+
+  const preset = superAdmin
+    ? getPlanPresetConfig("full")
+    : {
+        planId: DEFAULT_TRIAL_TENANT_CONFIG.planId,
+        modules: { ...DEFAULT_TRIAL_TENANT_CONFIG.modules },
+        limite_productos: DEFAULT_TRIAL_TENANT_CONFIG.limite_productos,
+        limite_ventas_mes: DEFAULT_TRIAL_TENANT_CONFIG.limite_ventas_mes,
+        limite_empleados: DEFAULT_TRIAL_TENANT_CONFIG.limite_empleados,
+      };
+
+  const nowIso = new Date().toISOString();
+  const localFallback: SaasTenant = {
+    ownerUid: safeUid,
+    ownerEmail: cleanEmail,
+    storeName: cleanStoreName,
+    planId: preset.planId,
+    status: "active",
+    expiresAt: "",
+    modules: preset.modules,
+    limite_productos: preset.limite_productos,
+    limite_ventas_mes: preset.limite_ventas_mes,
+    limite_empleados: preset.limite_empleados,
+    notes: "",
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const parsed = docToSaasTenant(snap.id, snap.data() as Record<string, unknown>);
+      saveCachedSaasTenant(safeUid, parsed);
+      return parsed;
+    }
+
+    await setDoc(ref, {
+      ownerUid: safeUid,
+      ownerEmail: cleanEmail,
+      storeName: cleanStoreName,
+      planId: preset.planId,
+      status: "active",
+      expiresAt: "",
+      modules: preset.modules,
+      limite_productos: preset.limite_productos,
+      limite_ventas_mes: preset.limite_ventas_mes,
+      limite_empleados: preset.limite_empleados,
+      notes: "",
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    saveCachedSaasTenant(safeUid, localFallback);
+    return localFallback;
+  } catch (err) {
+    if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) {
+      return loadCachedSaasTenant(safeUid) ?? localFallback;
+    }
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export function subscribeTenantEntitlement(
+  tenantUid: string,
+  onData: (tenant: SaasTenant | null) => void,
+  onError: (err: unknown) => void
+): () => void {
+  const safeUid = sanitizeFirestoreId(tenantUid, "user");
+  const path = `saasTenants/${safeUid}`;
+  return subscribeResilientDoc(
+    doc(db, "saasTenants", safeUid),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(loadCachedSaasTenant(safeUid));
+        return;
+      }
+      const parsed = docToSaasTenant(snap.id, snap.data() as Record<string, unknown>);
+      saveCachedSaasTenant(safeUid, parsed);
+      onData(parsed);
+    },
+    (err) => {
+      if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) {
+        const cached = loadCachedSaasTenant(safeUid);
+        if (cached) onData(cached);
+        return;
+      }
+      onError(err);
+      console.warn(`Error listening ${path}:`, err);
+    },
+    path
+  );
+}
+
+export function subscribeAllSaasTenants(
+  onData: (tenants: SaasTenant[]) => void,
+  onError: (err: unknown) => void
+): () => void {
+  return subscribeResilientQuery(
+    collection(db, "saasTenants"),
+    (snap) => {
+      const items = snap.docs
+        .map((d) => docToSaasTenant(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      onData(items);
+    },
+    (err) => {
+      onError(err);
+    },
+    "saasTenants"
+  );
+}
+
+export function subscribePlanRequests(
+  onData: (requests: PlanRequest[]) => void,
+  onError: (err: unknown) => void
+): () => void {
+  return subscribeResilientQuery(
+    collection(db, "planRequests"),
+    (snap) => {
+      const items = snap.docs
+        .map((d) => docToPlanRequest(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onData(items);
+    },
+    (err) => {
+      onError(err);
+    },
+    "planRequests"
+  );
+}
+
+export async function updateSaasTenantBySuperAdmin(
+  tenant: SaasTenant
+): Promise<void> {
+  const safeUid = sanitizeFirestoreId(tenant.ownerUid, "user");
+  const path = `saasTenants/${safeUid}`;
+  const cleanExp = clampStr(tenant.expiresAt, 32);
+  if (cleanExp && !/^\d{4}-\d{2}-\d{2}$/.test(cleanExp)) {
+    throw new Error("La fecha de vencimiento debe tener formato AAAA-MM-DD o estar vacía.");
+  }
+
+  try {
+    const ref = doc(db, "saasTenants", safeUid);
+    const snap = await getDoc(ref);
+    const payload = {
+      ownerUid: safeUid,
+      ownerEmail: normalizeEmailDocId(tenant.ownerEmail),
+      storeName: clampStr(tenant.storeName, 120) || "Comercio",
+      planId: tenant.planId,
+      status: tenant.status === "suspended" ? "suspended" : "active",
+      expiresAt: cleanExp,
+      modules: {
+        posSales: Boolean(tenant.modules.posSales),
+        publicCatalog: Boolean(tenant.modules.publicCatalog),
+        webOrders: Boolean(tenant.modules.webOrders),
+        advancedReports: Boolean(tenant.modules.advancedReports),
+      },
+      limite_productos: clampInt(tenant.limite_productos, 0, 100_000, 150),
+      limite_ventas_mes: clampInt(tenant.limite_ventas_mes, 0, 1_000_000, 300),
+      limite_empleados: clampInt(tenant.limite_empleados, 0, 500, 1),
+      notes: clampStr(tenant.notes, 1000),
+      updatedAt: serverTimestamp(),
+    };
+
+    if (snap.exists()) {
+      await updateDoc(ref, payload);
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function createPlanRequest(input: {
+  planId: Exclude<SaasPlanId, "trial">;
+  storeName: string;
+  contactEmail: string;
+  whatsapp: string;
+  paymentGateway: PaymentGatewayChoice;
+  applicantUid?: string;
+  notes?: string;
+}): Promise<PlanRequest> {
+  const plan = SAAS_PLANS.find((p) => p.id === input.planId) ?? SAAS_PLANS[1];
+  const storeName = clampStr(input.storeName, 120);
+  const contactEmail = normalizeEmailDocId(input.contactEmail);
+  const whatsapp = clampStr(input.whatsapp, 30).replace(/[^+\d\s()-]/g, "");
+
+  if (!storeName) {
+    throw new Error("Ingresá el nombre de tu comercio o vinoteca.");
+  }
+  if (!isValidEmployeeEmailFormat(contactEmail)) {
+    throw new Error("Ingresá un correo electrónico de Google válido.");
+  }
+  const waDigits = whatsapp.replace(/\D/g, "");
+  if (whatsapp.length < 6 || waDigits.length < 6) {
+    throw new Error("Ingresá un WhatsApp de contacto válido (mínimo 6 dígitos).");
+  }
+
+  const reqId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const path = `planRequests/${reqId}`;
+  const nowIso = new Date().toISOString();
+
+  try {
+    await setDoc(doc(db, "planRequests", reqId), {
+      id: reqId,
+      planId: plan.id,
+      planName: plan.name,
+      monthlyPriceArs: plan.monthlyPriceArs,
+      storeName,
+      contactEmail,
+      whatsapp,
+      paymentGateway: input.paymentGateway,
+      applicantUid: clampStr(input.applicantUid || "", 128),
+      status: "pending",
+      notes: clampStr(input.notes || "", 500),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      id: reqId,
+      planId: plan.id,
+      planName: plan.name,
+      monthlyPriceArs: plan.monthlyPriceArs,
+      storeName,
+      contactEmail,
+      whatsapp,
+      paymentGateway: input.paymentGateway,
+      applicantUid: clampStr(input.applicantUid || "", 128),
+      status: "pending",
+      notes: clampStr(input.notes || "", 500),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function updatePlanRequestBySuperAdmin(
+  requestId: string,
+  status: PlanRequestStatus,
+  notes: string
+): Promise<void> {
+  const safeId = sanitizeFirestoreId(requestId, "req");
+  const path = `planRequests/${safeId}`;
+  try {
+    await updateDoc(doc(db, "planRequests", safeId), {
+      status,
+      notes: clampStr(notes, 500),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export function subscribeTenantEmployees(
+  ownerUid: string,
+  onData: (employees: EmployeeLink[]) => void,
+  onError: (err: unknown) => void
+): () => void {
+  const q = query(
+    collection(db, "employeeDirectory"),
+    where("cuenta_padre_id", "==", ownerUid)
+  );
+  return subscribeResilientQuery(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => docToEmployeeLink(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onData(list);
+    },
+    (err) => {
+      onError(err);
+    },
+    `employeeDirectory(${ownerUid})`
+  );
+}
+
+export async function addTenantEmployee(params: {
+  ownerUid: string;
+  ownerEmail: string;
+  ownerStoreName: string;
+  employeeEmail: string;
+  displayName: string;
+}): Promise<EmployeeLink> {
+  const cleanEmail = normalizeEmailDocId(params.employeeEmail);
+  const cleanOwnerEmail = normalizeEmailDocId(params.ownerEmail);
+  const cleanName = clampStr(params.displayName, 120);
+
+  if (!isValidEmployeeEmailFormat(cleanEmail)) {
+    throw new Error("Ingresá un correo de Google válido para el empleado.");
+  }
+  if (cleanEmail === cleanOwnerEmail) {
+    throw new Error("No podés agregarte a vos mismo como empleado.");
+  }
+  if (isSuperAdminEmail(cleanEmail)) {
+    throw new Error("Ese correo corresponde al Super-Administrador de la plataforma.");
+  }
+  if (!cleanName) {
+    throw new Error("Ingresá el nombre del empleado.");
+  }
+
+  const path = `employeeDirectory/${cleanEmail}`;
+  const nowIso = new Date().toISOString();
+  try {
+    await setDoc(doc(db, "employeeDirectory", cleanEmail), {
+      id: cleanEmail,
+      email: cleanEmail,
+      displayName: cleanName,
+      cuenta_padre_id: params.ownerUid,
+      ownerEmail: cleanOwnerEmail,
+      ownerStoreName: clampStr(params.ownerStoreName, 120) || "Comercio",
+      role: "employee",
+      active: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      id: cleanEmail,
+      email: cleanEmail,
+      displayName: cleanName,
+      cuenta_padre_id: params.ownerUid,
+      ownerEmail: cleanOwnerEmail,
+      ownerStoreName: clampStr(params.ownerStoreName, 120) || "Comercio",
+      role: "employee",
+      active: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function toggleTenantEmployeeActive(
+  employeeEmail: string,
+  active: boolean
+): Promise<void> {
+  const cleanEmail = normalizeEmailDocId(employeeEmail);
+  const path = `employeeDirectory/${cleanEmail}`;
+  try {
+    await updateDoc(doc(db, "employeeDirectory", cleanEmail), {
+      active: Boolean(active),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function removeTenantEmployee(employeeEmail: string): Promise<void> {
+  const cleanEmail = normalizeEmailDocId(employeeEmail);
+  const path = `employeeDirectory/${cleanEmail}`;
+  try {
+    await deleteDoc(doc(db, "employeeDirectory", cleanEmail));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}

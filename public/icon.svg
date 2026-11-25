@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#7A1C2E"/>
+  <!-- Corner scan reticle -->
+  <path d="M128 184V144C128 135.163 135.163 128 144 128H184" stroke="#FAF8F5" stroke-width="20" stroke-linecap="round"/>
+  <path d="M328 128H368C376.837 128 384 135.163 384 144V184" stroke="#FAF8F5" stroke-width="20" stroke-linecap="round"/>
+  <path d="M128 328V368C128 376.837 135.163 384 144 384H184" stroke="#FAF8F5" stroke-width="20" stroke-linecap="round"/>
+  <path d="M384 328V368C384 376.837 376.837 384 368 384H328" stroke="#FAF8F5" stroke-width="20" stroke-linecap="round"/>
+  <!-- Wine bottle silhouette -->
+  <path d="M236 154H276V200L298 228C302 233 304 240 304 247V346C304 354.837 296.837 362 288 362H224C215.163 362 208 354.837 208 346V247C208 240 210 233 214 228L236 200V154Z" fill="#FAF8F5"/>
+  <!-- Label band -->
+  <rect x="220" y="254" width="72" height="62" rx="6" fill="#7A1C2E"/>
+  <rect x="232" y="270" width="48" height="8" rx="4" fill="#FAF8F5"/>
+  <rect x="232" y="288" width="32" height="6" rx="3" fill="#E6DFD5"/>
+</svg>

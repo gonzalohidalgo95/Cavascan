@@ -1,0 +1,276 @@
+import type { PosSale, PosTicketTemplate } from "../types/wine";
+import { formatARS } from "../lib/storage";
+import { formatTicketNumber } from "../lib/posPrinter";
+
+interface ThermalReceiptPreviewProps {
+  sale: PosSale;
+  template: PosTicketTemplate;
+  printMode?: boolean;
+}
+
+export default function ThermalReceiptPreview({
+  sale,
+  template,
+  printMode = false,
+}: ThermalReceiptPreviewProps) {
+  const is58 = template.paperWidthMm === 58;
+  const widthCss = is58 ? "58mm" : "80mm";
+  const screenWidthClass = is58 ? "w-[238px]" : "w-[316px]";
+
+  const fontSizeClass =
+    template.fontSize === "compact"
+      ? "text-[11px] leading-[1.35]"
+      : template.fontSize === "large"
+        ? "text-[13px] leading-[1.45]"
+        : "text-[12px] leading-[1.4]";
+
+  const titleClass =
+    template.fontSize === "compact"
+      ? "text-[15px]"
+      : template.fontSize === "large"
+        ? "text-[18px]"
+        : "text-[16.5px]";
+
+  const initialMonogram =
+    (template.storeTitle || "H").trim().slice(0, 1).toUpperCase() || "H";
+
+  const formattedDate = new Date(sale.createdAt).toLocaleString("es-AR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+  const monoFamilyStyle = printMode
+    ? { fontFamily: 'ui-monospace, "Consolas", "Liberation Mono", "Courier New", monospace' }
+    : undefined;
+
+  return (
+    <div
+      style={
+        printMode
+          ? {
+              width: widthCss,
+              margin: 0,
+              padding: "2.5mm 3mm",
+              color: "#000000",
+              backgroundColor: "#ffffff",
+              ...monoFamilyStyle,
+            }
+          : { color: "#000000" }
+      }
+      className={`${
+        printMode
+          ? "bg-white text-black font-mono"
+          : `${screenWidthClass} mx-auto bg-white text-black font-mono px-4 py-5 border border-[#E6DFD5] shadow-sm rounded-sm`
+      } ${fontSizeClass} select-text antialiased-none`}
+    >
+      {/* Header */}
+      <div className="text-center flex flex-col items-center gap-0.5 text-black">
+        {template.showLogoMonogram && (
+          <div className="w-8 h-8 rounded-full border-2 border-black flex items-center justify-center font-serif font-bold text-base text-black mb-1">
+            {initialMonogram}
+          </div>
+        )}
+        {template.storeTitle.trim() && (
+          <p className={`${titleClass} font-bold tracking-tight text-black`}>
+            {template.storeTitle}
+          </p>
+        )}
+        {template.storeSubtitle.trim() && (
+          <p className="text-[0.95em] font-semibold text-black">
+            {template.storeSubtitle}
+          </p>
+        )}
+        {template.address.trim() && (
+          <p className="text-[0.95em] font-medium text-black">{template.address}</p>
+        )}
+        {template.phone.trim() && (
+          <p className="text-[0.95em] font-medium text-black">Tel: {template.phone}</p>
+        )}
+        {template.cuitOrSocial.trim() && (
+          <p className="text-[0.95em] font-medium text-black">
+            {template.cuitOrSocial}
+          </p>
+        )}
+      </div>
+
+      {/* Non-Fiscal Legal Legend */}
+      {template.nonFiscalLegend.trim() && (
+        <div className="my-2.5 py-1.5 border-y-[1.5px] border-dashed border-black text-center font-bold tracking-wide text-[0.9em] uppercase text-black">
+          {template.nonFiscalLegend}
+        </div>
+      )}
+
+      {/* Ticket Meta */}
+      {(template.showTicketNumber ||
+        template.showTimestamp ||
+        (template.showCustomerName && sale.customerName.trim()) ||
+        sale.status === "voided") && (
+        <div className="pb-2 mb-2 border-b-[1.5px] border-dashed border-black flex flex-col gap-0.5 text-black">
+          {(template.showTicketNumber || template.showTimestamp) && (
+            <div className="flex items-center justify-between gap-2 text-[0.95em] font-semibold">
+              <span>
+                {template.showTicketNumber
+                  ? `Ticket ${formatTicketNumber(sale.ticketNumber)}`
+                  : "Comprobante"}
+              </span>
+              {template.showTimestamp && (
+                <span className="tabular-nums">{formattedDate}</span>
+              )}
+            </div>
+          )}
+          {template.showCustomerName && sale.customerName.trim() && (
+            <p className="text-[0.95em] font-medium text-black">
+              Cliente: {sale.customerName}
+            </p>
+          )}
+          {sale.status === "voided" && (
+            <p className="text-center font-bold text-black border-2 border-black py-0.5 mt-1">
+              *** TICKET ANULADO ***
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* Items */}
+      <div className="flex flex-col gap-2 pb-2 border-b-[1.5px] border-dashed border-black text-black">
+        <div className="flex items-center justify-between text-[0.88em] font-bold uppercase text-black">
+          <span>Producto</span>
+          <span>Importe</span>
+        </div>
+
+        {sale.items.map((item, idx) => {
+          const fullName = item.variantLabel
+            ? `${item.nombre} (${item.variantLabel})`
+            : item.nombre;
+          const itemDto =
+            item.discountAmount && item.discountAmount > 0 ? item.discountAmount : 0;
+          const grossTotal = Math.round(item.qty * item.unitPrice);
+          const dtoText =
+            itemDto > 0
+              ? item.discountType === "percent" && item.discountValue
+                ? `Dto. ${item.discountValue}% (-${formatARS(itemDto)})`
+                : `Dto. -${formatARS(itemDto)}`
+              : "";
+          return (
+            <div key={`${item.wineId}_${item.variantId}_${idx}`} className="flex flex-col">
+              {template.showUnitBreakdown ? (
+                <>
+                  <span className="font-bold text-black leading-snug">
+                    {fullName}
+                  </span>
+                  {template.showSku && item.codigoBarra && (
+                    <span className="text-[0.88em] font-medium text-black">
+                      Cod: {item.codigoBarra}
+                    </span>
+                  )}
+                  <div className="flex items-baseline justify-between gap-2 tabular-nums font-medium text-black">
+                    <span className="pl-2 text-[0.95em]">
+                      {item.qty} x {formatARS(item.unitPrice)}
+                    </span>
+                    <span className="flex items-baseline gap-1.5">
+                      {itemDto > 0 && grossTotal > item.lineTotal && (
+                        <span className="text-[0.85em] line-through text-black">
+                          {formatARS(grossTotal)}
+                        </span>
+                      )}
+                      <span className="font-bold">{formatARS(item.lineTotal)}</span>
+                    </span>
+                  </div>
+                  {dtoText && (
+                    <span className="pl-2 text-[0.88em] font-semibold text-black tabular-nums">
+                      {dtoText}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="flex items-baseline justify-between gap-2 tabular-nums text-black">
+                    <span className="min-w-0 truncate font-semibold">
+                      {item.qty}x {fullName}
+                    </span>
+                    <span className="font-bold shrink-0">
+                      {formatARS(item.lineTotal)}
+                    </span>
+                  </div>
+                  {dtoText && (
+                    <span className="pl-2 text-[0.88em] font-semibold text-black tabular-nums">
+                      {dtoText}
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Totals */}
+      <div className="py-2 flex flex-col gap-1 tabular-nums text-black">
+        {sale.adjustmentAmount !== 0 && (
+          <>
+            <div className="flex items-center justify-between text-[0.95em] font-medium">
+              <span>Subtotal</span>
+              <span className="font-semibold">{formatARS(sale.subtotal)}</span>
+            </div>
+            <div className="flex items-center justify-between text-[0.95em] font-medium">
+              <span>
+                {sale.adjustmentLabel.trim() ||
+                  (sale.adjustmentAmount < 0 ? "Descuento" : "Recargo")}
+              </span>
+              <span className="font-semibold">
+                {sale.adjustmentAmount > 0 ? "+" : "-"}
+                {formatARS(Math.abs(sale.adjustmentAmount))}
+              </span>
+            </div>
+          </>
+        )}
+        <div className="flex items-baseline justify-between text-[1.28em] font-bold pt-0.5 text-black">
+          <span>TOTAL</span>
+          <span>{formatARS(sale.total)}</span>
+        </div>
+      </div>
+
+      {/* Payments */}
+      {template.showPaymentBreakdown && sale.payments.length > 0 && (
+        <div className="pt-2 border-t-[1.5px] border-dashed border-black flex flex-col gap-0.5 tabular-nums text-[0.95em] font-medium text-black">
+          {sale.payments.map((p, idx) => (
+            <div key={idx} className="flex items-center justify-between gap-2">
+              <span>
+                {p.method}
+                {p.reference ? ` (${p.reference})` : ""}
+              </span>
+              <span className="font-semibold">{formatARS(p.amount)}</span>
+            </div>
+          ))}
+          {sale.cashTendered !== null && sale.cashTendered > 0 && (
+            <div className="flex items-center justify-between gap-2">
+              <span>Abona con</span>
+              <span className="font-semibold">{formatARS(sale.cashTendered)}</span>
+            </div>
+          )}
+          {sale.changeDue !== null && sale.changeDue > 0 && (
+            <div className="flex items-center justify-between gap-2 font-bold">
+              <span>Vuelto</span>
+              <span>{formatARS(sale.changeDue)}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Footer */}
+      {(template.footerLine1.trim() || template.footerLine2.trim()) && (
+        <div className="mt-2.5 pt-2 border-t-[1.5px] border-dashed border-black text-center flex flex-col gap-1 text-[0.92em] text-black">
+          {template.footerLine1.trim() && (
+            <p className="font-bold">{template.footerLine1}</p>
+          )}
+          {template.footerLine2.trim() && (
+            <p className="font-medium">{template.footerLine2}</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

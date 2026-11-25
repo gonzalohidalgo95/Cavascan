@@ -1,0 +1,3276 @@
+import "dotenv/config";
+import express from "express";
+import type { Request, Response } from "express";
+import fs from "fs/promises";
+import path from "path";
+import { fileURLToPath } from "url";
+import { GoogleGenAI, MediaResolution, ThinkingLevel, Type } from "@google/genai";
+import * as cheerio from "cheerio";
+import firebaseAppletConfig from "./firebase-applet-config.json" with { type: "json" };
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY no está configurada en el servidor.");
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
+}
+
+interface ServerStoreMatch {
+  fuente: string;
+  titulo: string;
+  bodega: string;
+  varietal?: string;
+  cosecha?: string;
+  region?: string;
+  crianza?: string;
+  alcohol?: string;
+  precio: number | null;
+  moneda: string;
+  imagenUrl: string;
+  productoUrl: string;
+  descripcion?: string;
+}
+
+interface UnavailableSource {
+  fuente: string;
+  motivo: string;
+}
+
+interface FetchOutcome {
+  ok: boolean;
+  html: string | null;
+  finalUrl?: string;
+  statusCode?: number;
+  errorType?: "timeout" | "network" | "http";
+  reason?: string;
+}
+
+interface ScrapeStoreResult {
+  matches: ServerStoreMatch[];
+  unavailable?: UnavailableSource;
+}
+
+function parseArgentinePrice(raw: string | undefined | null): number | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/\s+/g, "").replace(/ARS|USD|\$/gi, "");
+  // Match Argentine format like 18.500,00 or 18500 or 18.500
+  const match = cleaned.match(/[\d.]+(?:,\d{1,2})?/);
+  if (!match) return null;
+  let numStr = match[0];
+  if (numStr.includes(".") && numStr.includes(",")) {
+    numStr = numStr.replace(/\./g, "").replace(",", ".");
+  } else if (numStr.includes(".")) {
+    const parts = numStr.split(".");
+    if (parts[parts.length - 1].length === 3) {
+      numStr = numStr.replace(/\./g, "");
+    }
+  } else if (numStr.includes(",")) {
+    numStr = numStr.replace(",", ".");
+  }
+  const value = Number(numStr);
+  if (!Number.isFinite(value) || value <= 10) return null;
+  return Math.round(value);
+}
+
+function absolutizeUrl(href: string | undefined, origin: string): string {
+  if (!href) return "";
+  if (href.startsWith("http://") || href.startsWith("https://")) return href;
+  if (href.startsWith("//")) return `https:${href}`;
+  if (href.startsWith("/")) return `${origin}${href}`;
+  return `${origin}/${href}`;
+}
+
+// Remember unreachable hosts for 90s so broken/down sites fail fast instead of stalling requests
+const siteCooldownCache = new Map<string, { expiresAt: number; reason: string }>();
+
+function formatFetchFailureReason(err: unknown, statusCode?: number): {
+  errorType: "timeout" | "network" | "http";
+  reason: string;
+} {
+  if (typeof statusCode === "number") {
+    if (statusCode === 403 || statusCode === 429) {
+      return { errorType: "http", reason: `Acceso restringido temporalmente (HTTP ${statusCode})` };
+    }
+    if (statusCode >= 500) {
+      return { errorType: "http", reason: `Servidor caído o con error interno (HTTP ${statusCode})` };
+    }
+    return { errorType: "http", reason: `Respuesta HTTP ${statusCode}` };
+  }
+  const name = err instanceof Error ? err.name : "";
+  const msg = err instanceof Error ? err.message : String(err || "");
+  if (name === "TimeoutError" || name === "AbortError" || /timeout|aborted/i.test(msg)) {
+    return { errorType: "timeout", reason: "Tiempo de espera agotado (sitio lento o sin respuesta)" };
+  }
+  return { errorType: "network", reason: "Sitio inactivo o sin conexión disponible" };
+}
+
+async function fetchHtmlWithStatus(url: string, timeoutMs = 5500): Promise<FetchOutcome> {
+  let host = "";
+  try {
+    host = new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return { ok: false, html: null, errorType: "network", reason: "URL inválida" };
+  }
+
+  const cooled = siteCooldownCache.get(host);
+  if (cooled && cooled.expiresAt > Date.now()) {
+    return { ok: false, html: null, errorType: "network", reason: cooled.reason };
+  }
+
+  try {
+    const res = await fetch(url, {
+      redirect: "follow",
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "es-AR,es;q=0.9,en;q=0.8",
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (!res.ok) {
+      const info = formatFetchFailureReason(null, res.status);
+      if (res.status >= 500) {
+        siteCooldownCache.set(host, { expiresAt: Date.now() + 60 * 1000, reason: info.reason });
+      }
+      return {
+        ok: false,
+        html: null,
+        finalUrl: res.url || url,
+        statusCode: res.status,
+        errorType: info.errorType,
+        reason: info.reason,
+      };
+    }
+
+    const html = await res.text();
+    return { ok: true, html, finalUrl: res.url || url, statusCode: res.status };
+  } catch (err) {
+    const info = formatFetchFailureReason(err);
+    if (info.errorType === "network") {
+      siteCooldownCache.set(host, { expiresAt: Date.now() + 90 * 1000, reason: info.reason });
+    }
+    return { ok: false, html: null, errorType: info.errorType, reason: info.reason };
+  }
+}
+
+async function scrapeEspacioVino(query: string): Promise<ScrapeStoreResult> {
+  const encoded = encodeURIComponent(query.trim());
+  const slug = encodeURIComponent(query.trim().replace(/\s+/g, "-").toLowerCase());
+  const urls = [
+    `https://www.espaciovino.com.ar/buscador?q=${encoded}`,
+    `https://www.espaciovino.com.ar/vinos/buscar/${slug}`,
+  ];
+
+  let anyResponded = false;
+  let lastFailureReason = "";
+
+  for (const url of urls) {
+    const outcome = await fetchHtmlWithStatus(url);
+    if (!outcome.ok || !outcome.html) {
+      if (outcome.statusCode === 404) {
+        anyResponded = true;
+      } else if (outcome.reason) {
+        lastFailureReason = outcome.reason;
+      }
+      continue;
+    }
+    anyResponded = true;
+    const html = outcome.html;
+
+    if (
+      html.includes("No se encontraron productos") ||
+      html.includes("No hubo resultados") ||
+      html.includes("No encontramos resultados")
+    ) {
+      continue;
+    }
+
+    const $ = cheerio.load(html);
+    const results: ServerStoreMatch[] = [];
+    const selectors = [
+      ".product-item",
+      ".producto",
+      ".card-product",
+      ".item-producto",
+      "article.product",
+      ".js-item-product",
+      "li.product",
+      "[class*='product']",
+    ];
+
+    for (const sel of selectors) {
+      $(sel).each((_, el) => {
+        if (results.length >= 6) return;
+        const card = $(el);
+        const title =
+          card.find("h2, h3, h4, .product-title, .nombre, .title, a[title]").first().text().trim() ||
+          card.find("a[title]").first().attr("title")?.trim() ||
+          "";
+        if (!title || title.length < 3) return;
+
+        const priceText = card
+          .find(".price, .precio, [class*='price'], [class*='precio'], strong, span")
+          .filter((__, node) => /\$\s*\d/.test($(node).text()))
+          .first()
+          .text()
+          .trim();
+
+        const precio = parseArgentinePrice(priceText || card.text());
+        const href = card.find("a").first().attr("href");
+        const imgSrc =
+          card.find("img").first().attr("data-src") ||
+          card.find("img").first().attr("src") ||
+          "";
+
+        const productoUrl = absolutizeUrl(href, "https://www.espaciovino.com.ar");
+        const imagenUrl = absolutizeUrl(imgSrc, "https://www.espaciovino.com.ar");
+
+        if (!results.some((r) => r.titulo.toLowerCase() === title.toLowerCase())) {
+          results.push({
+            fuente: "espaciovino.com.ar",
+            titulo: title.replace(/\s+/g, " ").slice(0, 140),
+            bodega: card.find(".bodega, .brand, .marca").first().text().trim(),
+            precio,
+            moneda: "ARS",
+            imagenUrl,
+            productoUrl: productoUrl || url,
+          });
+        }
+      });
+      if (results.length > 0) break;
+    }
+
+    if (results.length > 0) return { matches: results };
+  }
+
+  if (!anyResponded && lastFailureReason) {
+    return {
+      matches: [],
+      unavailable: { fuente: "espaciovino.com.ar", motivo: lastFailureReason },
+    };
+  }
+  return { matches: [] };
+}
+
+async function scrapeBebiendoEstrellas(query: string): Promise<ScrapeStoreResult> {
+  const encoded = encodeURIComponent(query.trim());
+  const urls = [
+    `https://www.bebiendoestrellas.com.ar/search/?q=${encoded}`,
+    `https://www.bebiendoestrellas.com.ar/?s=${encoded}&post_type=product`,
+  ];
+
+  let anyResponded = false;
+  let lastFailureReason = "";
+
+  for (const url of urls) {
+    const outcome = await fetchHtmlWithStatus(url);
+    if (!outcome.ok || !outcome.html) {
+      if (outcome.statusCode === 404) {
+        anyResponded = true;
+      } else if (outcome.reason) {
+        lastFailureReason = outcome.reason;
+      }
+      continue;
+    }
+    anyResponded = true;
+    const html = outcome.html;
+
+    if (
+      html.includes("No encontramos resultados") ||
+      html.includes("No hubo resultados para tu búsqueda") ||
+      html.includes("No se encontraron resultados")
+    ) {
+      return { matches: [] };
+    }
+
+    const $ = cheerio.load(html);
+    const results: ServerStoreMatch[] = [];
+    const selectors = [
+      ".js-item-product",
+      ".item-product",
+      ".product-item",
+      "li.product",
+      ".product",
+      "[data-product-id]",
+    ];
+
+    for (const sel of selectors) {
+      $(sel).each((_, el) => {
+        if (results.length >= 6) return;
+        const card = $(el);
+        const title =
+          card
+            .find(".js-item-name, .item-name, .woocommerce-loop-product__title, h2, h3, .product-title")
+            .first()
+            .text()
+            .trim() ||
+          card.find("a[title]").first().attr("title")?.trim() ||
+          "";
+        if (!title || title.length < 3) return;
+
+        const priceText = card
+          .find(".js-price-display, .item-price, .price, .woocommerce-Price-amount")
+          .first()
+          .text()
+          .trim();
+
+        const precio = parseArgentinePrice(priceText || card.text());
+        const href = card.find("a").first().attr("href");
+        const img = card.find("img").first();
+        const imgSrc =
+          img.attr("data-srcset")?.split(",")[0]?.trim()?.split(" ")[0] ||
+          img.attr("data-src") ||
+          img.attr("src") ||
+          "";
+
+        const productoUrl = absolutizeUrl(href, "https://www.bebiendoestrellas.com.ar");
+        const imagenUrl = absolutizeUrl(imgSrc, "https://www.bebiendoestrellas.com.ar");
+
+        if (!results.some((r) => r.titulo.toLowerCase() === title.toLowerCase())) {
+          results.push({
+            fuente: "bebiendoestrellas.com.ar",
+            titulo: title.replace(/\s+/g, " ").slice(0, 140),
+            bodega: card.find(".brand, .bodega").first().text().trim(),
+            precio,
+            moneda: "ARS",
+            imagenUrl,
+            productoUrl: productoUrl || url,
+          });
+        }
+      });
+      if (results.length > 0) break;
+    }
+
+    if (results.length > 0) return { matches: results };
+  }
+
+  if (!anyResponded && lastFailureReason) {
+    return {
+      matches: [],
+      unavailable: { fuente: "bebiendoestrellas.com.ar", motivo: lastFailureReason },
+    };
+  }
+  return { matches: [] };
+}
+
+function extractTiendanubeImage(
+  $: cheerio.CheerioAPI,
+  card: cheerio.Cheerio<any>,
+  origin: string
+): string {
+  const img = card.find("img").first();
+  const srcset = img.attr("data-srcset") || img.attr("srcset") || "";
+  const firstFromSrcset = srcset
+    .split(",")[0]
+    ?.trim()
+    ?.split(" ")[0];
+  const raw =
+    (firstFromSrcset && !firstFromSrcset.startsWith("data:") ? firstFromSrcset : "") ||
+    img.attr("data-src") ||
+    img.attr("src") ||
+    "";
+  if (!raw || raw.startsWith("data:")) return "";
+  return absolutizeUrl(raw, origin);
+}
+
+async function scrapeTiendanubeStore(
+  query: string,
+  origin: string,
+  fuente: ServerStoreMatch["fuente"]
+): Promise<ScrapeStoreResult> {
+  const encoded = encodeURIComponent(query.trim());
+  const url = `${origin}/search/?q=${encoded}`;
+  const outcome = await fetchHtmlWithStatus(url);
+  if (!outcome.ok || !outcome.html) {
+    return {
+      matches: [],
+      unavailable: outcome.reason ? { fuente, motivo: outcome.reason } : undefined,
+    };
+  }
+  const html = outcome.html;
+
+  if (
+    html.includes("No hubo resultados para tu búsqueda") ||
+    html.includes("No encontramos resultados")
+  ) {
+    return { matches: [] };
+  }
+
+  const $ = cheerio.load(html);
+  const results: ServerStoreMatch[] = [];
+  const selectors = [".js-item-product", ".producto", ".item-product", ".product-item"];
+
+  for (const sel of selectors) {
+    $(sel).each((_, el) => {
+      if (results.length >= 6) return;
+      const card = $(el);
+      const title =
+        card.find(".js-item-name, .item-name, h2, h3, h4, .nombre, .title").first().text().trim() ||
+        card.find("a[title]").first().attr("title")?.trim() ||
+        card.find("img").first().attr("alt")?.trim() ||
+        "";
+      if (!title || title.length < 3) return;
+
+      const priceText = card
+        .find(".js-price-display, .item-price, .price, .precio, strong, span")
+        .filter((__, node) => /\$\s*\d/.test($(node).text()))
+        .first()
+        .text()
+        .trim();
+
+      const precio = parseArgentinePrice(priceText || card.text());
+      const href = card.find("a").first().attr("href");
+      const productoUrl = absolutizeUrl(href, origin);
+      const imagenUrl = extractTiendanubeImage($, card, origin);
+
+      if (!results.some((r) => r.titulo.toLowerCase() === title.toLowerCase())) {
+        results.push({
+          fuente,
+          titulo: title.replace(/\s+/g, " ").slice(0, 140),
+          bodega: card.find(".brand, .bodega, .marca").first().text().trim(),
+          precio,
+          moneda: "ARS",
+          imagenUrl,
+          productoUrl: productoUrl || url,
+        });
+      }
+    });
+    if (results.length > 0) break;
+  }
+
+  return { matches: results };
+}
+
+async function scrapeEnotek(query: string): Promise<ScrapeStoreResult> {
+  return scrapeTiendanubeStore(query, "https://enotek.com.ar", "enotek.com.ar");
+}
+
+async function scrapeVinosDelNorte(query: string): Promise<ScrapeStoreResult> {
+  return scrapeTiendanubeStore(
+    query,
+    "https://www.vinosdelnorte.com.ar",
+    "vinosdelnorte.com.ar"
+  );
+}
+
+async function scrapeLigier(query: string): Promise<ScrapeStoreResult> {
+  const encoded = encodeURIComponent(query.trim());
+  const url = `https://ligier.com.ar/productos?q=${encoded}`;
+  const outcome = await fetchHtmlWithStatus(url);
+  if (!outcome.ok || !outcome.html) {
+    return {
+      matches: [],
+      unavailable: outcome.reason ? { fuente: "ligier.com.ar", motivo: outcome.reason } : undefined,
+    };
+  }
+  const html = outcome.html;
+
+  const $ = cheerio.load(html);
+  const results: ServerStoreMatch[] = [];
+
+  $("a[href^='/productos/']").each((_, linkEl) => {
+    if (results.length >= 6) return;
+    const link = $(linkEl);
+    const href = link.attr("href") || "";
+    const card = link.closest("div.group, article, li, div.border");
+    const scope = card.length ? card : link.parent();
+
+    const img = scope.find("img").first();
+    const altTitle = img.attr("alt")?.trim() || "";
+    const rawText = scope.text().replace(/\s+/g, " ").trim();
+    const title =
+      altTitle ||
+      scope.find("h2, h3, h4, p").first().text().trim() ||
+      link.text().trim();
+
+    if (!title || title.length < 3) return;
+
+    // Extract single bottle price (first ARS price before "llevando 6")
+    const priceMatch = rawText.match(/\$\s*[\d.]+(?:,\d{1,2})?/);
+    const precio = parseArgentinePrice(priceMatch?.[0]);
+
+    // Extract winery & varietal metadata if present (e.g. "Malbec · Argentina · 750 ml")
+    const metaMatch = rawText.match(/([A-Za-zÁÉÍÓÚáéíóúñÑ\s]+)\s*·\s*([A-Za-zÁÉÍÓÚáéíóúñÑ\s]+)\s*·\s*\d+\s*ml/);
+    const varietal = metaMatch?.[1]?.trim();
+
+    // Decode Next.js image proxy URL if used
+    let imagenUrl = "";
+    const rawImg =
+      img.attr("srcset")?.split(",")[0]?.trim()?.split(" ")[0] ||
+      img.attr("src") ||
+      "";
+    if (rawImg.includes("/_next/image")) {
+      try {
+        const parsed = new URL(rawImg, "https://ligier.com.ar");
+        imagenUrl = parsed.searchParams.get("url") || "";
+      } catch {
+        imagenUrl = "";
+      }
+    } else if (rawImg && !rawImg.startsWith("data:")) {
+      imagenUrl = absolutizeUrl(rawImg, "https://ligier.com.ar");
+    }
+
+    // Bodega appears as short text line just before title in Ligier cards
+    let bodega = "";
+    if (altTitle && rawText.includes(altTitle)) {
+      const prefix = rawText.split(altTitle)[0].replace(/^\d+×\d+\s*/, "").trim();
+      if (prefix && prefix.length <= 45) {
+        bodega = prefix;
+      }
+    }
+
+    const cleanHref = href.split("#")[0];
+    const productoUrl = absolutizeUrl(cleanHref, "https://ligier.com.ar");
+    if (!results.some((r) => r.productoUrl === productoUrl)) {
+      results.push({
+        fuente: "ligier.com.ar",
+        titulo: title.slice(0, 140),
+        bodega,
+        varietal,
+        precio,
+        moneda: "ARS",
+        imagenUrl,
+        productoUrl,
+      });
+    }
+  });
+
+  return { matches: results };
+}
+
+async function searchStoresViaGemini(query: string): Promise<ServerStoreMatch[]> {
+  try {
+    const ai = getAiClient();
+    const prompt = `Buscá "${query}" en vinotecas argentinas (espaciovino, bebiendoestrellas, enotek, ligier, vinosdelnorte). Devolvé solo JSON {"matches":[{"fuente":"","titulo":"","bodega":"","varietal":"","cosecha":"","precio":null,"imagenUrl":"","productoUrl":""}]}. Precio ARS entero o null. Omití texto extra.`;
+
+    const groundingModels = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"] as const;
+    let rawText = "";
+    let lastResponse: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
+
+    for (const model of groundingModels) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            tools: [{ googleSearch: {} }],
+            abortSignal: AbortSignal.timeout(12000),
+            thinkingConfig: {
+              thinkingLevel:
+                model === "gemini-3.1-flash-lite"
+                  ? ThinkingLevel.MINIMAL
+                  : ThinkingLevel.LOW,
+            },
+          },
+        });
+        lastResponse = response;
+        rawText = (response.text ?? "").trim();
+        if (rawText) break;
+      } catch (err) {
+        const info = isQuotaOrModelError(err);
+        if (!info.isQuota && !info.isModelNotFound && !info.isTransient) {
+          throw err;
+        }
+      }
+    }
+
+    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+    const matches: ServerStoreMatch[] = [];
+
+    const resolveFuente = (urlStr: string, rawFuente: string): ServerStoreMatch["fuente"] => {
+      const target = `${urlStr} ${rawFuente}`.toLowerCase();
+      if (target.includes("espaciovino")) return "espaciovino.com.ar";
+      if (target.includes("bebiendoestrellas")) return "bebiendoestrellas.com.ar";
+      if (target.includes("enotek")) return "enotek.com.ar";
+      if (target.includes("ligier")) return "ligier.com.ar";
+      if (target.includes("vinosdelnorte")) return "vinosdelnorte.com.ar";
+      return "web";
+    };
+
+    if (jsonMatch) {
+      try {
+        const parsed = JSON.parse(jsonMatch[0]);
+        if (Array.isArray(parsed.matches)) {
+          for (const item of parsed.matches) {
+            if (!item?.titulo) continue;
+            const urlStr = String(item.productoUrl || "");
+            const fuente = resolveFuente(urlStr, String(item.fuente || ""));
+            matches.push({
+              fuente,
+              titulo: String(item.titulo),
+              bodega: String(item.bodega || ""),
+              varietal: item.varietal ? String(item.varietal) : undefined,
+              cosecha: item.cosecha ? String(item.cosecha) : undefined,
+              precio: typeof item.precio === "number" && item.precio > 0 ? Math.round(item.precio) : null,
+              moneda: "ARS",
+              imagenUrl: String(item.imagenUrl || ""),
+              productoUrl: urlStr,
+              descripcion: item.descripcion ? String(item.descripcion) : undefined,
+            });
+          }
+        }
+      } catch {
+        // Ignore JSON parse fallback
+      }
+    }
+
+    const chunks = lastResponse?.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+    for (const chunk of chunks) {
+      const uri = chunk.web?.uri || "";
+      const title = chunk.web?.title || "";
+      const fuente = resolveFuente(uri, "");
+      if (fuente !== "web" && !matches.some((m) => m.productoUrl === uri)) {
+        matches.push({
+          fuente,
+          titulo:
+            title
+              .replace(/\s*[-|]\s*(Espacio Vino|Bebiendo Estrellas|Enotek|Ligier|Vinos del Norte).*$/i, "")
+              .trim() || query,
+          bodega: "",
+          precio: null,
+          moneda: "ARS",
+          imagenUrl: "",
+          productoUrl: uri,
+        });
+      }
+    }
+
+    return matches;
+  } catch (err) {
+    console.error("Gemini store search error:", err);
+    return [];
+  }
+}
+
+const VARIETAL_KEYWORDS = new Set([
+  "malbec",
+  "cabernet",
+  "franc",
+  "sauvignon",
+  "chardonnay",
+  "syrah",
+  "shiraz",
+  "merlot",
+  "bonarda",
+  "pinot",
+  "noir",
+  "gris",
+  "torrontes",
+  "blend",
+  "petit",
+  "verdot",
+  "tannat",
+  "criolla",
+  "semillon",
+  "viognier",
+  "riesling",
+  "tempranillo",
+  "sangiovese",
+  "garnacha",
+  "chenin",
+  "rose",
+  "rosado",
+  "brut",
+  "extra",
+  "nature",
+]);
+
+const GENERIC_QUERY_STOPWORDS = new Set([
+  "de",
+  "del",
+  "la",
+  "el",
+  "los",
+  "las",
+  "y",
+  "en",
+  "con",
+  "sin",
+  "para",
+  "por",
+  "un",
+  "una",
+  "vino",
+  "vinos",
+  "wine",
+  "wines",
+  "bodega",
+  "bodegas",
+  "finca",
+  "viña",
+  "vina",
+  "estate",
+  "reserva",
+  "gran",
+  "alta",
+  "tinto",
+  "blanco",
+  "espumante",
+  "dulce",
+  "organico",
+  "organic",
+  "natural",
+  "botella",
+  "estuche",
+  "ml",
+  "cc",
+  "750",
+  "1500",
+  "argentina",
+  "mendoza",
+  "salta",
+  "patagonia",
+  "valle",
+  "uco",
+]);
+
+function normalizeAsciiLower(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+}
+
+function dedupeWords(text: string): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of text.trim().split(/\s+/)) {
+    const key = normalizeAsciiLower(part);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(part);
+  }
+  return out.join(" ");
+}
+
+function tokenizeQuery(text: string): string[] {
+  return normalizeAsciiLower(text)
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 3);
+}
+
+function tokenMatchesText(token: string, haystack: string): boolean {
+  if (!token || !haystack) return false;
+  if (token.length >= 4) {
+    return haystack.includes(token);
+  }
+  return new RegExp(`\\b${token}\\b`, "i").test(haystack);
+}
+
+const REGION_GROUPS: Array<{ key: string; keywords: string[]; wineries: string[] }> = [
+  {
+    key: "valle de uco",
+    keywords: ["valle de uco", "uco", "gualtallary", "altamira", "vista flores", "tupungato", "tunuyan", "san carlos", "los chacayes", "la consulta"],
+    wineries: ["zuccardi", "salentein", "piedra infinita", "domaine bousquet", "altar uco", "diamandes", "monteviejo", "cuvelier", "clos de los siete", "atamisque", "zorzal", "riglos"],
+  },
+  {
+    key: "lujan de cuyo",
+    keywords: ["lujan de cuyo", "lujan", "agrelo", "vistalba", "las compuertas", "perdriel", "chacras de coria", "lunlunta"],
+    wineries: ["catena", "luigi bosca", "norton", "susana balbo", "vistalba", "bressia", "casarena", "mendel", "durigutti", "decero", "nieto senetiner", "lagarde", "terrazas", "chandon", "kaiken", "renacer", "alta vista", "vina cobos", "achaval"],
+  },
+  {
+    key: "gualtallary",
+    keywords: ["gualtallary", "tupungato"],
+    wineries: ["zuccardi", "catena", "adrianna", "altar uco", "zorzal", "domaine bousquet", "rutini", "riccitelli"],
+  },
+  {
+    key: "paraje altamira",
+    keywords: ["altamira", "paraje altamira", "san carlos"],
+    wineries: ["zuccardi", "piedra infinita", "catena", "finca suarez", "altos las hormigas", "achaval"],
+  },
+  {
+    key: "salta",
+    keywords: ["salta", "cafayate", "valles calchaquies", "tolombon", "molinos"],
+    wineries: ["colome", "amalaya", "el esteco", "etchart", "piattelli", "san pedro de yacochuya"],
+  },
+  {
+    key: "patagonia",
+    keywords: ["patagonia", "neuquen", "rio negro", "san patricio del chanar", "general roca", "alto valle"],
+    wineries: ["fin del mundo", "schroeder", "saurus", "humberto canale", "chacra", "barda"],
+  },
+  {
+    key: "san juan",
+    keywords: ["san juan", "valle de pedernal", "pedernal", "calingasta", "tulum", "zonda"],
+    wineries: ["finca las moras", "callia", "graffigna", "pyros", "fuego blanco"],
+  },
+  {
+    key: "mendoza",
+    keywords: ["mendoza", "maipu", "valle de uco", "lujan de cuyo", "gualtallary", "altamira", "agrelo", "perdriel", "vistalba", "las compuertas", "san martin"],
+    wineries: ["catena", "zuccardi", "luigi bosca", "rutini", "trapiche", "norton", "salentein", "susana balbo", "el enemigo", "lopez", "weinert", "escorihuela", "bianchi", "trivento", "flichman"],
+  },
+];
+
+function resolveRegionTokens(regionRaw: string): {
+  specificTokens: string[];
+  wineries: string[];
+  groupKey: string | null;
+} {
+  const norm = normalizeAsciiLower(regionRaw);
+  if (!norm) return { specificTokens: [], wineries: [], groupKey: null };
+
+  for (const grp of REGION_GROUPS) {
+    if (grp.keywords.some((kw) => norm.includes(kw))) {
+      return {
+        specificTokens: grp.keywords,
+        wineries: grp.wineries,
+        groupKey: grp.key,
+      };
+    }
+  }
+  const tokens = tokenizeQuery(norm).filter((t) => !GENERIC_QUERY_STOPWORDS.has(t));
+  return {
+    specificTokens: tokens.length > 0 ? tokens : tokenizeQuery(norm),
+    wineries: [],
+    groupKey: null,
+  };
+}
+
+function filterAndRankMatches(
+  matches: ServerStoreMatch[],
+  params: {
+    nombre: string;
+    bodega: string;
+    varietal: string;
+    region?: string;
+    query: string;
+    strictFilters?: { varietal?: boolean; region?: boolean };
+  }
+): ServerStoreMatch[] {
+  if (matches.length === 0) return [];
+
+  const nombreRawTokens = tokenizeQuery(params.nombre);
+  const bodegaRawTokens = tokenizeQuery(params.bodega);
+  const varietalTokens = tokenizeQuery(params.varietal);
+  const queryRawTokens = tokenizeQuery(params.query);
+  const regionInfo = resolveRegionTokens(params.region || "");
+
+  const identityNombreTokens = nombreRawTokens.filter(
+    (t) => !GENERIC_QUERY_STOPWORDS.has(t) && !VARIETAL_KEYWORDS.has(t)
+  );
+  const identityBodegaTokens = bodegaRawTokens.filter(
+    (t) => !GENERIC_QUERY_STOPWORDS.has(t) && !VARIETAL_KEYWORDS.has(t)
+  );
+  const allIdentityTokens = Array.from(
+    new Set([...identityNombreTokens, ...identityBodegaTokens])
+  );
+
+  // If user only typed a generic query string (e.g. from StoreSearchView), extract identity tokens from query
+  const fallbackIdentityTokens = queryRawTokens.filter(
+    (t) => !GENERIC_QUERY_STOPWORDS.has(t) && !VARIETAL_KEYWORDS.has(t)
+  );
+  const identityTokens =
+    allIdentityTokens.length > 0 ? allIdentityTokens : fallbackIdentityTokens;
+
+  const normalizedNombre = normalizeAsciiLower(params.nombre);
+  const normalizedVarietal = normalizeAsciiLower(params.varietal);
+  const strictVarietal = Boolean(params.strictFilters?.varietal || (!params.nombre && varietalTokens.length > 0));
+  const strictRegion = Boolean(params.strictFilters?.region && !params.nombre && !params.bodega);
+
+  const scored: Array<{ item: ServerStoreMatch; score: number; identityHits: number }> = [];
+
+  for (const item of matches) {
+    const haystack = normalizeAsciiLower(
+      `${item.titulo} ${item.bodega} ${item.varietal || ""} ${item.region || ""} ${item.productoUrl} ${item.descripcion || ""}`
+    );
+    const titleAndVarietal = normalizeAsciiLower(`${item.titulo} ${item.varietal || ""}`);
+
+    const identityHits = identityTokens.filter((tok) => tokenMatchesText(tok, haystack)).length;
+
+    // Hard relevance gate: if user asked for a specific wine/winery identity (e.g. "Sacha", "Angelica Zapata"),
+    // reject any unrelated fallback product that doesn't match ANY identity token.
+    if (identityTokens.length > 0 && identityHits === 0) {
+      continue;
+    }
+
+    let score = identityHits * 25;
+
+    const nombreHits = identityNombreTokens.filter((tok) => tokenMatchesText(tok, haystack)).length;
+    const bodegaHits = identityBodegaTokens.filter((tok) => tokenMatchesText(tok, haystack)).length;
+    score += nombreHits * 15 + bodegaHits * 10;
+
+    if (normalizedNombre && normalizedNombre.length >= 4 && normalizeAsciiLower(item.titulo).includes(normalizedNombre)) {
+      score += 40;
+    }
+
+    if (varietalTokens.length > 0) {
+      const varHits = varietalTokens.filter((tok) => tokenMatchesText(tok, titleAndVarietal)).length;
+      const varHitsFull = varietalTokens.filter((tok) => tokenMatchesText(tok, haystack)).length;
+      const conflictingVarietal = Array.from(VARIETAL_KEYWORDS).some(
+        (vk) =>
+          !varietalTokens.includes(vk) &&
+          !(varietalTokens.includes("cabernet") && (vk === "franc" || vk === "sauvignon")) &&
+          !(varietalTokens.includes("pinot") && (vk === "noir" || vk === "gris")) &&
+          tokenMatchesText(vk, titleAndVarietal)
+      );
+
+      if (varHits === varietalTokens.length) {
+        score += 28;
+      } else if (varHitsFull > 0) {
+        score += 12;
+      } else if (conflictingVarietal) {
+        // When user explicitly selected a varietal filter tag or searched without a product name, drop conflicting varietals
+        if (strictVarietal) {
+          continue;
+        }
+        score -= 22;
+      } else if (strictVarietal && !params.nombre) {
+        continue;
+      }
+    }
+
+    if (regionInfo.specificTokens.length > 0) {
+      const regionMatchInText = regionInfo.specificTokens.some((kw) => haystack.includes(kw));
+      const regionMatchByWinery = regionInfo.wineries.some((w) => haystack.includes(w));
+      const explicitOtherRegion = REGION_GROUPS.some(
+        (grp) =>
+          grp.key !== regionInfo.groupKey &&
+          grp.key !== "mendoza" &&
+          regionInfo.groupKey !== "mendoza" &&
+          grp.keywords.some((kw) => normalizeAsciiLower(item.region || item.titulo).includes(kw))
+      );
+
+      if (explicitOtherRegion && !regionMatchInText) {
+        continue;
+      }
+      if (regionMatchInText) {
+        score += 24;
+      } else if (regionMatchByWinery) {
+        score += 14;
+      } else if (strictRegion) {
+        continue;
+      }
+    }
+
+    if (item.imagenUrl) score += 4;
+    if (item.precio !== null) score += 5;
+
+    scored.push({ item, score, identityHits });
+  }
+
+  // If multi-token identity search found high-overlap matches (>= 2 tokens), drop single weak matches when appropriate
+  const maxIdentityHits = scored.reduce((m, x) => Math.max(m, x.identityHits), 0);
+  const filtered =
+    identityTokens.length >= 2 && maxIdentityHits >= 2
+      ? scored.filter((s) => s.identityHits >= Math.min(2, maxIdentityHits))
+      : scored;
+
+  return filtered
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.item);
+}
+
+async function runStoreScrapePass(query: string): Promise<{
+  matches: ServerStoreMatch[];
+  unavailableSources: UnavailableSource[];
+}> {
+  if (!query.trim()) return { matches: [], unavailableSources: [] };
+  const results = await Promise.all([
+    scrapeEspacioVino(query),
+    scrapeBebiendoEstrellas(query),
+    scrapeEnotek(query),
+    scrapeLigier(query),
+    scrapeVinosDelNorte(query),
+  ]);
+
+  const unavailableSources: UnavailableSource[] = [];
+  for (const r of results) {
+    if (r.unavailable) {
+      unavailableSources.push(r.unavailable);
+    }
+  }
+
+  // Ordered priority: ligier, enotek, bebiendoestrellas, espaciovino, vinosdelnorte
+  const [ev, be, enotek, ligier, vn] = results;
+  return {
+    matches: [
+      ...ligier.matches,
+      ...enotek.matches,
+      ...be.matches,
+      ...ev.matches,
+      ...vn.matches,
+    ],
+    unavailableSources,
+  };
+}
+
+async function searchArgentineStores(
+  primaryQuery: string,
+  fallbackQueries: string[] = [],
+  options: { allowAiFallback?: boolean } = {}
+): Promise<{
+  matches: ServerStoreMatch[];
+  unavailableSources: UnavailableSource[];
+}> {
+  if (!primaryQuery.trim()) return { matches: [], unavailableSources: [] };
+
+  const unavailableMap = new Map<string, UnavailableSource>();
+  const combined: ServerStoreMatch[] = [];
+
+  const mergeMatches = (incoming: ServerStoreMatch[]) => {
+    for (const item of incoming) {
+      const dup = combined.find(
+        (c) =>
+          (item.productoUrl && c.productoUrl === item.productoUrl) ||
+          (c.fuente === item.fuente && c.titulo.toLowerCase() === item.titulo.toLowerCase())
+      );
+      if (!dup) combined.push(item);
+    }
+  };
+
+  const pass1 = await runStoreScrapePass(primaryQuery);
+  mergeMatches(pass1.matches);
+  for (const u of pass1.unavailableSources) unavailableMap.set(u.fuente, u);
+
+  // If primary combined query returned fewer than 2 items (e.g. overly specific query), try fallback sub-queries
+  if (combined.length < 2) {
+    for (const fb of fallbackQueries) {
+      if (!fb.trim() || normalizeAsciiLower(fb) === normalizeAsciiLower(primaryQuery)) continue;
+      const fbPass = await runStoreScrapePass(fb);
+      mergeMatches(fbPass.matches);
+      for (const u of fbPass.unavailableSources) {
+        if (!unavailableMap.has(u.fuente)) unavailableMap.set(u.fuente, u);
+      }
+      if (combined.length >= 4) break;
+    }
+  }
+
+  // Only invoke Gemini search grounding when explicitly allowed AND direct scraping found no priced match
+  const hasPricedMatch = combined.some((item) => item.precio !== null);
+  if (options.allowAiFallback && !hasPricedMatch) {
+    const geminiMatches = await searchStoresViaGemini(primaryQuery);
+    for (const gm of geminiMatches) {
+      const duplicate = combined.find(
+        (c) =>
+          (gm.productoUrl && c.productoUrl === gm.productoUrl) ||
+          c.titulo.toLowerCase() === gm.titulo.toLowerCase()
+      );
+      if (duplicate) {
+        if (!duplicate.precio && gm.precio) duplicate.precio = gm.precio;
+        if (!duplicate.bodega && gm.bodega) duplicate.bodega = gm.bodega;
+        if (!duplicate.imagenUrl && gm.imagenUrl) duplicate.imagenUrl = gm.imagenUrl;
+        if (!duplicate.varietal && gm.varietal) duplicate.varietal = gm.varietal;
+      } else {
+        combined.push(gm);
+      }
+    }
+  }
+
+  const sorted = combined.sort((a, b) => {
+    const scoreA = (a.fuente !== "web" ? 10 : 0) + (a.precio ? 5 : 0) + (a.imagenUrl ? 2 : 0);
+    const scoreB = (b.fuente !== "web" ? 10 : 0) + (b.precio ? 5 : 0) + (b.imagenUrl ? 2 : 0);
+    return scoreB - scoreA;
+  });
+
+  return {
+    matches: sorted,
+    unavailableSources: Array.from(unavailableMap.values()),
+  };
+}
+
+function isQuotaOrModelError(err: unknown): {
+  isQuota: boolean;
+  isModelNotFound: boolean;
+  isTransient: boolean;
+  message: string;
+} {
+  const name = err instanceof Error ? err.name : "";
+  const msg = err instanceof Error ? err.message : String(err || "");
+  const isQuota = msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("quota");
+  const isModelNotFound = msg.includes("404") || msg.includes("NOT_FOUND");
+  const isTransient =
+    name === "TimeoutError" ||
+    name === "AbortError" ||
+    msg.includes("503") ||
+    msg.includes("504") ||
+    msg.includes("UNAVAILABLE") ||
+    msg.includes("DEADLINE_EXCEEDED") ||
+    msg.includes("high demand") ||
+    msg.includes("overloaded") ||
+    msg.includes("500") ||
+    msg.includes("INTERNAL") ||
+    /timeout|aborted/i.test(msg);
+  return { isQuota, isModelNotFound, isTransient, message: msg };
+}
+
+interface ImageSearchCandidate {
+  id: string;
+  title: string;
+  imageUrl: string;
+  thumbUrl: string;
+  pageUrl: string;
+  sourceHost: string;
+  width?: number;
+  height?: number;
+}
+
+const WATERMARK_STOCK_DOMAINS = [
+  "shutterstock.com",
+  "istockphoto.com",
+  "dreamstime.com",
+  "123rf.com",
+  "depositphotos.com",
+  "alamy.com",
+  "vecteezy.com",
+  "gettyimages.com",
+];
+
+function extractHost(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "").toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function isDisallowedStockImage(url: string): boolean {
+  const lower = url.toLowerCase();
+  if (lower.endsWith(".svg") || lower.includes("format=svg")) return true;
+  return WATERMARK_STOCK_DOMAINS.some((domain) => lower.includes(domain));
+}
+
+const IMAGE_GENERIC_TOKENS = new Set([
+  "vino", "vinos", "wine", "wines", "vinho", "vinhos", "botella", "botellas", "bottle",
+  "tinto", "blanco", "rosado", "rose", "espumante", "dulce", "malbec", "cabernet",
+  "sauvignon", "franc", "chardonnay", "torrontes", "syrah", "merlot", "pinot", "noir",
+  "bonarda", "blend", "corte", "reserva", "gran", "estate", "bodega", "bodegas",
+  "finca", "vina", "vinedo", "argentina", "argentino", "mendoza", "salta", "patagonia",
+  "san", "juan", "valle", "uco", "de", "del", "la", "el", "los", "las", "con", "sin",
+  "para", "por", "en", "un", "una", "al", "ml", "cc", "750", "750ml", "750cc", "1500",
+]);
+
+const SPANISH_STOPWORDS = new Set([
+  "de", "del", "la", "el", "los", "las", "con", "sin", "para", "por", "en", "un", "una", "al", "lo", "es", "se", "su",
+]);
+
+const WINE_CONTEXT_REGEX =
+  /\b(vino|vinos|wine|wines|vinho|vinhos|malbec|cabernet|merlot|syrah|shiraz|chardonnay|torrontes|sauvignon|pinot|rose|rosado|tinto|blanco|espumante|champagne|brut|botella|bottle|vinoteca|bodega|winery|vivino|descorchados|750ml|750cc|1500cc|magnum|cosecha|vintage|blend|crianza|cepa|varietal|enoteca|vineria|licoreria|organico)\b/i;
+
+const NEWS_OR_SOCIAL_HOSTS = [
+  "pinterest.",
+  "facebook.com",
+  "fbsbx.com",
+  "instagram.com",
+  "youtube.com",
+  "youtu.be",
+  "tiktok.com",
+  "twitter.com",
+  "x.com",
+  "reddit.com",
+  "ambito.com",
+  "infobae.com",
+  "clarin.com",
+  "lanacion.com",
+  "cronista.com",
+  "economis.com.ar",
+  "diariodecultura.com.ar",
+];
+
+const WINE_STORE_BOOST_HOSTS = [
+  "espaciovino.com.ar",
+  "bebiendoestrellas.com.ar",
+  "enotek.com.ar",
+  "ligier.com.ar",
+  "vinosdelnorte.com.ar",
+  "vivino.com",
+  "mercadolibre.com",
+  "frappera.com",
+  "soloporgusto.com",
+  "vinomanos.com",
+];
+
+let googleGroundingCooldownUntil = 0;
+
+function normalizeForImageMatch(text: string): string {
+  return (text || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isLikelyVintageYear(token: string): boolean {
+  if (!/^\d{4}$/.test(token)) return false;
+  const n = Number(token);
+  return n >= 1985 && n <= 2030;
+}
+
+function extractCoreIdentityTokens(text: string): string[] {
+  const tokens = normalizeForImageMatch(text).split(" ").filter(Boolean);
+  const specific = Array.from(
+    new Set(
+      tokens.filter((t) => {
+        if (SPANISH_STOPWORDS.has(t) || IMAGE_GENERIC_TOKENS.has(t)) return false;
+        if (isLikelyVintageYear(t)) return false;
+        // Keep 2-char brand codes like DV, RD, 45 or numeric brands like 1884, 1919
+        if (/^\d{2,4}$/.test(t)) return true;
+        return t.length >= 2;
+      })
+    )
+  );
+  if (specific.length > 0) return specific;
+  // Fallback: if query consists only of generic wine words (e.g. "Gran Reserva Malbec"), keep them all
+  return Array.from(
+    new Set(
+      tokens.filter(
+        (t) =>
+          t.length >= 2 &&
+          !SPANISH_STOPWORDS.has(t) &&
+          t !== "vino" &&
+          t !== "vinos" &&
+          t !== "wine" &&
+          t !== "wines" &&
+          t !== "botella" &&
+          !isLikelyVintageYear(t)
+      )
+    )
+  );
+}
+
+async function fetchBingImageCandidates(query: string): Promise<ImageSearchCandidate[]> {
+  const url = `https://www.bing.com/images/async?q=${encodeURIComponent(query)}&first=1&count=35&adlt=moderate`;
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+      "Accept-Language": "es-AR,es;q=0.9,en;q=0.8",
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    },
+    signal: AbortSignal.timeout(7000),
+  });
+
+  if (!res.ok) return [];
+  const html = await res.text();
+  const $ = cheerio.load(html);
+  const candidates: ImageSearchCandidate[] = [];
+  const seenUrls = new Set<string>();
+
+  $("a.iusc").each((idx, el) => {
+    if (candidates.length >= 30) return;
+    const rawMeta = $(el).attr("m");
+    if (!rawMeta) return;
+    try {
+      const data = JSON.parse(rawMeta) as {
+        murl?: string;
+        turl?: string;
+        purl?: string;
+        t?: string;
+        w?: number;
+        h?: number;
+      };
+      const rawImageUrl = (data.murl || "").trim();
+      const rawThumbUrl = (data.turl || rawImageUrl).trim();
+      if (!rawImageUrl.startsWith("http")) return;
+      if (isDisallowedStockImage(rawImageUrl)) return;
+
+      const hrefAttr = $(el).attr("href") || "";
+      const expwMatch = hrefAttr.match(/[?&]expw=(\d+)/);
+      const exphMatch = hrefAttr.match(/[?&]exph=(\d+)/);
+      const width = typeof data.w === "number" ? data.w : expwMatch ? Number(expwMatch[1]) : undefined;
+      const height = typeof data.h === "number" ? data.h : exphMatch ? Number(exphMatch[1]) : undefined;
+
+      if (width && width < 160) return;
+      if (height && height < 160) return;
+      // Reject ultra-wide horizontal editorial/collage banners
+      if (width && height && width > height * 2.15) return;
+
+      const isFbsbx = rawImageUrl.includes("lookaside.fbsbx.com");
+      const imageUrl = isFbsbx && rawThumbUrl.startsWith("http") ? rawThumbUrl : rawImageUrl;
+      const thumbUrl = rawThumbUrl.startsWith("http") ? rawThumbUrl : imageUrl;
+
+      const dedupeKey = imageUrl.split("?")[0].toLowerCase();
+      if (seenUrls.has(dedupeKey)) return;
+      seenUrls.add(dedupeKey);
+
+      const pageUrl = (data.purl || "").trim();
+      const sourceHost = extractHost(pageUrl || rawImageUrl);
+      const rawTitle = (data.t || $(el).attr("aria-label") || query).trim();
+
+      candidates.push({
+        id: `img-${idx}-${candidates.length}`,
+        title: rawTitle.replace(/\s+/g, " ").slice(0, 120),
+        imageUrl,
+        thumbUrl,
+        pageUrl,
+        sourceHost,
+        width,
+        height,
+      });
+    } catch {
+      // Ignore malformed result metadata
+    }
+  });
+
+  return candidates;
+}
+
+async function fetchDuckDuckGoImageCandidates(query: string): Promise<ImageSearchCandidate[]> {
+  try {
+    const pageRes = await fetch(
+      `https://duckduckgo.com/?q=${encodeURIComponent(query)}&iax=images&ia=images`,
+      {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        },
+        signal: AbortSignal.timeout(5500),
+      }
+    );
+    if (!pageRes.ok) return [];
+    const pageHtml = await pageRes.text();
+    const vqdMatch = pageHtml.match(/vqd=["']?([^"&']+)/);
+    if (!vqdMatch?.[1]) return [];
+
+    const apiRes = await fetch(
+      `https://duckduckgo.com/i.js?l=ar-es&o=json&q=${encodeURIComponent(
+        query
+      )}&vqd=${encodeURIComponent(vqdMatch[1])}&f=,,,,,&p=1`,
+      {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          Referer: "https://duckduckgo.com/",
+        },
+        signal: AbortSignal.timeout(5500),
+      }
+    );
+    if (!apiRes.ok) return [];
+    const data = (await apiRes.json()) as {
+      results?: Array<{
+        title?: string;
+        image?: string;
+        thumbnail?: string;
+        url?: string;
+        width?: number;
+        height?: number;
+      }>;
+    };
+
+    const out: ImageSearchCandidate[] = [];
+    for (const [idx, item] of (data.results || []).entries()) {
+      const rawImageUrl = (item.image || "").trim();
+      const rawThumbUrl = (item.thumbnail || rawImageUrl).trim();
+      if (!rawImageUrl.startsWith("http") || isDisallowedStockImage(rawImageUrl)) continue;
+      if (typeof item.width === "number" && item.width > 0 && item.width < 160) continue;
+      if (typeof item.height === "number" && item.height > 0 && item.height < 160) continue;
+      if (
+        typeof item.width === "number" &&
+        typeof item.height === "number" &&
+        item.width > item.height * 2.15
+      ) {
+        continue;
+      }
+
+      const isFbsbx = rawImageUrl.includes("lookaside.fbsbx.com");
+      const imageUrl = isFbsbx && rawThumbUrl.startsWith("http") ? rawThumbUrl : rawImageUrl;
+      const pageUrl = (item.url || "").trim();
+      out.push({
+        id: `ddg-${idx}`,
+        title: (item.title || query).replace(/\s+/g, " ").slice(0, 120),
+        imageUrl,
+        thumbUrl: rawThumbUrl.startsWith("http") ? rawThumbUrl : imageUrl,
+        pageUrl,
+        sourceHost: extractHost(pageUrl || rawImageUrl),
+        width: item.width,
+        height: item.height,
+      });
+      if (out.length >= 25) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchGoogleGroundedProductImages(query: string): Promise<ImageSearchCandidate[]> {
+  if (!process.env.GEMINI_API_KEY || Date.now() < googleGroundingCooldownUntil) {
+    return [];
+  }
+  try {
+    const ai = getAiClient();
+    const resp = await ai.models.generateContent({
+      model: "gemini-3.1-flash-lite",
+      contents: `URLs producto vino "${query}".`,
+      config: {
+        tools: [{ googleSearch: {} }],
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        abortSignal: AbortSignal.timeout(9000),
+      },
+    });
+    const metadata = resp.candidates?.[0]?.groundingMetadata as
+      | { groundingChunks?: Array<{ web?: { uri?: string; title?: string } }> }
+      | undefined;
+    const chunks = (metadata?.groundingChunks || [])
+      .filter((c) => c.web?.uri && c.web.uri.startsWith("http"))
+      .slice(0, 4);
+
+    if (chunks.length === 0) return [];
+
+    const fetched = await Promise.all(
+      chunks.map(async (chunk, idx): Promise<ImageSearchCandidate | null> => {
+        const pageUrl = chunk.web?.uri || "";
+        const outcome = await fetchHtmlWithStatus(pageUrl, 4000);
+        if (!outcome.ok || !outcome.html) return null;
+        const $ = cheerio.load(outcome.html);
+        const ogImg =
+          $('meta[property="og:image"]').attr("content") ||
+          $('meta[name="twitter:image"]').attr("content") ||
+          "";
+        const resolvedUrl = absolutizeUrl(ogImg.trim(), new URL(outcome.finalUrl || pageUrl).origin);
+        if (!resolvedUrl.startsWith("http") || isDisallowedStockImage(resolvedUrl)) return null;
+        const title =
+          $('meta[property="og:title"]').attr("content")?.trim() ||
+          chunk.web?.title ||
+          query;
+        return {
+          id: `gg-${idx}`,
+          title: title.replace(/\s+/g, " ").slice(0, 120),
+          imageUrl: resolvedUrl,
+          thumbUrl: resolvedUrl,
+          pageUrl: outcome.finalUrl || pageUrl,
+          sourceHost: extractHost(outcome.finalUrl || pageUrl),
+        };
+      })
+    );
+
+    return fetched.filter((x): x is ImageSearchCandidate => Boolean(x));
+  } catch (err) {
+    const info = isQuotaOrModelError(err);
+    if (info.isQuota) {
+      googleGroundingCooldownUntil = Date.now() + 5 * 60 * 1000;
+    }
+    return [];
+  }
+}
+
+function hasExactWord(haystack: string, token: string): boolean {
+  if (token.length <= 2) {
+    return new RegExp(`(?:^|\\s)${token}(?:$|\\s)`).test(haystack);
+  }
+  return haystack.includes(token);
+}
+
+const SPIRIT_BEVERAGE_REGEX =
+  /\b(whiskey|whisky|bourbon|scotch|vodka|gin|ginebra|london dry|tequila|mezcal|fernet|aperitivo|campari|aperol|cynar|gancia|vermouth|vermut|cinzano|carpano|cognac|conac|brandy|armagnac|rum|ron|cachaca|grappa|pisco|amaro|licor|liqueur|baileys|amarula|jagermeister|limoncello|cointreau|sambuca|triple sec|destilado|destilados|spirit|spirits|single malt)\b/i;
+
+const BEER_CONFLICT_REGEX =
+  /\b(cerveza|cervezas|beer|ale|ipa|apa|lager|stout|pilsner|porter|weisse|weissbier)\b/i;
+
+const VALID_BEVERAGE_TYPES = [
+  "Tinto",
+  "Blanco",
+  "Rosado",
+  "Espumante",
+  "Dulce",
+  "Vermut",
+  "Aperitivo",
+  "Cerveza",
+  "Whisky",
+  "Gin",
+  "Vodka",
+  "Ron",
+  "Tequila",
+  "Cognac",
+  "Licor",
+  "Destilado",
+  "Otro",
+] as const;
+
+const NON_WINE_CATEGORY_SET = new Set<string>([
+  "Vermut",
+  "Aperitivo",
+  "Cerveza",
+  "Whisky",
+  "Gin",
+  "Vodka",
+  "Ron",
+  "Tequila",
+  "Cognac",
+  "Licor",
+  "Destilado",
+]);
+
+function normalizeBeverageCategory(rawTipo: string, contextText = ""): string {
+  const cleanRaw = (rawTipo || "").trim();
+  const normalizedRaw = cleanRaw
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  const exact = VALID_BEVERAGE_TYPES.find(
+    (c) =>
+      c.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "") ===
+      normalizedRaw
+  );
+  if (exact && exact !== "Destilado" && exact !== "Otro") {
+    return exact;
+  }
+
+  const combined = `${normalizedRaw} ${(contextText || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")}`;
+
+  if (/\b(whisky|whiskey|scotch|bourbon|single malt)\b/.test(combined)) return "Whisky";
+  if (/\b(gin|ginebra|london dry)\b/.test(combined)) return "Gin";
+  if (/\b(vodka)\b/.test(combined)) return "Vodka";
+  if (/\b(ron|rum|cachaca)\b/.test(combined)) return "Ron";
+  if (/\b(tequila|mezcal)\b/.test(combined)) return "Tequila";
+  if (/\b(cognac|conac|brandy|armagnac)\b/.test(combined)) return "Cognac";
+  if (/\b(vermut|vermouth|cinzano|carpano|martini rosso|martini bianco)\b/.test(combined)) return "Vermut";
+  if (/\b(fernet|aperitivo|campari|aperol|cynar|gancia|amaro)\b/.test(combined)) return "Aperitivo";
+  if (/\b(cerveza|cervezas|beer|ipa|apa|lager|stout|pilsner|porter|weisse|weissbier)\b/.test(combined)) return "Cerveza";
+  if (/\b(licor|liqueur|baileys|amarula|jagermeister|limoncello|cointreau|sambuca|triple sec)\b/.test(combined)) return "Licor";
+  if (/\b(destilado|destilados|grappa|pisco|spirit|spirits)\b/.test(combined)) return "Destilado";
+  if (exact) return exact;
+  if (/\b(espumante|champagne|champana|brut nature|extra brut|demi sec|prosecco|cava|sparkling)\b/.test(combined)) return "Espumante";
+  if (/\b(rose|rosado|rosada)\b/.test(combined)) return "Rosado";
+  if (/\b(tardio|dulce|sweet|cosecha tardia|oporto|port|jerez|sherry)\b/.test(combined)) return "Dulce";
+  if (/\b(blanco|chardonnay|sauvignon blanc|torrontes|viognier|semillon|pinot grigio|chenin|riesling|gewurztraminer|moscatel)\b/.test(combined)) return "Blanco";
+  if (/\b(tinto|malbec|cabernet|merlot|syrah|pinot noir|bonarda|tempranillo|tannat|petit verdot|sangiovese|carmenere|criolla)\b/.test(combined)) return "Tinto";
+
+  return "Tinto";
+}
+
+function filterAndRankImageCandidates(
+  candidates: ImageSearchCandidate[],
+  rawQuery: string,
+  extraIdentityText: string,
+  options: { allowSpirits?: boolean; allowBeer?: boolean } = {}
+): ImageSearchCandidate[] {
+  const queryCoreTokens = extractCoreIdentityTokens(rawQuery);
+  const extraCoreTokens = extractCoreIdentityTokens(extraIdentityText);
+  const effectiveCore = queryCoreTokens.length > 0 ? queryCoreTokens : extraCoreTokens;
+
+  const allQueryTokens = normalizeForImageMatch(rawQuery)
+    .split(" ")
+    .filter((t) => t.length >= 2 && !SPANISH_STOPWORDS.has(t) && t !== "vino" && t !== "wine" && t !== "botella");
+
+  const allowSpirits = Boolean(options.allowSpirits || SPIRIT_BEVERAGE_REGEX.test(rawQuery));
+  const queryMentionsBeer = Boolean(options.allowBeer || BEER_CONFLICT_REGEX.test(rawQuery));
+
+  const seen = new Set<string>();
+  const prelim: Array<{
+    item: ImageSearchCandidate;
+    score: number;
+    titleCoreHits: number;
+    anyCoreHits: number;
+  }> = [];
+
+  for (const item of candidates) {
+    const dedupeKey = item.imageUrl.split("?")[0].toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    if (item.sourceHost.includes("pinterest.") || item.sourceHost.includes("tiktok.com")) {
+      continue;
+    }
+
+    const titleHay = normalizeForImageMatch(item.title);
+    const urlHay = normalizeForImageMatch(item.imageUrl);
+    const fullHay = normalizeForImageMatch(`${item.title} ${item.imageUrl} ${item.pageUrl}`);
+
+    const titleCoreHits = effectiveCore.filter((t) => hasExactWord(titleHay, t)).length;
+    const urlCoreHits = effectiveCore.filter((t) => hasExactWord(urlHay, t)).length;
+    const anyCoreHits = effectiveCore.filter((t) => hasExactWord(fullHay, t)).length;
+
+    // Strictly reject unrelated images that don't match ANY identity token
+    if (effectiveCore.length > 0 && anyCoreHits === 0) {
+      continue;
+    }
+
+    const candidateText = `${item.title} ${item.imageUrl} ${item.pageUrl}`;
+    if (!queryMentionsBeer && BEER_CONFLICT_REGEX.test(candidateText)) {
+      continue;
+    }
+
+    // Reject spirits on wine-only searches unless user searched for a spirit/destilado
+    if (!allowSpirits && !queryMentionsBeer && SPIRIT_BEVERAGE_REGEX.test(candidateText)) {
+      continue;
+    }
+
+    // Require wine/beverage context so generic names don't return animals, people, or software
+    const hasBeverageSignal =
+      WINE_CONTEXT_REGEX.test(candidateText) ||
+      (allowSpirits && SPIRIT_BEVERAGE_REGEX.test(candidateText)) ||
+      (queryMentionsBeer && BEER_CONFLICT_REGEX.test(candidateText)) ||
+      WINE_STORE_BOOST_HOSTS.some((h) => item.sourceHost.includes(h));
+    if (!hasBeverageSignal && !(effectiveCore.length >= 2 && titleCoreHits >= 2)) {
+      continue;
+    }
+
+    const secondaryHits = allQueryTokens.filter((t) => hasExactWord(titleHay, t)).length;
+    const secondaryUrlHits = allQueryTokens.filter((t) => hasExactWord(urlHay, t)).length;
+    const isNewsOrSocial = NEWS_OR_SOCIAL_HOSTS.some((h) => item.sourceHost.includes(h));
+    const isWineStore = WINE_STORE_BOOST_HOSTS.some((h) => item.sourceHost.includes(h));
+    const isEcommerceUrl = /\/(producto|productos|product|products|wine|vino|item|p)\b/i.test(
+      item.pageUrl
+    );
+    const isThumbnailCdn = item.imageUrl.includes("mm.bing.net/th");
+
+    // Bottle-friendly portrait/square proportion bonus vs wide banner penalty
+    let aspectBonus = 0;
+    if (item.width && item.height) {
+      const ratio = item.height / item.width;
+      if (ratio >= 0.85) aspectBonus = 45;
+      else if (ratio < 0.6) aspectBonus = -45;
+    }
+
+    const score =
+      titleCoreHits * 150 +
+      urlCoreHits * 65 +
+      anyCoreHits * 30 +
+      secondaryHits * 65 +
+      secondaryUrlHits * 35 +
+      (isWineStore ? 55 : 0) +
+      (isEcommerceUrl ? 35 : 0) +
+      aspectBonus +
+      (isNewsOrSocial ? -75 : 15) +
+      (isThumbnailCdn ? -15 : 10);
+
+    prelim.push({ item, score, titleCoreHits, anyCoreHits });
+  }
+
+  // When query has 2+ core tokens and we have strong multi-token matches, exclude single-token coincidences
+  let finalPool = prelim;
+  if (effectiveCore.length >= 2) {
+    const multiMatches = prelim.filter((p) => p.anyCoreHits >= 2);
+    if (multiMatches.length >= 2) {
+      finalPool = multiMatches;
+    }
+  }
+
+  finalPool.sort((a, b) => b.score - a.score);
+  return finalPool.slice(0, 10).map((s, idx) => ({
+    ...s.item,
+    id: `${s.item.id}-${idx}`,
+  }));
+}
+
+async function searchProductImageOptions(
+  primaryQuery: string,
+  options: {
+    hasExplicitQuery?: boolean;
+    nombre?: string;
+    bodega?: string;
+    varietal?: string;
+    cosecha?: string;
+    tipo?: string;
+    fast?: boolean;
+  } = {}
+): Promise<ImageSearchCandidate[]> {
+  const cseKey = process.env.GOOGLE_CSE_API_KEY;
+  const cseCx = process.env.GOOGLE_CSE_CX;
+
+  if (cseKey && cseCx) {
+    try {
+      const cseUrl = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(
+        cseKey
+      )}&cx=${encodeURIComponent(cseCx)}&q=${encodeURIComponent(
+        primaryQuery
+      )}&searchType=image&num=10&safe=active`;
+      const cseRes = await fetch(cseUrl, { signal: AbortSignal.timeout(6500) });
+      if (cseRes.ok) {
+        const cseJson = (await cseRes.json()) as {
+          items?: Array<{
+            title?: string;
+            link?: string;
+            image?: {
+              thumbnailLink?: string;
+              contextLink?: string;
+              width?: number;
+              height?: number;
+            };
+          }>;
+        };
+        const cseItems = (cseJson.items || [])
+          .filter((item) => item.link && item.link.startsWith("http"))
+          .slice(0, 10)
+          .map((item, idx) => ({
+            id: `cse-${idx}`,
+            title: (item.title || primaryQuery).slice(0, 120),
+            imageUrl: item.link || "",
+            thumbUrl: item.image?.thumbnailLink || item.link || "",
+            pageUrl: item.image?.contextLink || "",
+            sourceHost: extractHost(item.image?.contextLink || item.link || ""),
+            width: item.image?.width,
+            height: item.image?.height,
+          }));
+        if (cseItems.length > 0) return cseItems;
+      }
+    } catch {
+      // Fall through to web image search
+    }
+  }
+
+  const combinedHint = `${primaryQuery} ${options.varietal || ""} ${options.nombre || ""}`;
+  const isBeerRequest =
+    options.tipo === "Cerveza" || BEER_CONFLICT_REGEX.test(combinedHint);
+  const isSpiritRequest =
+    isBeerRequest ||
+    NON_WINE_CATEGORY_SET.has(options.tipo || "") ||
+    SPIRIT_BEVERAGE_REGEX.test(combinedHint);
+
+  const coreTokens = extractCoreIdentityTokens(primaryQuery);
+  const allTokens = normalizeForImageMatch(primaryQuery)
+    .split(" ")
+    .filter(
+      (t) =>
+        t.length >= 2 &&
+        !SPANISH_STOPWORDS.has(t) &&
+        t !== "vino" &&
+        t !== "wine" &&
+        t !== "botella"
+    );
+  const quotedCore = coreTokens
+    .slice(0, 2)
+    .map((t) => `"${t}"`)
+    .join(" ");
+  const extraStyleTokens = allTokens
+    .filter((t) => !coreTokens.slice(0, 2).includes(t))
+    .slice(0, 2)
+    .join(" ");
+
+  const searchQueries = isSpiritRequest
+    ? Array.from(
+        new Set(
+          [
+            quotedCore ? `${quotedCore} ${extraStyleTokens} botella`.trim() : `${primaryQuery} botella`,
+            quotedCore ? `${quotedCore} ${extraStyleTokens}`.trim() : primaryQuery,
+            quotedCore ? `${quotedCore} ${extraStyleTokens} bottle`.trim() : "",
+          ].filter(Boolean)
+        )
+      )
+    : Array.from(
+        new Set(
+          [
+            quotedCore ? `${quotedCore} ${extraStyleTokens} botella vino`.trim() : `${primaryQuery} botella`,
+            quotedCore ? `${quotedCore} ${extraStyleTokens} vino`.trim() : primaryQuery,
+            quotedCore ? `${quotedCore} ${extraStyleTokens} wine bottle`.trim() : "",
+          ].filter(Boolean)
+        )
+      );
+
+  const storeFallbackQuery = options.hasExplicitQuery
+    ? primaryQuery
+    : dedupeWords([options.bodega || "", options.nombre || ""].filter(Boolean).join(" "));
+
+  const activeBingQueries = options.fast ? searchQueries.slice(0, 1) : searchQueries;
+
+  const [bingBatches, storeRes] = await Promise.all([
+    Promise.all(
+      activeBingQueries.map((q) =>
+        fetchBingImageCandidates(q).catch(() => [] as ImageSearchCandidate[])
+      )
+    ),
+    options.fast || isSpiritRequest
+      ? Promise.resolve({
+          matches: [] as ServerStoreMatch[],
+          unavailableSources: [] as UnavailableSource[],
+        })
+      : searchArgentineStores(storeFallbackQuery || primaryQuery, [primaryQuery], {
+          allowAiFallback: false,
+        }).catch(() => ({
+          matches: [] as ServerStoreMatch[],
+          unavailableSources: [] as UnavailableSource[],
+        })),
+  ]);
+
+  const filteredStores = filterAndRankMatches(storeRes.matches, {
+    nombre: options.hasExplicitQuery ? "" : options.nombre || "",
+    bodega: options.hasExplicitQuery ? "" : options.bodega || "",
+    varietal: options.hasExplicitQuery ? "" : options.varietal || "",
+    region: "",
+    query: primaryQuery,
+  });
+
+  const storeImageCandidates: ImageSearchCandidate[] = filteredStores
+    .filter((m) => m.imagenUrl && m.imagenUrl.startsWith("http"))
+    .slice(0, 6)
+    .map((m, idx) => ({
+      id: `store-${idx}`,
+      title: m.titulo,
+      imageUrl: m.imagenUrl,
+      thumbUrl: m.imagenUrl,
+      pageUrl: m.productoUrl,
+      sourceHost: m.fuente,
+    }));
+
+  let combinedCandidates = [
+    ...storeImageCandidates,
+    ...bingBatches.flat(),
+  ];
+
+  const extraIdentity = options.hasExplicitQuery
+    ? ""
+    : [options.bodega, options.nombre].filter(Boolean).join(" ");
+
+  let ranked = filterAndRankImageCandidates(combinedCandidates, primaryQuery, extraIdentity, {
+    allowSpirits: isSpiritRequest,
+    allowBeer: isBeerRequest,
+  });
+
+  const minTarget = options.fast ? 1 : 7;
+  if (ranked.length < minTarget) {
+    const ddgCandidates = await fetchDuckDuckGoImageCandidates(
+      quotedCore
+        ? `${quotedCore} ${extraStyleTokens} ${isSpiritRequest ? "botella" : "vino"}`.trim()
+        : primaryQuery
+    );
+    combinedCandidates = [...combinedCandidates, ...ddgCandidates];
+    ranked = filterAndRankImageCandidates(combinedCandidates, primaryQuery, extraIdentity, {
+      allowSpirits: isSpiritRequest,
+      allowBeer: isBeerRequest,
+    });
+  }
+
+  // Only call Gemini Google Grounding when free scrapers (Stores + Bing + DuckDuckGo) returned fewer than 2 images
+  if (!options.fast && ranked.length < 2) {
+    const googleGrounded = await fetchGoogleGroundedProductImages(primaryQuery).catch(
+      () => [] as ImageSearchCandidate[]
+    );
+    if (googleGrounded.length > 0) {
+      combinedCandidates = [...combinedCandidates, ...googleGrounded];
+      ranked = filterAndRankImageCandidates(combinedCandidates, primaryQuery, extraIdentity, {
+        allowSpirits: isSpiritRequest,
+        allowBeer: isBeerRequest,
+      });
+    }
+  }
+
+  return ranked.slice(0, options.fast ? 4 : 10);
+}
+
+function safeParseImportedListJson(rawText: string): {
+  items?: Array<Record<string, unknown>>;
+} {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  if (!cleaned) return { items: [] };
+
+  try {
+    return JSON.parse(cleaned) as { items?: Array<Record<string, unknown>> };
+  } catch {
+    // Recover complete item objects if response was truncated on a very large PDF
+    const itemsIdx = cleaned.indexOf('"items"');
+    const arrStart = itemsIdx >= 0 ? cleaned.indexOf("[", itemsIdx) : cleaned.indexOf("[");
+    if (arrStart < 0) return { items: [] };
+
+    const recovered: Array<Record<string, unknown>> = [];
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let objStart = -1;
+
+    for (let i = arrStart + 1; i < cleaned.length; i++) {
+      const ch = cleaned[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\" && inString) {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = !inString;
+        continue;
+      }
+      if (inString) continue;
+      if (ch === "{") {
+        if (depth === 0) objStart = i;
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+        if (depth === 0 && objStart >= 0) {
+          try {
+            recovered.push(JSON.parse(cleaned.slice(objStart, i + 1)) as Record<string, unknown>);
+          } catch {
+            // Skip malformed trailing object
+          }
+          objStart = -1;
+        }
+      }
+    }
+    return { items: recovered };
+  }
+}
+
+async function createAppServer() {
+  const app = express();
+  app.use(express.json({ limit: "30mb" }));
+
+  app.get("/api/health", (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  // 6-hour in-memory cache for repeated store & image queries (saves tokens and latency)
+  const RESPONSE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+  const MAX_RESPONSE_CACHE_ENTRIES = 400;
+  const enrichResponseCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      payload: {
+        query: string;
+        matches: ServerStoreMatch[];
+        bestMatch: ServerStoreMatch | null;
+        unavailableSources: UnavailableSource[];
+      };
+    }
+  >();
+  const imageResponseCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      payload: {
+        query: string;
+        images: ImageSearchCandidate[];
+      };
+    }
+  >();
+
+  function setBoundedCache<T>(
+    cache: Map<string, { expiresAt: number; payload: T }>,
+    key: string,
+    payload: T
+  ) {
+    if (cache.size >= MAX_RESPONSE_CACHE_ENTRIES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey) cache.delete(oldestKey);
+    }
+    cache.set(key, { expiresAt: Date.now() + RESPONSE_CACHE_TTL_MS, payload });
+  }
+
+  app.post("/api/wine/scan", async (req: Request, res: Response) => {
+    try {
+      const { imageBase64, mimeType } = req.body as {
+        imageBase64?: string;
+        mimeType?: string;
+      };
+
+      if (!imageBase64) {
+        res.status(400).json({ error: "Falta la imagen de la etiqueta para escanear." });
+        return;
+      }
+
+      const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/, "");
+      const ai = getAiClient();
+
+      const promptParts = [
+        {
+          inlineData: {
+            mimeType: mimeType || "image/jpeg",
+            data: cleanBase64,
+          },
+        },
+        {
+          text: `Analizá la botella o lata de bebida en primer plano (puede ser vino, espumante, cerveza, vermut, aperitivo, gin, whisky, vodka, ron, tequila, cognac, licor o cualquier destilado, incluso con vidrio transparente o estantería detrás).
+Si se ve una botella/lata o marca/etiqueta aunque sea parcial, devolvé isWineLabel: true y extraé lo que se lea.
+Devolvé isWineLabel: false ÚNICAMENTE si no hay ninguna botella/envase de bebida ni marca legible (explicá breve en reason).
+Campos:
+- nombre: nombre completo del producto/marca con estilo o variedad si aparece (ej: "Puna Rosé de Malbec", "Gin Bombay Sapphire", "Cerveza Patagonia 24.7 IPA", "Vermut Carpano Rosso").
+- bodega: bodega, destilería, cervecería o marca principal.
+- varietal: cepa o estilo (ej: Malbec, Extra Brut, London Dry, IPA, Single Malt, Rosso).
+- tipo: elegí exactamente uno de: "Tinto"|"Blanco"|"Rosado"|"Espumante"|"Dulce"|"Vermut"|"Aperitivo"|"Cerveza"|"Whisky"|"Gin"|"Vodka"|"Ron"|"Tequila"|"Cognac"|"Licor"|"Destilado"|"Otro".
+- cosecha: año de 4 dígitos si figura.
+- region: origen/región/país si figura.
+- volumen: ej "750 ml", "700 ml", "473 ml" (por defecto "750 ml" si no figura).
+- precioEtiqueta: entero ARS si hay cartel o sticker de precio, sino null.
+- notas: menciones breves (Reserva, roble, añejado, edición, etc.).`,
+        },
+      ];
+
+      const responseSchema = {
+        type: Type.OBJECT,
+        properties: {
+          isWineLabel: { type: Type.BOOLEAN },
+          reason: { type: Type.STRING },
+          nombre: { type: Type.STRING },
+          bodega: { type: Type.STRING },
+          varietal: { type: Type.STRING },
+          tipo: { type: Type.STRING },
+          cosecha: { type: Type.STRING },
+          region: { type: Type.STRING },
+          volumen: { type: Type.STRING },
+          precioEtiqueta: { type: Type.NUMBER, nullable: true },
+          notas: { type: Type.STRING },
+        },
+        required: ["isWineLabel"],
+      };
+
+      const candidateModels = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"] as const;
+      let parsed: Record<string, unknown> = {};
+      let lastErr: unknown = null;
+
+      for (let i = 0; i < candidateModels.length; i++) {
+        const model = candidateModels[i];
+        const isPrimaryLite = model === "gemini-3.1-flash-lite";
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: { parts: promptParts },
+            config: {
+              systemInstruction:
+                "Sos experto en lectura OCR de etiquetas de vinos, cervezas, aperitivos y destilados. Priorizá la botella principal en primer plano (mano o frente de cámara), ignorando botellas desenfocadas del fondo. Devolvé JSON compacto.",
+              responseMimeType: "application/json",
+              responseSchema,
+              mediaResolution: isPrimaryLite
+                ? MediaResolution.MEDIA_RESOLUTION_MEDIUM
+                : MediaResolution.MEDIA_RESOLUTION_HIGH,
+              abortSignal: AbortSignal.timeout(isPrimaryLite ? 12000 : 18000),
+              thinkingConfig: {
+                thinkingLevel: isPrimaryLite
+                  ? ThinkingLevel.MINIMAL
+                  : ThinkingLevel.LOW,
+              },
+            },
+          });
+          const text = (response.text ?? "{}").trim();
+          const candidateParsed = JSON.parse(text || "{}") as Record<string, unknown>;
+          lastErr = null;
+          parsed = candidateParsed;
+
+          const hasUsefulName =
+            Boolean(String(candidateParsed.nombre || "").trim()) ||
+            Boolean(String(candidateParsed.bodega || "").trim());
+          if (candidateParsed.isWineLabel && hasUsefulName) {
+            break;
+          }
+          // If flash-lite failed to read a tricky/transparent/non-wine label, retry with gemini-4-hydrogen at HIGH resolution
+          if (i < candidateModels.length - 1) {
+            continue;
+          }
+          break;
+        } catch (err) {
+          lastErr = err;
+          const info = isQuotaOrModelError(err);
+          if (!info.isQuota && !info.isModelNotFound && !info.isTransient) {
+            throw err;
+          }
+        }
+      }
+
+      if (lastErr) {
+        const info = isQuotaOrModelError(lastErr);
+        if (info.isQuota) {
+          res.status(429).json({
+            error:
+              "Se alcanzó el límite diario gratuito de lecturas con Gemini. Podés cargar vinos manualmente o buscar precios desde Tiendas Web.",
+          });
+          return;
+        }
+        throw lastErr;
+      }
+
+      const bodegaStr = String(parsed.bodega || "").trim();
+      const varietalStr = String(parsed.varietal || "").trim();
+      const notasStr = String(parsed.notas || "").trim();
+
+      const fallbackNombre = [bodegaStr, varietalStr].filter(Boolean).join(" ").trim();
+      let resolvedNombre = String(parsed.nombre || "").trim() || fallbackNombre;
+
+      if (!parsed.isWineLabel || !resolvedNombre) {
+        res.json({
+          isWineLabel: false,
+          reason:
+            String(parsed.reason || "").trim() ||
+            "No se pudo leer la etiqueta automáticamente. Podés cargarla manualmente conservando esta foto.",
+        });
+        return;
+      }
+
+      const rawTipo = String(parsed.tipo || "").trim();
+      const normalizedType = normalizeBeverageCategory(
+        rawTipo,
+        `${resolvedNombre} ${bodegaStr} ${varietalStr} ${notasStr}`
+      );
+
+      // Ensure Rosé/Rosado wines keep "Rosé" visible in nombre when label/style indicates Rosé
+      const combinedLabelLower = `${varietalStr} ${notasStr}`
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "");
+      const nombreLower = resolvedNombre
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "");
+      if (
+        (normalizedType === "Rosado" || combinedLabelLower.includes("rose")) &&
+        !nombreLower.includes("rose") &&
+        !nombreLower.includes("rosado")
+      ) {
+        resolvedNombre =
+          varietalStr && !nombreLower.includes(varietalStr.toLowerCase())
+            ? `${resolvedNombre} Rosé de ${varietalStr}`
+            : `${resolvedNombre} Rosé`;
+      }
+
+      const wine = {
+        nombre: resolvedNombre,
+        bodega: bodegaStr,
+        varietal: varietalStr,
+        tipo: normalizedType,
+        cosecha: String(parsed.cosecha || "").trim(),
+        region: String(parsed.region || "").trim(),
+        volumen: String(parsed.volumen || "750 ml").trim() || "750 ml",
+        precioEtiqueta:
+          typeof parsed.precioEtiqueta === "number" && parsed.precioEtiqueta > 0
+            ? Math.round(parsed.precioEtiqueta)
+            : null,
+        notas: notasStr,
+      };
+
+      res.json({
+        isWineLabel: true,
+        wine,
+      });
+    } catch (error: unknown) {
+      console.error("Scan error:", error);
+      const info = isQuotaOrModelError(error);
+      if (info.isQuota) {
+        res.status(429).json({
+          error:
+            "Se alcanzó el límite diario gratuito de lecturas con Gemini. Podés cargar vinos manualmente o desde Tiendas Web.",
+        });
+        return;
+      }
+      const message = error instanceof Error ? error.message : "Error al analizar la etiqueta.";
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/wine/enrich", async (req: Request, res: Response) => {
+    try {
+      const {
+        query,
+        bodega = "",
+        nombre = "",
+        varietal = "",
+        region = "",
+        strictFilters,
+        allowAiFallback,
+        fast = false,
+      } = req.body as {
+        query?: string;
+        bodega?: string;
+        nombre?: string;
+        varietal?: string;
+        region?: string;
+        strictFilters?: { varietal?: boolean; region?: boolean };
+        allowAiFallback?: boolean;
+        fast?: boolean;
+      };
+
+      const rawCombined =
+        (query && query.trim()) ||
+        [bodega, nombre, varietal, region].filter(Boolean).join(" ").trim();
+      const searchQuery = dedupeWords(rawCombined);
+
+      // Build robust primary & fallback store queries
+      const primaryStoreQuery =
+        (nombre.trim()
+          ? dedupeWords([bodega, nombre].filter(Boolean).join(" "))
+          : dedupeWords([bodega, varietal, region].filter(Boolean).join(" "))) || searchQuery;
+
+      const fallbackStoreQueries = [
+        dedupeWords([nombre, varietal].filter(Boolean).join(" ")),
+        dedupeWords([bodega, varietal].filter(Boolean).join(" ")),
+        dedupeWords([nombre].filter(Boolean).join(" ")),
+        dedupeWords([varietal, region].filter(Boolean).join(" ")),
+      ].filter(Boolean);
+
+      if (!searchQuery) {
+        res.status(400).json({
+          error: "Ingresá un nombre, bodega o seleccioná al menos una categoría para buscar.",
+        });
+        return;
+      }
+
+      const useAiFallback =
+        typeof allowAiFallback === "boolean" ? allowAiFallback : !fast;
+
+      const cacheKey = normalizeAsciiLower(
+        JSON.stringify({
+          q: searchQuery,
+          n: nombre.trim(),
+          b: bodega.trim(),
+          v: varietal.trim(),
+          r: region.trim(),
+          s: strictFilters || null,
+          ai: useAiFallback,
+        })
+      );
+      const cached = enrichResponseCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        res.json(cached.payload);
+        return;
+      }
+
+      const filterParams = {
+        nombre: nombre.trim(),
+        bodega: bodega.trim(),
+        varietal: varietal.trim(),
+        region: region.trim(),
+        query: searchQuery,
+        strictFilters,
+      };
+
+      const storeRes = await searchArgentineStores(
+        primaryStoreQuery,
+        fast ? fallbackStoreQueries.slice(0, 2) : fallbackStoreQueries,
+        { allowAiFallback: useAiFallback }
+      );
+      const matches = filterAndRankMatches(storeRes.matches, filterParams);
+      const bestMatch = matches.find((m) => m.precio !== null) ?? matches[0] ?? null;
+
+      const payload = {
+        query: searchQuery,
+        matches,
+        bestMatch,
+        unavailableSources: storeRes.unavailableSources,
+      };
+      if (matches.length > 0) {
+        setBoundedCache(enrichResponseCache, cacheKey, payload);
+      }
+
+      res.json(payload);
+    } catch (error: unknown) {
+      console.error("Enrich error:", error);
+      const message =
+        error instanceof Error ? error.message : "Error al consultar vinotecas.";
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/wine/import-list", async (req: Request, res: Response) => {
+    try {
+      const { fileBase64, mimeType, fileName } = req.body as {
+        fileBase64?: string;
+        mimeType?: string;
+        fileName?: string;
+      };
+
+      if (!fileBase64 || !mimeType) {
+        res.status(400).json({
+          error: "Falta el archivo PDF o imagen para leer la lista.",
+        });
+        return;
+      }
+
+      let normalizedMime = mimeType.toLowerCase().trim();
+      if (normalizedMime === "image/jpg") normalizedMime = "image/jpeg";
+      const isPdf = normalizedMime === "application/pdf";
+      const isImage = normalizedMime.startsWith("image/");
+
+      if (!isPdf && !isImage) {
+        res.status(400).json({
+          error: "Formato no soportado. Subí un archivo PDF o una imagen (JPG, PNG, WEBP).",
+        });
+        return;
+      }
+
+      const cleanBase64 = fileBase64.replace(/^data:[^;]+;base64,/, "");
+      const ai = getAiClient();
+
+      const promptParts = [
+        {
+          inlineData: {
+            mimeType: normalizedMime,
+            data: cleanBase64,
+          },
+        },
+        {
+          text: `Extraé cada vino/espumante/cerveza/destilado de esta lista${
+            fileName ? ` ("${fileName}")` : ""
+          } ignorando encabezados y subtotales.
+Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tinto"|"Blanco"|"Rosado"|"Espumante"|"Dulce"|"Vermut"|"Aperitivo"|"Cerveza"|"Whisky"|"Gin"|"Vodka"|"Ron"|"Tequila"|"Cognac"|"Licor"|"Destilado"|"Otro"), cosecha, region, volumen (solo si ≠750 ml), precio (entero ARS), cantidad (solo si >1), notas (≤5 palabras)${
+            isImage
+              ? ', imageBox ("ymin,xmin,ymax,xmax" 0-1000 SOLO si hay miniatura de botella junto a esa fila)'
+              : ""
+          }. Omití campos vacíos o por defecto.`,
+        },
+      ];
+
+      const itemProperties: Record<string, unknown> = {
+        nombre: { type: Type.STRING },
+        bodega: { type: Type.STRING },
+        varietal: { type: Type.STRING },
+        tipo: { type: Type.STRING },
+        cosecha: { type: Type.STRING },
+        region: { type: Type.STRING },
+        volumen: { type: Type.STRING },
+        precio: { type: Type.NUMBER, nullable: true },
+        cantidad: { type: Type.INTEGER },
+        notas: { type: Type.STRING },
+      };
+
+      if (isImage) {
+        itemProperties.imageBox = { type: Type.STRING };
+      }
+
+      const responseSchema = {
+        type: Type.OBJECT,
+        properties: {
+          items: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: itemProperties,
+              required: ["nombre", "tipo"],
+            },
+          },
+        },
+        required: ["items"],
+      };
+
+      const candidateModels = [
+        "gemini-3.1-flash-lite",
+        "gemini-4-hydrogen",
+      ] as const;
+      let responseText = "";
+      let lastErr: unknown = null;
+
+      for (const model of candidateModels) {
+        const tStart = Date.now();
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: { parts: promptParts },
+            config: {
+              systemInstruction:
+                "Extraé listas de bebidas en JSON compacto sin repetir valores por defecto (volumen=750 ml, cantidad=1) ni campos vacíos.",
+              responseMimeType: "application/json",
+              responseSchema,
+              abortSignal: AbortSignal.timeout(20000),
+              thinkingConfig: {
+                thinkingLevel:
+                  model === "gemini-3.1-flash-lite"
+                    ? ThinkingLevel.MINIMAL
+                    : ThinkingLevel.LOW,
+              },
+            },
+          });
+          responseText = (response.text ?? "{}").trim();
+          console.log(`[import-list] ${model} (${normalizedMime}) succeeded in ${Date.now() - tStart}ms`);
+          lastErr = null;
+          break;
+        } catch (err) {
+          console.warn(
+            `[import-list] ${model} (${normalizedMime}) failed in ${Date.now() - tStart}ms:`,
+            err instanceof Error ? err.message : String(err)
+          );
+          lastErr = err;
+          const info = isQuotaOrModelError(err);
+          if (!info.isQuota && !info.isModelNotFound && !info.isTransient) {
+            throw err;
+          }
+        }
+      }
+
+      if (lastErr) {
+        const info = isQuotaOrModelError(lastErr);
+        if (info.isQuota) {
+          res.status(429).json({
+            error:
+              "Se alcanzó momentáneamente el límite de lecturas de Gemini. Intentá nuevamente en unos minutos.",
+          });
+          return;
+        }
+        throw lastErr;
+      }
+
+      const parsed = safeParseImportedListJson(responseText) as {
+        items?: Array<{
+          nombre?: string;
+          bodega?: string;
+          varietal?: string;
+          tipo?: string;
+          cosecha?: string;
+          region?: string;
+          volumen?: string;
+          precio?: number | null;
+          cantidad?: number;
+          notas?: string;
+          imageBox?:
+            | string
+            | {
+                ymin?: number;
+                xmin?: number;
+                ymax?: number;
+                xmax?: number;
+              }
+            | null;
+        }>;
+      };
+
+      const items = (parsed.items || [])
+        .map((raw) => {
+          const nombre = String(raw.nombre || "").trim();
+          if (!nombre) return null;
+
+          const bodega = String(raw.bodega || "").trim();
+          const varietal = String(raw.varietal || "").trim();
+          const rawTipo = String(raw.tipo || "").trim();
+          const tipo = normalizeBeverageCategory(
+            rawTipo,
+            `${nombre} ${varietal} ${bodega} ${String(raw.notas || "")}`
+          );
+
+          const rawPrecio =
+            typeof raw.precio === "number" && Number.isFinite(raw.precio) && raw.precio > 0
+              ? Math.round(raw.precio)
+              : null;
+
+          const rawCantidad =
+            typeof raw.cantidad === "number" && Number.isFinite(raw.cantidad) && raw.cantidad >= 1
+              ? Math.round(raw.cantidad)
+              : 1;
+
+          let imageBox: { ymin: number; xmin: number; ymax: number; xmax: number } | null = null;
+          if (isImage && raw.imageBox) {
+            let ymin = NaN;
+            let xmin = NaN;
+            let ymax = NaN;
+            let xmax = NaN;
+            if (typeof raw.imageBox === "string") {
+              const coords = raw.imageBox
+                .split(/[\s,;]+/)
+                .map((s) => Number(s.trim()))
+                .filter((n) => Number.isFinite(n));
+              if (coords.length === 4) {
+                [ymin, xmin, ymax, xmax] = coords;
+              }
+            } else if (typeof raw.imageBox === "object") {
+              ymin = Number(raw.imageBox.ymin);
+              xmin = Number(raw.imageBox.xmin);
+              ymax = Number(raw.imageBox.ymax);
+              xmax = Number(raw.imageBox.xmax);
+            }
+            const h = ymax - ymin;
+            const w = xmax - xmin;
+            if (
+              Number.isFinite(ymin) &&
+              Number.isFinite(xmin) &&
+              Number.isFinite(ymax) &&
+              Number.isFinite(xmax) &&
+              ymin >= 0 &&
+              xmin >= 0 &&
+              ymax <= 1000 &&
+              xmax <= 1000 &&
+              h >= 35 &&
+              w >= 20 &&
+              h * w < 650000
+            ) {
+              imageBox = { ymin, xmin, ymax, xmax };
+            }
+          }
+
+          return {
+            nombre,
+            bodega,
+            varietal,
+            tipo,
+            cosecha: String(raw.cosecha || "").trim(),
+            region: String(raw.region || "").trim(),
+            volumen: String(raw.volumen || "750 ml").trim() || "750 ml",
+            precio: rawPrecio,
+            cantidad: rawCantidad,
+            notas: String(raw.notas || "").trim(),
+            imageBox,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+      res.json({
+        totalFound: items.length,
+        items,
+      });
+    } catch (error: unknown) {
+      console.error("List import error:", error);
+      const info = isQuotaOrModelError(error);
+      if (info.isQuota) {
+        res.status(429).json({
+          error:
+            "Se alcanzó momentáneamente el límite de lecturas de Gemini. Intentá nuevamente en unos minutos.",
+        });
+        return;
+      }
+      if (info.isTransient) {
+        res.status(503).json({
+          error:
+            "El servicio de lectura está momentáneamente ocupado. Intentá nuevamente en unos segundos.",
+        });
+        return;
+      }
+      const message =
+        error instanceof Error
+          ? error.message
+          : "No se pudo leer el archivo para extraer la lista.";
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/wine/images", async (req: Request, res: Response) => {
+    try {
+      const {
+        query = "",
+        nombre = "",
+        bodega = "",
+        varietal = "",
+        cosecha = "",
+        tipo = "",
+        fast = false,
+      } = req.body as {
+        query?: string;
+        nombre?: string;
+        bodega?: string;
+        varietal?: string;
+        cosecha?: string;
+        tipo?: string;
+        fast?: boolean;
+      };
+
+      const explicit = query.trim();
+      const baseTokens = dedupeWords(
+        [bodega, nombre, varietal].filter(Boolean).join(" ")
+      );
+      const rawQuery = explicit || dedupeWords([baseTokens, cosecha].filter(Boolean).join(" "));
+
+      if (!rawQuery) {
+        res.status(400).json({
+          error: "Ingresá el nombre del vino o bodega para buscar imágenes.",
+        });
+        return;
+      }
+
+      const isSpirit =
+        NON_WINE_CATEGORY_SET.has(tipo) ||
+        SPIRIT_BEVERAGE_REGEX.test(`${rawQuery} ${varietal} ${nombre}`) ||
+        BEER_CONFLICT_REGEX.test(`${rawQuery} ${varietal} ${nombre}`);
+
+      const needsWineTerm =
+        !isSpirit &&
+        !/\b(vino|wine|champagne|espumante|malbec|cabernet|chardonnay|torrontes|pinot|syrah|merlot|blend|bonarda|sauvignon)\b/i.test(
+          rawQuery
+        );
+      const needsBottleTerm =
+        isSpirit && !/\b(botella|bottle)\b/i.test(rawQuery);
+      const primaryQuery = needsWineTerm
+        ? `${rawQuery} vino`
+        : needsBottleTerm
+          ? `${rawQuery} botella`
+          : rawQuery;
+
+      const cacheKey = normalizeAsciiLower(`${primaryQuery}|${tipo}|${Boolean(fast)}`);
+      const cached = imageResponseCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        res.json(cached.payload);
+        return;
+      }
+
+      const images = await searchProductImageOptions(primaryQuery, {
+        hasExplicitQuery: Boolean(explicit),
+        nombre: nombre.trim(),
+        bodega: bodega.trim(),
+        varietal: varietal.trim(),
+        cosecha: cosecha.trim(),
+        tipo: tipo.trim(),
+        fast: Boolean(fast),
+      });
+
+      const payload = {
+        query: primaryQuery,
+        images,
+      };
+      if (images.length > 0) {
+        setBoundedCache(imageResponseCache, cacheKey, payload);
+      }
+
+      res.json(payload);
+    } catch (error: unknown) {
+      console.error("Image search error:", error);
+      const message =
+        error instanceof Error ? error.message : "Error al buscar imágenes.";
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get("/api/image-proxy", async (req: Request, res: Response) => {
+    const rawUrl = String(req.query.url || "");
+    if (!rawUrl || !rawUrl.startsWith("http")) {
+      res.status(400).json({ error: "URL de imagen inválida." });
+      return;
+    }
+
+    try {
+      const parsedUrl = new URL(rawUrl);
+      const host = parsedUrl.hostname.toLowerCase();
+      // Block loopback, local domains, and private network IP ranges for SSRF safety
+      const isPrivateOrLocal =
+        host === "localhost" ||
+        host.endsWith(".local") ||
+        host.startsWith("127.") ||
+        host.startsWith("10.") ||
+        host.startsWith("192.168.") ||
+        host.startsWith("169.254.") ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+        host === "::1" ||
+        host.startsWith("[::1]") ||
+        host.startsWith("fc") ||
+        host.startsWith("fd");
+
+      if (isPrivateOrLocal) {
+        res.status(403).json({ error: "Dominio de imagen no permitido." });
+        return;
+      }
+
+      const imgRes = await fetch(rawUrl, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+          Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        },
+        signal: AbortSignal.timeout(6500),
+      });
+
+      if (!imgRes.ok) {
+        res.status(404).json({ error: "No se pudo descargar la imagen." });
+        return;
+      }
+
+      const contentType = imgRes.headers.get("content-type") || "image/jpeg";
+      if (!contentType.startsWith("image/")) {
+        res.status(400).json({ error: "El recurso no es una imagen válida." });
+        return;
+      }
+
+      const arrayBuffer = await imgRes.arrayBuffer();
+      const base64 = Buffer.from(arrayBuffer).toString("base64");
+      const dataUrl = `data:${contentType};base64,${base64}`;
+      res.json({ dataUrl });
+    } catch {
+      res.status(500).json({ error: "No se pudo obtener la imagen remota." });
+    }
+  });
+
+  // Multi-provider Short URL generator with custom branded alias (spoo.me, v.gd, da.gd, is.gd, TinyURL)
+  type ShortenerProviderId = "auto" | "spoo.me" | "v.gd" | "da.gd" | "is.gd" | "tinyurl.com";
+
+  interface ShortenAttemptResult {
+    ok: boolean;
+    shortUrl?: string;
+    provider: Exclude<ShortenerProviderId, "auto">;
+    aliasTaken?: boolean;
+    errormessage?: string;
+  }
+
+  function sanitizeAliasParam(raw: string): string {
+    return raw
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[\s-]+/g, "_")
+      .replace(/[^a-z0-9_]/g, "")
+      .replace(/_+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 30);
+  }
+
+  function isSafePublicTargetUrl(rawUrl: string): boolean {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === "localhost" ||
+        host.endsWith(".local") ||
+        host.startsWith("127.") ||
+        host.startsWith("10.") ||
+        host.startsWith("192.168.") ||
+        host.startsWith("169.254.") ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+        host === "::1" ||
+        host.startsWith("[::1]")
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function safeParseJsonBody(res: globalThis.Response): Promise<Record<string, unknown> | null> {
+    try {
+      const text = (await res.text()).trim();
+      if (!text.startsWith("{") && !text.startsWith("[")) return null;
+      return JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  }
+
+  async function tryShortenWithSpooMe(
+    targetUrl: string,
+    alias?: string
+  ): Promise<ShortenAttemptResult> {
+    if (alias && alias.length > 16) {
+      return {
+        ok: false,
+        provider: "spoo.me",
+        errormessage: "spoo.me admite alias personalizados de hasta 16 caracteres.",
+      };
+    }
+    try {
+      const body = new URLSearchParams({ url: targetUrl });
+      if (alias) body.set("alias", alias);
+      const res = await fetch("https://spoo.me/", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json",
+          "User-Agent": "CavaScan-Catalog/1.0",
+        },
+        body: body.toString(),
+        signal: AbortSignal.timeout(6500),
+      });
+      const data = await safeParseJsonBody(res);
+      if (!data) {
+        return {
+          ok: false,
+          provider: "spoo.me",
+          errormessage: `spoo.me devolvió HTTP ${res.status}`,
+        };
+      }
+      const rawShort = typeof data.short_url === "string" ? data.short_url.trim() : "";
+      if (rawShort) {
+        const httpsUrl = rawShort.replace(/^http:\/\//i, "https://");
+        if (/^https:\/\/spoo\.me\/[a-zA-Z0-9_-]+$/.test(httpsUrl)) {
+          return { ok: true, shortUrl: httpsUrl, provider: "spoo.me" };
+        }
+      }
+      const aliasErr = typeof data.AliasError === "string" ? data.AliasError : "";
+      const urlErr = typeof data.UrlError === "string" ? data.UrlError : "";
+      const aliasTaken = /already exists|taken|used|unavailable/i.test(aliasErr);
+      return {
+        ok: false,
+        provider: "spoo.me",
+        aliasTaken,
+        errormessage: aliasErr || urlErr || "spoo.me no pudo generar el enlace.",
+      };
+    } catch {
+      return {
+        ok: false,
+        provider: "spoo.me",
+        errormessage: "No se pudo conectar con spoo.me.",
+      };
+    }
+  }
+
+  async function tryShortenWithIsGdFamily(
+    providerHost: "is.gd" | "v.gd",
+    targetUrl: string,
+    alias?: string
+  ): Promise<ShortenAttemptResult> {
+    try {
+      const qs = new URLSearchParams({
+        format: "json",
+        url: targetUrl,
+      });
+      if (alias) {
+        qs.set("shorturl", alias);
+      }
+      const endpoint = `https://${providerHost}/create.php?${qs.toString()}`;
+      const res = await fetch(endpoint, {
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "Mozilla/5.0 (compatible; CavaScan/1.0)",
+        },
+        signal: AbortSignal.timeout(6500),
+      });
+      const data = await safeParseJsonBody(res);
+      if (!data) {
+        return {
+          ok: false,
+          provider: providerHost,
+          errormessage: `${providerHost} rechazó la solicitud (HTTP ${res.status}).`,
+        };
+      }
+      const shortUrl = typeof data.shorturl === "string" ? data.shorturl.trim() : "";
+      if (shortUrl.startsWith("https://")) {
+        return { ok: true, shortUrl, provider: providerHost };
+      }
+      const errorcode = typeof data.errorcode === "number" ? data.errorcode : 0;
+      const errormessage =
+        typeof data.errormessage === "string" ? data.errormessage : "";
+      const aliasTaken =
+        errorcode === 2 || /already exists|taken|used/i.test(errormessage);
+      return {
+        ok: false,
+        provider: providerHost,
+        aliasTaken,
+        errormessage: errormessage || `${providerHost} no pudo generar el enlace corto.`,
+      };
+    } catch {
+      return {
+        ok: false,
+        provider: providerHost,
+        errormessage: `No se pudo conectar con ${providerHost}.`,
+      };
+    }
+  }
+
+  async function tryShortenWithDaGd(
+    targetUrl: string,
+    alias?: string
+  ): Promise<ShortenAttemptResult> {
+    if (alias && /[^a-zA-Z0-9]/.test(alias)) {
+      return {
+        ok: false,
+        provider: "da.gd",
+        errormessage: "da.gd solo admite letras y números sin guión bajo en alias personalizados.",
+      };
+    }
+    try {
+      const qs = new URLSearchParams({ url: targetUrl });
+      if (alias) qs.set("shorturl", alias);
+      const res = await fetch(`https://da.gd/s?${qs.toString()}`, {
+        headers: { "User-Agent": "CavaScan-Catalog/1.0" },
+        signal: AbortSignal.timeout(6500),
+      });
+      const text = (await res.text()).trim();
+      if (res.ok && /^https:\/\/da\.gd\/[a-zA-Z0-9_-]+$/.test(text)) {
+        return { ok: true, shortUrl: text, provider: "da.gd" };
+      }
+      const aliasTaken = /already taken|exists|used/i.test(text);
+      return {
+        ok: false,
+        provider: "da.gd",
+        aliasTaken,
+        errormessage: text.slice(0, 160) || "da.gd no pudo generar el enlace.",
+      };
+    } catch {
+      return {
+        ok: false,
+        provider: "da.gd",
+        errormessage: "No se pudo conectar con da.gd.",
+      };
+    }
+  }
+
+  async function tryShortenWithTinyUrl(targetUrl: string): Promise<ShortenAttemptResult> {
+    try {
+      const tinyRes = await fetch(
+        `https://tinyurl.com/api-create.php?url=${encodeURIComponent(targetUrl)}`,
+        {
+          headers: { "User-Agent": "CavaScan-Catalog/1.0" },
+          signal: AbortSignal.timeout(6500),
+        }
+      );
+      const tinyText = (await tinyRes.text()).trim();
+      if (tinyRes.ok && /^https:\/\/tinyurl\.com\/[a-zA-Z0-9_-]+$/.test(tinyText)) {
+        return { ok: true, shortUrl: tinyText, provider: "tinyurl.com" };
+      }
+      return {
+        ok: false,
+        provider: "tinyurl.com",
+        errormessage: "TinyURL no devolvió un enlace válido.",
+      };
+    } catch {
+      return {
+        ok: false,
+        provider: "tinyurl.com",
+        errormessage: "No se pudo conectar con TinyURL.",
+      };
+    }
+  }
+
+  app.post("/api/catalog/short-url", async (req: Request, res: Response) => {
+    try {
+      const {
+        targetUrl = "",
+        customAlias = "",
+        allowRandomFallback = false,
+        provider = "auto",
+      } = req.body as {
+        targetUrl?: string;
+        customAlias?: string;
+        allowRandomFallback?: boolean;
+        provider?: ShortenerProviderId;
+      };
+
+      const cleanTarget = String(targetUrl || "").trim();
+      if (!isSafePublicTargetUrl(cleanTarget)) {
+        res.status(400).json({
+          error:
+            "La URL pública del catálogo no es válida para acortar. Usá el enlace https:// público.",
+        });
+        return;
+      }
+
+      const rawAlias = String(customAlias || "").trim();
+      const alias = sanitizeAliasParam(rawAlias);
+      const validProviders: ShortenerProviderId[] = [
+        "auto",
+        "spoo.me",
+        "v.gd",
+        "da.gd",
+        "is.gd",
+        "tinyurl.com",
+      ];
+      const requestedProvider: ShortenerProviderId = validProviders.includes(provider)
+        ? provider
+        : "auto";
+
+      if (requestedProvider !== "tinyurl.com" && rawAlias && alias.length < 5) {
+        res.status(400).json({
+          error:
+            "El alias personalizado debe tener al menos 5 caracteres (letras, números o guion bajo _).",
+        });
+        return;
+      }
+
+      const runProvider = (
+        p: Exclude<ShortenerProviderId, "auto">,
+        withAlias?: string
+      ): Promise<ShortenAttemptResult> => {
+        if (p === "spoo.me") return tryShortenWithSpooMe(cleanTarget, withAlias);
+        if (p === "v.gd") return tryShortenWithIsGdFamily("v.gd", cleanTarget, withAlias);
+        if (p === "is.gd") return tryShortenWithIsGdFamily("is.gd", cleanTarget, withAlias);
+        if (p === "da.gd") return tryShortenWithDaGd(cleanTarget, withAlias);
+        return tryShortenWithTinyUrl(cleanTarget);
+      };
+
+      if (requestedProvider === "tinyurl.com") {
+        const tinyAttempt = await tryShortenWithTinyUrl(cleanTarget);
+        if (tinyAttempt.ok && tinyAttempt.shortUrl) {
+          res.json({
+            shortUrl: tinyAttempt.shortUrl,
+            aliasUsed: "",
+            provider: "tinyurl.com",
+            isCustomAlias: false,
+          });
+          return;
+        }
+        res.status(502).json({
+          error: tinyAttempt.errormessage || "No se pudo acortar con TinyURL.",
+        });
+        return;
+      }
+
+      if (alias && !allowRandomFallback) {
+        const chain: Array<Exclude<ShortenerProviderId, "auto">> =
+          requestedProvider === "auto"
+            ? alias.length <= 16
+              ? ["spoo.me", "v.gd", "is.gd", "da.gd"]
+              : ["v.gd", "is.gd", "da.gd", "spoo.me"]
+            : [requestedProvider];
+
+        let anyAliasTaken = false;
+        let lastMessage = "";
+
+        for (const p of chain) {
+          const attempt = await runProvider(p, alias);
+          if (attempt.ok && attempt.shortUrl) {
+            const actualAlias = attempt.shortUrl.split("/").pop() || alias;
+            res.json({
+              shortUrl: attempt.shortUrl,
+              aliasUsed: actualAlias,
+              provider: attempt.provider,
+              isCustomAlias: true,
+            });
+            return;
+          }
+          if (attempt.aliasTaken) anyAliasTaken = true;
+          if (attempt.errormessage) lastMessage = attempt.errormessage;
+        }
+
+        const yearSuffix = String(new Date().getFullYear()).slice(-2);
+        const suggestedAlias = alias.endsWith(`_${yearSuffix}`)
+          ? `${alias.slice(0, 23)}_ar`
+          : `${alias.slice(0, 24)}_${yearSuffix}`;
+
+        res.status(anyAliasTaken ? 409 : 502).json({
+          aliasTaken: anyAliasTaken,
+          suggestedAlias,
+          error: anyAliasTaken
+            ? `El alias "${alias}" ya está en uso. Probá con "${suggestedAlias}" u otro acortador.`
+            : lastMessage || "No se pudo registrar ese alias personalizado.",
+        });
+        return;
+      }
+
+      // Automatic random short URL chain
+      const randomChain: Array<Exclude<ShortenerProviderId, "auto">> =
+        requestedProvider === "auto"
+          ? ["spoo.me", "tinyurl.com", "v.gd", "da.gd", "is.gd"]
+          : [requestedProvider, "spoo.me", "tinyurl.com"];
+
+      for (const p of randomChain) {
+        const attempt = await runProvider(p);
+        if (attempt.ok && attempt.shortUrl) {
+          res.json({
+            shortUrl: attempt.shortUrl,
+            aliasUsed: "",
+            provider: attempt.provider,
+            isCustomAlias: false,
+          });
+          return;
+        }
+      }
+
+      res.status(502).json({
+        error:
+          "Ningún servicio acortador respondió correctamente en este momento. Podés compartir igualmente tu enlace directo con el nombre de la empresa.",
+      });
+    } catch (error: unknown) {
+      console.error("Short URL error:", error);
+      res.status(500).json({
+        error: "Ocurrió un error al generar el enlace corto.",
+      });
+    }
+  });
+
+  // Dynamic OpenGraph / WhatsApp Link Preview for public storefront catalog routes
+  const catalogMetaCache = new Map<
+    string,
+    { storeName: string; itemCount: number; expiresAt: number }
+  >();
+
+  async function fetchPublicCatalogSeoMeta(catalogId = "hermelinda"): Promise<{
+    storeName: string;
+    itemCount: number;
+  }> {
+    const safeId = catalogId.replace(/[^a-zA-Z0-9_-]/g, "") || "hermelinda";
+    const cached = catalogMetaCache.get(safeId);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { storeName: cached.storeName, itemCount: cached.itemCount };
+    }
+
+    const fallback = {
+      storeName: "Hermelinda – Almacén de vinos",
+      itemCount: 0,
+    };
+
+    try {
+      const projectId = firebaseAppletConfig.projectId;
+      const databaseId = firebaseAppletConfig.firestoreDatabaseId || "(default)";
+      if (!projectId) return fallback;
+
+      const restUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        projectId
+      )}/databases/${encodeURIComponent(
+        databaseId
+      )}/documents/publicCatalogs/${encodeURIComponent(safeId)}`;
+
+      const res = await fetch(restUrl, { signal: AbortSignal.timeout(1500) });
+      if (!res.ok) return fallback;
+      const docJson = (await res.json()) as {
+        fields?: {
+          storeName?: { stringValue?: string };
+          itemCount?: { integerValue?: string };
+          published?: { booleanValue?: boolean };
+        };
+      };
+      const storeName =
+        docJson.fields?.storeName?.stringValue?.trim() || fallback.storeName;
+      const itemCount = Number(docJson.fields?.itemCount?.integerValue || 0);
+      catalogMetaCache.set(safeId, {
+        storeName,
+        itemCount,
+        expiresAt: Date.now() + 25_000,
+      });
+      return { storeName, itemCount };
+    } catch {
+      return fallback;
+    }
+  }
+
+  function escapeHtmlAttr(val: string): string {
+    return val
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function injectCatalogSeoMeta(
+    html: string,
+    meta: { storeName: string; itemCount: number }
+  ): string {
+    const title = `${meta.storeName} — Catálogo de vinos`;
+    const description =
+      meta.itemCount > 0
+        ? `Explorá ${meta.itemCount} vinos disponibles en ${meta.storeName} y hacé tu pedido online por WhatsApp.`
+        : `Explorá la selección de vinos de ${meta.storeName} y hacé tu pedido online por WhatsApp.`;
+
+    const safeTitle = escapeHtmlAttr(title);
+    const safeDesc = escapeHtmlAttr(description);
+    const safeStore = escapeHtmlAttr(meta.storeName);
+
+    let out = html
+      .replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`)
+      .replace(
+        /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i,
+        `<meta name="description" content="${safeDesc}" />`
+      )
+      .replace(
+        /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
+        `<meta property="og:title" content="${safeTitle}" />`
+      )
+      .replace(
+        /<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i,
+        `<meta property="og:description" content="${safeDesc}" />`
+      )
+      .replace(
+        /<meta\s+name="apple-mobile-web-app-title"\s+content="[^"]*"\s*\/?>/i,
+        `<meta name="apple-mobile-web-app-title" content="${safeStore}" />`
+      );
+
+    if (!/property="og:site_name"/i.test(out)) {
+      out = out.replace(
+        /<meta\s+property="og:type"/i,
+        `<meta property="og:site_name" content="${safeStore}" />\n    <meta property="og:type"`
+      );
+    }
+    return out;
+  }
+
+  function isPublicCatalogRequestPath(reqPath: string): boolean {
+    if (!reqPath || reqPath === "/" || reqPath === "/index.html") return false;
+    if (
+      reqPath.startsWith("/api/") ||
+      reqPath.startsWith("/assets/") ||
+      reqPath.startsWith("/@") ||
+      reqPath.startsWith("/src/") ||
+      reqPath.startsWith("/node_modules/")
+    ) {
+      return false;
+    }
+    const lastSeg = reqPath.split("/").filter(Boolean).pop() || "";
+    if (lastSeg.includes(".")) return false;
+    return true;
+  }
+
+  if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
+      appType: "spa",
+    });
+
+    app.get("/@vite/client", async (_req: Request, res: Response, next) => {
+      try {
+        const result = await vite.transformRequest("/@vite/client");
+        if (!result?.code) {
+          next();
+          return;
+        }
+        let safeCode = result.code.replace(
+          /const transport = normalizeModuleRunnerTransport\(\(\(\) => \{[\s\S]*?\}\)\(\)\);/,
+          "const transport = normalizeModuleRunnerTransport({ connect() {}, disconnect() {}, send() {} });"
+        );
+        if (safeCode === result.code) {
+          // Fallback if Vite's client bundle structure differs across patch versions
+          safeCode = result.code.replace(
+            /createWebSocketModuleRunnerTransport\(\{[\s\S]*?\}\)/g,
+            "({ connect() {}, disconnect() {}, send() {} })"
+          );
+        }
+        res.type("application/javascript").send(safeCode);
+      } catch {
+        next();
+      }
+    });
+
+    app.use(async (req: Request, res: Response, next) => {
+      if (
+        req.method === "GET" &&
+        req.headers.accept?.includes("text/html") &&
+        isPublicCatalogRequestPath(req.path)
+      ) {
+        try {
+          const catalogId =
+            typeof req.query.c === "string" && req.query.c.trim()
+              ? req.query.c.trim()
+              : "hermelinda";
+          const [rawHtml, meta] = await Promise.all([
+            fs.readFile(path.join(__dirname, "index.html"), "utf-8"),
+            fetchPublicCatalogSeoMeta(catalogId),
+          ]);
+          const seoHtml = injectCatalogSeoMeta(rawHtml, meta);
+          const transformed = await vite.transformIndexHtml(req.originalUrl, seoHtml);
+          res.status(200).set({ "Content-Type": "text/html" }).end(transformed);
+          return;
+        } catch {
+          // Fall through to Vite middleware
+        }
+      }
+      next();
+    });
+
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(__dirname, "dist");
+    app.use(express.static(distPath));
+    app.get("*", async (req: Request, res: Response) => {
+      const indexPath = path.join(distPath, "index.html");
+      if (isPublicCatalogRequestPath(req.path)) {
+        try {
+          const catalogId =
+            typeof req.query.c === "string" && req.query.c.trim()
+              ? req.query.c.trim()
+              : "hermelinda";
+          const [rawHtml, meta] = await Promise.all([
+            fs.readFile(indexPath, "utf-8"),
+            fetchPublicCatalogSeoMeta(catalogId),
+          ]);
+          res
+            .status(200)
+            .set({ "Content-Type": "text/html" })
+            .end(injectCatalogSeoMeta(rawHtml, meta));
+          return;
+        } catch {
+          // Fallback to static index.html
+        }
+      }
+      res.sendFile(indexPath);
+    });
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`CavaScan servidor escuchando en http://0.0.0.0:${PORT}`);
+  });
+}
+
+createAppServer().catch((err) => {
+  console.error("Failed to start server:", err);
+  process.exit(1);
+});

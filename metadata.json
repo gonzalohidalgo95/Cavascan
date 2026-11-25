@@ -1,0 +1,6 @@
+{
+  "name": "CavaScan — Escáner e Inventario de Vinos",
+  "description": "Escáner rápido de etiquetas de vino con cámara, enriquecimiento automático desde Espacio Vino y Bebiendo Estrellas, y exportación a Excel y PDF.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

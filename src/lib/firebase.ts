@@ -1,0 +1,425 @@
+import { initializeApp } from "firebase/app";
+import { getAuth, GoogleAuthProvider, type User } from "firebase/auth";
+import {
+  clearIndexedDbPersistence,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  onSnapshot,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  serverTimestamp,
+  setDoc,
+  terminate,
+  updateDoc,
+  type DocumentData,
+  type DocumentReference,
+  type DocumentSnapshot,
+  type Firestore,
+  type Query,
+  type QuerySnapshot,
+  type Unsubscribe,
+} from "firebase/firestore";
+import firebaseConfig from "../../firebase-applet-config.json";
+
+const app = initializeApp(firebaseConfig);
+
+function createFirestoreInstance(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalAutoDetectLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          experimentalAutoDetectLongPolling: true,
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
+  }
+}
+
+export const db: Firestore = createFirestoreInstance();
+export const auth = getAuth(app);
+export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: "select_account" });
+
+export enum OperationType {
+  CREATE = "create",
+  UPDATE = "update",
+  DELETE = "delete",
+  LIST = "list",
+  GET = "get",
+  WRITE = "write",
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function extractFirestoreErrorMessage(error: unknown): string {
+  if (!(error instanceof Error)) return String(error || "");
+  try {
+    const parsed = JSON.parse(error.message) as { error?: string };
+    if (parsed && typeof parsed.error === "string" && parsed.error.trim()) {
+      return parsed.error;
+    }
+  } catch {
+    // Plain Error message
+  }
+  return error.message || "";
+}
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  const msg = extractFirestoreErrorMessage(error).toLowerCase();
+  return (
+    msg.includes("quota limit exceeded") ||
+    msg.includes("quota exceeded") ||
+    msg.includes("resource-exhausted") ||
+    msg.includes("free daily read units")
+  );
+}
+
+export const FIRESTORE_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+export const FIRESTORE_PRICING_URL = "https://firebase.google.com/pricing#cloud-firestore";
+
+export function isFirestoreOfflineError(error: unknown): boolean {
+  const msg = extractFirestoreErrorMessage(error).toLowerCase();
+  return (
+    msg.includes("the client is offline") ||
+    msg.includes("could not reach cloud firestore backend") ||
+    msg.includes("backend didn't respond") ||
+    msg.includes("unavailable") ||
+    msg.includes("failed to get document because the client is offline")
+  );
+}
+
+export function isFirestoreTargetConflictError(error: unknown): boolean {
+  const msg = extractFirestoreErrorMessage(error).toLowerCase();
+  return msg.includes("target id already exists");
+}
+
+const IDB_RECOVERY_COOLDOWN_KEY = "cavascan_idb_reset_ts_v1";
+let idbRecoveryInFlight: Promise<boolean> | null = null;
+
+export async function recoverCorruptedFirestoreCacheOnce(): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  if (idbRecoveryInFlight) return idbRecoveryInFlight;
+
+  idbRecoveryInFlight = (async () => {
+    try {
+      if (typeof sessionStorage !== "undefined") {
+        const lastResetRaw = sessionStorage.getItem(IDB_RECOVERY_COOLDOWN_KEY);
+        const lastReset = lastResetRaw ? Number(lastResetRaw) : 0;
+        if (Number.isFinite(lastReset) && Date.now() - lastReset < 60_000) {
+          return false;
+        }
+        sessionStorage.setItem(IDB_RECOVERY_COOLDOWN_KEY, String(Date.now()));
+      }
+
+      console.warn(
+        "Firestore target cache desync detected; clearing local IndexedDB persistence and reloading."
+      );
+      await terminate(db).catch(() => undefined);
+      await clearIndexedDbPersistence(db).catch(() => undefined);
+      window.location.reload();
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+
+  return idbRecoveryInFlight;
+}
+
+export function subscribeResilientSnapshot<T>(
+  subscribeFn: (
+    onNext: (snapshot: T) => void,
+    onError: (error: unknown) => void
+  ) => Unsubscribe,
+  onNext: (snapshot: T) => void,
+  onError: (error: unknown) => void,
+  pathLabel: string
+): Unsubscribe {
+  let disposed = false;
+  let currentUnsub: Unsubscribe | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryCount = 0;
+  const MAX_RETRIES = 3;
+
+  const attach = () => {
+    if (disposed) return;
+    let localUnsub: Unsubscribe | null = null;
+    localUnsub = subscribeFn(
+      (snapshot) => {
+        if (disposed) return;
+        retryCount = 0;
+        onNext(snapshot);
+      },
+      (err) => {
+        if (disposed) return;
+        if (isFirestoreTargetConflictError(err)) {
+          if (localUnsub) {
+            const toUnsub = localUnsub;
+            localUnsub = null;
+            if (currentUnsub === toUnsub) currentUnsub = null;
+            try {
+              toUnsub();
+            } catch {
+              // Ignore teardown error on conflicted listener
+            }
+          }
+          if (retryCount < MAX_RETRIES) {
+            retryCount += 1;
+            const delayMs = 250 * retryCount + Math.floor(Math.random() * 450);
+            if (retryCount === 1) {
+              console.warn(
+                `Firestore listener target conflict on ${pathLabel}; re-subscribing...`
+              );
+            }
+            retryTimer = setTimeout(() => {
+              retryTimer = null;
+              attach();
+            }, delayMs);
+            return;
+          }
+          void recoverCorruptedFirestoreCacheOnce().then((reloading) => {
+            if (!reloading && !disposed) {
+              onError(err);
+            }
+          });
+          return;
+        }
+        onError(err);
+      }
+    );
+    if (disposed) {
+      try {
+        localUnsub();
+      } catch {
+        // Ignore
+      }
+    } else if (localUnsub) {
+      currentUnsub = localUnsub;
+    }
+  };
+
+  attach();
+
+  return () => {
+    disposed = true;
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (currentUnsub) {
+      const toUnsub = currentUnsub;
+      currentUnsub = null;
+      try {
+        toUnsub();
+      } catch {
+        // Ignore
+      }
+    }
+  };
+}
+
+export function subscribeResilientQuery<T = DocumentData>(
+  target: Query<T>,
+  onNext: (snapshot: QuerySnapshot<T>) => void,
+  onError: (error: unknown) => void,
+  pathLabel: string
+): Unsubscribe {
+  return subscribeResilientSnapshot<QuerySnapshot<T>>(
+    (next, errCb) => onSnapshot(target, next, errCb),
+    onNext,
+    onError,
+    pathLabel
+  );
+}
+
+export function subscribeResilientDoc<T = DocumentData>(
+  target: DocumentReference<T>,
+  onNext: (snapshot: DocumentSnapshot<T>) => void,
+  onError: (error: unknown) => void,
+  pathLabel: string
+): Unsubscribe {
+  return subscribeResilientSnapshot<DocumentSnapshot<T>>(
+    (next, errCb) => onSnapshot(target, next, errCb),
+    onNext,
+    onError,
+    pathLabel
+  );
+}
+
+export function formatFirestoreUserError(error: unknown, fallback: string): string {
+  if (isFirestoreQuotaError(error)) {
+    return "Se alcanzó el límite diario gratuito de lecturas de Firestore (plan Spark). El cupo se restablece mañana o podés ampliar el plan en Firebase Console.";
+  }
+  if (isFirestoreOfflineError(error)) {
+    return "Sin conexión momentánea con la nube. Tus datos locales siguen disponibles y se sincronizarán al reconectar.";
+  }
+  if (isFirestoreTargetConflictError(error)) {
+    return "Sincronización local reajustándose con la nube. Recargá si persiste unos segundos.";
+  }
+  const raw = extractFirestoreErrorMessage(error).trim();
+  if (!raw) return fallback;
+  return raw;
+}
+
+let quotaWarnLogged = false;
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  if (isFirestoreQuotaError(error)) {
+    if (!quotaWarnLogged) {
+      quotaWarnLogged = true;
+      console.warn("Firestore free-tier daily quota reached:", path);
+    }
+  } else if (isFirestoreTargetConflictError(error)) {
+    console.warn("Firestore target ID conflict:", path);
+  } else {
+    console.error("Firestore Error: ", JSON.stringify(errInfo));
+  }
+  throw new Error(JSON.stringify(errInfo));
+}
+
+const SESSION_CONN_KEY = "cavascan_firestore_conn_checked_v1";
+
+export async function testConnection(): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      return false;
+    }
+    if (
+      typeof sessionStorage !== "undefined" &&
+      sessionStorage.getItem(SESSION_CONN_KEY) === "1"
+    ) {
+      return true;
+    }
+    await getDocFromServer(doc(db, "test", "connection"));
+    if (typeof sessionStorage !== "undefined") {
+      try {
+        sessionStorage.setItem(SESSION_CONN_KEY, "1");
+      } catch {
+        // Ignore
+      }
+    }
+    return true;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes("the client is offline") ||
+        error.message.includes("Could not reach Cloud Firestore backend"))
+    ) {
+      console.warn("Firestore connection check: operating offline until backend responds.");
+      return false;
+    }
+    return true;
+  }
+}
+
+void testConnection();
+
+if (typeof window !== "undefined") {
+  window.addEventListener("online", () => {
+    void testConnection().catch(() => undefined);
+  });
+}
+
+export async function ensureUserProfile(user: User): Promise<void> {
+  const sessionKey = `cavascan_profile_synced_v1:${user.uid}`;
+  if (typeof sessionStorage !== "undefined") {
+    try {
+      if (sessionStorage.getItem(sessionKey) === "1") {
+        return;
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  const path = `users/${user.uid}`;
+  const ref = doc(db, "users", user.uid);
+  const displayName = (user.displayName || user.email?.split("@")[0] || "Usuario").slice(0, 120);
+  const email = (user.email || "").slice(0, 200);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid: user.uid,
+        displayName,
+        email,
+        role: "owner",
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const existing = snap.data() as Record<string, unknown>;
+      if (existing.displayName !== displayName || existing.email !== email) {
+        await updateDoc(ref, {
+          displayName,
+          email,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    if (typeof sessionStorage !== "undefined") {
+      try {
+        sessionStorage.setItem(sessionKey, "1");
+      } catch {
+        // Ignore
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
