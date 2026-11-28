@@ -59,6 +59,7 @@ import {
   type PromoStockEntry,
 } from "../lib/promotionsEngine";
 import { formatARS, normalizeSearchText } from "../lib/storage";
+import { usePWAInstall } from "../hooks/usePWAInstall";
 
 const NTFY_TOPIC = "hermelinda-pedidos";
 const OWNER_WHATSAPP_NUMBER = "+5492235246855";
@@ -674,6 +675,8 @@ export default function PublicCatalogView() {
   const [showStoreInfo, setShowStoreInfo] = useState(false);
   const [logoLoadFailed, setLogoLoadFailed] = useState(false);
   const [showScrollTop, setShowScrollTop] = useState(false);
+  const { isInstallable, isInstalled, install } = usePWAInstall();
+  const [dismissedInstallBanner, setDismissedInstallBanner] = useState(false);
 
   const [cart, setCart] = useState<Record<string, number>>({});
   const [reloadSeq, setReloadSeq] = useState(0);
@@ -1763,6 +1766,36 @@ export default function PublicCatalogView() {
           )}
         </div>
       </header>
+
+      {isInstallable && !isInstalled && !dismissedInstallBanner && (
+        <div className="bg-[#171412] text-white px-4 py-2.5 flex items-center justify-between gap-3 text-xs sm:text-sm shadow-md border-b border-[#2A2623]">
+          <div className="max-w-5xl mx-auto w-full px-4 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Store className="w-4 h-4 text-[#D97706] shrink-0" />
+              <span className="truncate">
+                Instalación rápida: llevá <strong>{activeStoreName}</strong> como App en tu PC o celular.
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void install()}
+                className="px-3 py-1.5 rounded-lg bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white font-semibold transition-colors"
+              >
+                Instalar App
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedInstallBanner(true)}
+                className="p-1 rounded-lg text-white/70 hover:text-white"
+                aria-label="Cerrar aviso"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <main
         className={`flex-1 max-w-5xl w-full mx-auto px-4 py-4 flex flex-col gap-4 ${
