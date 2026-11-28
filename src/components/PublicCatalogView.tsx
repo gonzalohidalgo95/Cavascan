@@ -1,20 +1,28 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUp,
+  Banknote,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  CreditCard,
+  ExternalLink,
+  Instagram,
   MapPin,
   MessageCircle,
   Minus,
+  Phone,
   Plus,
+  QrCode,
   RefreshCw,
   Search,
   ShoppingBag,
   SlidersHorizontal,
   Store,
+  Tag,
   Trash2,
   Truck,
-  Wine,
   X,
 } from "lucide-react";
 import {
@@ -27,12 +35,29 @@ import {
   type WineCategory,
   type WineVariant,
 } from "../types/wine";
+import type { PublicCatalogPromotion } from "../types/promotions";
 import {
+  CatalogStockConflictError,
   createPublicWebOrderInFirestore,
   DEFAULT_PUBLIC_CATALOG_ID,
   fetchPublicCatalog,
   subscribePublicCatalogHeader,
+  subscribePublicCatalogItems,
+  subscribePublicCatalogPromotions,
 } from "../lib/firestoreStore";
+import {
+  computeCartComponentConsumption,
+  evaluateCartPromotions,
+  formatPromoRuleShortLabel,
+  formatPromoTierSummary,
+  getComboStockAvailability,
+  getPromotionsAffectingWine,
+  getRemainingMaxCombosForCart,
+  isPromotionActiveNow,
+  type EvaluatedPromoCartLine,
+  type PromoInputCartLine,
+  type PromoStockEntry,
+} from "../lib/promotionsEngine";
 import { formatARS, normalizeSearchText } from "../lib/storage";
 
 const NTFY_TOPIC = "hermelinda-pedidos";
@@ -47,17 +72,39 @@ export interface CartLineItem {
   quantity: number;
 }
 
+export function makeComboCartKey(promoId: string): string {
+  return `combo::${promoId}`;
+}
+
+export function isComboCartKey(key: string): boolean {
+  return key.startsWith("combo::");
+}
+
+export function parseComboCartKey(key: string): string | null {
+  if (!key.startsWith("combo::")) return null;
+  return key.slice(7) || null;
+}
+
 export function makeCartKey(itemId: string, variantId?: string): string {
   return variantId ? `${itemId}::${variantId}` : itemId;
 }
 
 export function parseCartKey(key: string): { itemId: string; variantId?: string } {
+  if (isComboCartKey(key)) return { itemId: "" };
   const sepIdx = key.indexOf("::");
   if (sepIdx === -1) return { itemId: key };
   return {
     itemId: key.slice(0, sepIdx),
     variantId: key.slice(sepIdx + 2) || undefined,
   };
+}
+
+export function getEffectiveCatalogStock(item: PublicCatalogItem): number | null {
+  if (item.outOfStock) return 0;
+  if (typeof item.stock === "number" && Number.isFinite(item.stock)) {
+    return Math.max(0, Math.round(item.stock));
+  }
+  return null;
 }
 
 export function getEffectiveVariantPrice(
@@ -125,6 +172,36 @@ export function buildOrderDetailLines(lines: CartLineItem[]): string[] {
   );
 }
 
+export function buildEvaluatedOrderDetailLines(lines: EvaluatedPromoCartLine[]): string[] {
+  const out: string[] = [];
+  for (const ev of lines) {
+    if (ev.isCombo) {
+      out.push(
+        `- ${ev.qty} x [COMBO] ${ev.nombre} - ${formatPlainARS(ev.lineTotal)}`
+      );
+      if (ev.comboComponents && ev.comboComponents.length > 0) {
+        const compTxt = ev.comboComponents
+          .map(
+            (c) =>
+              `${c.qty * ev.qty}x ${c.nombre}${c.variantLabel ? ` (${c.variantLabel})` : ""}`
+          )
+          .join(" + ");
+        out.push(`  Incluye: ${compTxt}`);
+      }
+    } else {
+      const meta = [ev.bodega.trim(), ev.variantLabel.trim()].filter(Boolean).join(", ");
+      const promoTag =
+        ev.discountAmount > 0 && ev.promoName ? ` [Promo: ${ev.promoName}]` : "";
+      out.push(
+        `- ${ev.qty} x ${ev.nombre}${meta ? ` (${meta})` : ""}${promoTag} - ${formatPlainARS(
+          ev.lineTotal
+        )}`
+      );
+    }
+  }
+  return out;
+}
+
 export function buildNtfyOrderBody(input: {
   customerName: string;
   whatsapp: string;
@@ -134,7 +211,10 @@ export function buildNtfyOrderBody(input: {
   streetAddress?: string;
   floorApartment?: string;
   references?: string;
+  paymentMethod?: string;
   lines: CartLineItem[];
+  evaluatedLines?: EvaluatedPromoCartLine[];
+  promoSavings?: number;
   totalBottles: number;
   subtotal: number;
   totalAmount: number;
@@ -151,14 +231,26 @@ export function buildNtfyOrderBody(input: {
         ]
       : ["Modalidad: RETIRO EN LOCAL (Gratis)"];
 
+  const detailLines =
+    input.evaluatedLines && input.evaluatedLines.length > 0
+      ? buildEvaluatedOrderDetailLines(input.evaluatedLines)
+      : buildOrderDetailLines(input.lines);
+
+  const savingsLines =
+    input.promoSavings && input.promoSavings > 0
+      ? [`Ahorro promociones/combos: -${formatPlainARS(input.promoSavings)}`]
+      : [];
+
   return [
     `Cliente: ${input.customerName.trim()}`,
     `WhatsApp: ${input.whatsapp.trim()}`,
     ...modalityLines,
+    `Forma de pago: ${input.paymentMethod || "Efectivo"}`,
     "",
     "Detalle:",
-    ...buildOrderDetailLines(input.lines),
+    ...detailLines,
     "",
+    ...savingsLines,
     `Subtotal (${input.totalBottles} ${bottleLabel}): ${formatPlainARS(input.subtotal)}`,
     input.deliveryMode === "delivery"
       ? `Envío (${input.shippingZoneName || "Zona"}): ${
@@ -177,7 +269,10 @@ export function buildWhatsAppOrderMessage(input: {
   streetAddress?: string;
   floorApartment?: string;
   references?: string;
+  paymentMethod?: string;
   lines: CartLineItem[];
+  evaluatedLines?: EvaluatedPromoCartLine[];
+  promoSavings?: number;
   totalBottles: number;
   subtotal: number;
   totalAmount: number;
@@ -196,14 +291,26 @@ export function buildWhatsAppOrderMessage(input: {
         ]
       : ["Modalidad: Retiro en local (Gratis)"];
 
+  const detailLines =
+    input.evaluatedLines && input.evaluatedLines.length > 0
+      ? buildEvaluatedOrderDetailLines(input.evaluatedLines)
+      : buildOrderDetailLines(input.lines);
+
+  const savingsLines =
+    input.promoSavings && input.promoSavings > 0
+      ? [`Ahorro aplicado en promociones: -${formatPlainARS(input.promoSavings)}`]
+      : [];
+
   return [
     `Hola! Acabo de hacer un pedido en ${labelStore}.`,
     `Cliente: ${input.customerName.trim()}`,
     ...modalityLines,
+    `Forma de pago: ${input.paymentMethod || "Efectivo"}`,
     "",
     "Detalle:",
-    ...buildOrderDetailLines(input.lines),
+    ...detailLines,
     "",
+    ...savingsLines,
     `Subtotal (${input.totalBottles} ${bottleLabel}): ${formatPlainARS(input.subtotal)}`,
     input.deliveryMode === "delivery"
       ? `Envío: ${input.shippingCost > 0 ? formatPlainARS(input.shippingCost) : "Gratis"}`
@@ -217,9 +324,25 @@ function getWhatsAppHref(message: string, whatsappNumber = OWNER_WHATSAPP_NUMBER
   return `https://wa.me/${cleanDigits}?text=${encodeURIComponent(message)}`;
 }
 
+function getSafeHttpHref(raw?: string): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
 function PublicWineCard({
   item,
   cart,
+  cartConsumption,
+  promoHints,
   onSetQuantity,
   activeTypeFilter,
   activeVarietalFilter,
@@ -227,6 +350,8 @@ function PublicWineCard({
 }: {
   item: PublicCatalogItem;
   cart: Record<string, number>;
+  cartConsumption: Map<string, number>;
+  promoHints: PublicCatalogPromotion[];
   onSetQuantity: (cartKey: string, nextQty: number) => void;
   activeTypeFilter: "Todos" | WineCategory;
   activeVarietalFilter: string;
@@ -286,7 +411,8 @@ function PublicWineCard({
   }, [rawSrc]);
 
   const showImage = Boolean(rawSrc) && !imgFailed;
-  const isParentOutOfStock = Boolean(item.outOfStock);
+  const effectiveStock = getEffectiveCatalogStock(item);
+  const isParentOutOfStock = Boolean(item.outOfStock) || effectiveStock === 0;
   const allVariantsOutOfStock =
     hasVariants && variants.every((v) => Boolean(v.outOfStock));
   const isActiveVariantOutOfStock = Boolean(activeVariant?.outOfStock);
@@ -294,6 +420,11 @@ function PublicWineCard({
     isParentOutOfStock || allVariantsOutOfStock || isActiveVariantOutOfStock;
   const activeCartKey = makeCartKey(item.id, activeVariant?.id);
   const quantity = cart[activeCartKey] ?? 0;
+  const totalParentQtyInCart = cartConsumption.get(item.id) ?? 0;
+  const remainingParentStock =
+    effectiveStock !== null ? Math.max(0, effectiveStock - totalParentQtyInCart) : null;
+  const isAtStockLimit =
+    !isOutOfStock && remainingParentStock !== null && remainingParentStock <= 0;
   const effectivePrice = getEffectiveVariantPrice(item, activeVariant);
 
   const hasBodega = Boolean(item.bodega.trim());
@@ -350,7 +481,7 @@ function PublicWineCard({
               <span className="shrink-0 mt-0.5 text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md bg-[#FEF3C7] border border-[#F59E0B]/40 text-[#92400E]">
                 {isParentOutOfStock || allVariantsOutOfStock
                   ? "Sin stock"
-                  : "Cepa sin stock"}
+                  : "Opción sin stock"}
               </span>
             )}
           </div>
@@ -370,11 +501,17 @@ function PublicWineCard({
             </p>
           )}
 
-          {/* Selectable subproducts / cepas */}
+          {promoHints.length > 0 && !isOutOfStock && (
+            <p className="text-[11px] font-semibold text-[#1E6B43] leading-snug truncate">
+              Promo: {promoHints.slice(0, 2).map(formatPromoRuleShortLabel).join(" · ")}
+            </p>
+          )}
+
+          {/* Selectable subproducts / variants */}
           {hasVariants && (
             <div className="pt-1.5 flex flex-col gap-1">
               <span className="text-[11px] font-medium text-[#6E655F]">
-                Elegí cepa / variante:
+                Elegí variante / opción:
               </span>
               <div className="flex flex-wrap gap-1.5">
                 {variants.map((v) => {
@@ -450,7 +587,7 @@ function PublicWineCard({
                   type="button"
                   disabled={quantity === 0}
                   onClick={() => onSetQuantity(activeCartKey, quantity - 1)}
-                  aria-label={`Quitar una botella de ${item.nombre}${
+                  aria-label={`Quitar una unidad de ${item.nombre}${
                     activeVariant ? ` ${activeVariant.label}` : ""
                   }`}
                   className="min-h-[40px] min-w-[40px] flex items-center justify-center text-[#171412] disabled:opacity-35 hover:bg-black/5 rounded-l-xl transition-colors"
@@ -469,17 +606,35 @@ function PublicWineCard({
                 </span>
                 <button
                   type="button"
+                  disabled={isAtStockLimit}
                   onClick={() => onSetQuantity(activeCartKey, quantity + 1)}
-                  aria-label={`Agregar una botella de ${item.nombre}${
+                  title={
+                    isAtStockLimit
+                      ? "Alcanzaste el límite de stock disponible"
+                      : undefined
+                  }
+                  aria-label={`Agregar una unidad de ${item.nombre}${
                     activeVariant ? ` ${activeVariant.label}` : ""
                   }`}
-                  className="min-h-[40px] min-w-[40px] flex items-center justify-center text-[#7A1C2E] hover:bg-[#7A1C2E]/10 rounded-r-xl transition-colors"
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center text-[#7A1C2E] disabled:opacity-35 disabled:cursor-not-allowed hover:bg-[#7A1C2E]/10 rounded-r-xl transition-colors"
                 >
                   <Plus className="w-4 h-4" />
                 </button>
               </div>
             )}
           </div>
+
+          {!isOutOfStock && effectiveStock !== null && (isAtStockLimit || effectiveStock <= 6) && (
+            <p
+              className={`text-[11px] font-medium tabular-nums ${
+                isAtStockLimit ? "text-[#92400E]" : "text-[#6E655F]"
+              }`}
+            >
+              {isAtStockLimit
+                ? `Stock máximo alcanzado (${effectiveStock} disp.)`
+                : `Disponibles: ${remainingParentStock} de ${effectiveStock}`}
+            </p>
+          )}
 
           {variantsInCartSummary.length > 0 && (
             <p className="text-[11px] font-medium text-[#7A1C2E] tabular-nums">
@@ -504,6 +659,7 @@ export default function PublicCatalogView() {
 
   const [catalog, setCatalog] = useState<PublicCatalogSummary | null>(null);
   const [items, setItems] = useState<PublicCatalogItem[]>([]);
+  const [promotions, setPromotions] = useState<PublicCatalogPromotion[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -515,15 +671,20 @@ export default function PublicCatalogView() {
     "default"
   );
   const [showMobileExtraFilters, setShowMobileExtraFilters] = useState(false);
+  const [showStoreInfo, setShowStoreInfo] = useState(false);
+  const [logoLoadFailed, setLogoLoadFailed] = useState(false);
   const [showScrollTop, setShowScrollTop] = useState(false);
 
   const [cart, setCart] = useState<Record<string, number>>({});
+  const [reloadSeq, setReloadSeq] = useState(0);
+  const [stockNotice, setStockNotice] = useState<string | null>(null);
   const [showOrderModal, setShowOrderModal] = useState(false);
   const [showCheckoutForm, setShowCheckoutForm] = useState(false);
 
   const [customerName, setCustomerName] = useState("");
   const [customerWhatsApp, setCustomerWhatsApp] = useState("");
   const [deliveryMode, setDeliveryMode] = useState<WebOrderDeliveryMode | null>(null);
+  const [paymentMethod, setPaymentMethod] = useState<string>("Efectivo");
   const [selectedZoneId, setSelectedZoneId] = useState("");
   const [streetAddress, setStreetAddress] = useState("");
   const [floorApartment, setFloorApartment] = useState("");
@@ -531,6 +692,14 @@ export default function PublicCatalogView() {
   const [formError, setFormError] = useState<string | null>(null);
   const [sendingOrder, setSendingOrder] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [hpCompanyWebsite, setHpCompanyWebsite] = useState("");
+  const checkoutOpenedAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (showCheckoutForm) {
+      checkoutOpenedAtRef.current = Date.now();
+    }
+  }, [showCheckoutForm]);
 
   const [submittedConfirmation, setSubmittedConfirmation] = useState<{
     customerName: string;
@@ -543,43 +712,144 @@ export default function PublicCatalogView() {
   const activeStoreName = catalog?.storeName?.trim() || DEFAULT_STORE_NAME;
   const activeNtfyTopic = catalog?.ntfyTopic?.trim() || NTFY_TOPIC;
   const activeWhatsAppNumber = catalog?.whatsappNumber?.trim() || OWNER_WHATSAPP_NUMBER;
+  const activeLogoSrc = (catalog?.logoDataUrl || catalog?.logoUrl || "").trim();
+  const storeAddress = (catalog?.storeAddress || "").trim();
+  const safeMapsHref = useMemo(
+    () => getSafeHttpHref(catalog?.googleMapsUrl),
+    [catalog?.googleMapsUrl]
+  );
+  const safeInstagramHref = useMemo(
+    () => getSafeHttpHref(catalog?.instagramUrl),
+    [catalog?.instagramUrl]
+  );
+  const instagramLabel = useMemo(() => {
+    if (!safeInstagramHref) return "";
+    try {
+      const parsed = new URL(safeInstagramHref);
+      const host = parsed.hostname.toLowerCase();
+      if (host.includes("instagram.com") || host.includes("instagr.am")) {
+        const segment = parsed.pathname
+          .split("/")
+          .map((s) => s.trim())
+          .find(Boolean);
+        if (segment && !["p", "reel", "stories", "explore"].includes(segment.toLowerCase())) {
+          return `@${segment.replace(/^@+/, "")}`;
+        }
+      }
+    } catch {
+      return "Instagram";
+    }
+    return "Instagram";
+  }, [safeInstagramHref]);
+  const storeInfoText = (catalog?.storeInfoText || "").trim();
+  const storeTelHref = useMemo(() => {
+    const digits = activeWhatsAppNumber.replace(/[^\d+]/g, "");
+    return digits ? `tel:${digits}` : "";
+  }, [activeWhatsAppNumber]);
+  const storeWaHref = useMemo(
+    () =>
+      getWhatsAppHref(
+        `Hola ${activeStoreName}, tengo una consulta sobre el catálogo.`,
+        activeWhatsAppNumber
+      ),
+    [activeStoreName, activeWhatsAppNumber]
+  );
+  const defaultShippingCost = Math.max(0, Number(catalog?.defaultShippingCost ?? 0));
+  const freeShippingEnabled = Boolean(catalog?.freeShippingEnabled);
+  const freeShippingThreshold = Math.max(0, Number(catalog?.freeShippingThreshold ?? 0));
   const shippingZones = useMemo(
     () => catalog?.shippingZones ?? [],
     [catalog?.shippingZones]
   );
 
   useEffect(() => {
+    setLogoLoadFailed(false);
+  }, [activeLogoSrc]);
+
+  useEffect(() => {
     document.title = `${activeStoreName} | Catálogo`;
   }, [activeStoreName]);
 
-  const loadCatalog = async () => {
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const data = await fetchPublicCatalog(requestedCatalogId);
-      setCatalog(data.catalog);
-      setItems(data.items);
-    } catch {
-      setLoadError(
-        "No pudimos cargar el catálogo en este momento. Verificá tu conexión e intentá nuevamente."
-      );
-    } finally {
-      setLoading(false);
-    }
+  const loadCatalog = () => {
+    setReloadSeq((n) => n + 1);
   };
 
   useEffect(() => {
-    void loadCatalog();
-    const unsubHeader = subscribePublicCatalogHeader(requestedCatalogId, (liveHeader) => {
-      if (liveHeader) {
-        setCatalog(liveHeader);
+    setLoading(true);
+    setLoadError(null);
+    let active = true;
+    let headerLoaded = false;
+    let itemsLoaded = false;
+    const maybeFinishLoading = () => {
+      if (active && headerLoaded && itemsLoaded) {
+        setLoading(false);
       }
-    });
-    return () => {
-      unsubHeader();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [requestedCatalogId]);
+
+    const unsubHeader = subscribePublicCatalogHeader(
+      requestedCatalogId,
+      (liveHeader) => {
+        if (!active) return;
+        setCatalog(liveHeader);
+        headerLoaded = true;
+        maybeFinishLoading();
+      },
+      () => {
+        headerLoaded = true;
+        maybeFinishLoading();
+      }
+    );
+
+    const unsubItems = subscribePublicCatalogItems(
+      requestedCatalogId,
+      (liveItems) => {
+        if (!active) return;
+        setItems(liveItems);
+        setLoadError(null);
+        itemsLoaded = true;
+        maybeFinishLoading();
+      },
+      () => {
+        void (async () => {
+          try {
+            const data = await fetchPublicCatalog(requestedCatalogId);
+            if (!active) return;
+            setCatalog(data.catalog);
+            setItems(data.items);
+          } catch {
+            if (!active) return;
+            setLoadError(
+              "No pudimos cargar el catálogo en este momento. Verificá tu conexión e intentá nuevamente."
+            );
+          } finally {
+            if (active) {
+              headerLoaded = true;
+              itemsLoaded = true;
+              setLoading(false);
+            }
+          }
+        })();
+      }
+    );
+
+    const unsubPromos = subscribePublicCatalogPromotions(
+      requestedCatalogId,
+      (livePromos) => {
+        if (!active) return;
+        setPromotions(livePromos);
+      },
+      () => {
+        // Promotions are optional; fail silently on read error
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubHeader();
+      unsubItems();
+      unsubPromos();
+    };
+  }, [reloadSeq, requestedCatalogId]);
 
   useEffect(() => {
     if (
@@ -696,13 +966,165 @@ export default function PublicCatalogView() {
 
   const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
 
+  const activeCatalogPromos = useMemo(
+    () => promotions.filter((p) => isPromotionActiveNow(p, "catalog")),
+    [promotions]
+  );
+
+  const promoMap = useMemo(
+    () => new Map(activeCatalogPromos.map((p) => [p.id, p])),
+    [activeCatalogPromos]
+  );
+
+  const stockMap = useMemo(() => {
+    const map = new Map<string, PromoStockEntry>();
+    for (const it of items) {
+      map.set(it.id, {
+        nombre: it.nombre,
+        stock: getEffectiveCatalogStock(it),
+        outOfStock: Boolean(it.outOfStock),
+        variants: it.variants,
+      });
+    }
+    return map;
+  }, [items]);
+
+  const unitPriceLookup = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const it of items) {
+      map.set(it.id, it.precio);
+      if (Array.isArray(it.variants)) {
+        for (const v of it.variants) {
+          map.set(`${it.id}::${v.id}`, getEffectiveVariantPrice(it, v));
+        }
+      }
+    }
+    return map;
+  }, [items]);
+
+  const activeComboPromos = useMemo(
+    () => activeCatalogPromos.filter((p) => p.type === "combo"),
+    [activeCatalogPromos]
+  );
+
+  const activeDiscountRules = useMemo(
+    () => activeCatalogPromos.filter((p) => p.type !== "combo"),
+    [activeCatalogPromos]
+  );
+
+  // Real-time cart reconciliation when live catalog stock, outOfStock, or active combos update
+  useEffect(() => {
+    if (loading) return;
+    setCart((prev) => {
+      const entries = Object.entries(prev);
+      if (entries.length === 0) return prev;
+      const adjusted: Record<string, number> = {};
+      const usedByParent = new Map<string, number>();
+      const reasons: string[] = [];
+      let changed = false;
+
+      // 1. Validate explicit combo lines first
+      for (const [key, qty] of entries) {
+        if (!isComboCartKey(key)) continue;
+        if (qty <= 0) {
+          changed = true;
+          continue;
+        }
+        const promoId = parseComboCartKey(key);
+        const promo = promoId ? promoMap.get(promoId) : undefined;
+        if (!promo || promo.type !== "combo") {
+          changed = true;
+          reasons.push("Una promoción combo dejó de estar vigente y se quitó del pedido");
+          continue;
+        }
+        const { maxAddable, limitingName } = getRemainingMaxCombosForCart(
+          promo.comboComponents,
+          stockMap,
+          usedByParent
+        );
+        if (maxAddable <= 0) {
+          changed = true;
+          reasons.push(
+            limitingName
+              ? `El combo «${promo.name}» se quedó sin stock (${limitingName})`
+              : `El combo «${promo.name}» se quedó sin stock`
+          );
+          continue;
+        }
+        const clamped = Math.min(qty, maxAddable);
+        if (clamped !== qty) {
+          changed = true;
+          reasons.push(`El combo «${promo.name}» se ajustó a ${clamped} según stock`);
+        }
+        adjusted[key] = clamped;
+        for (const comp of promo.comboComponents) {
+          const need = Math.max(1, Math.round(comp.qty)) * clamped;
+          usedByParent.set(comp.wineId, (usedByParent.get(comp.wineId) ?? 0) + need);
+        }
+      }
+
+      // 2. Validate loose product lines sharing remaining stock
+      for (const [key, qty] of entries) {
+        if (isComboCartKey(key)) continue;
+        if (qty <= 0) {
+          changed = true;
+          continue;
+        }
+        const { itemId, variantId } = parseCartKey(key);
+        const found = itemMap.get(itemId);
+        const variant = variantId
+          ? found?.variants?.find((v) => v.id === variantId) ?? null
+          : null;
+        const effectiveStock = found ? getEffectiveCatalogStock(found) : 0;
+
+        if (!found || found.outOfStock || variant?.outOfStock || effectiveStock === 0) {
+          changed = true;
+          if (found) {
+            reasons.push(`«${found.nombre}» pasó a Sin stock y se quitó de tu pedido`);
+          }
+          continue;
+        }
+
+        if (effectiveStock !== null) {
+          const alreadyUsed = usedByParent.get(itemId) ?? 0;
+          const remaining = Math.max(0, effectiveStock - alreadyUsed);
+          const clamped = Math.min(qty, remaining);
+          if (clamped !== qty) {
+            changed = true;
+            reasons.push(
+              clamped === 0
+                ? `«${found.nombre}» alcanzó el límite de stock (${effectiveStock} disp.)`
+                : `«${found.nombre}» se ajustó a ${clamped} u. según stock disponible`
+            );
+          }
+          if (clamped > 0) {
+            adjusted[key] = clamped;
+            usedByParent.set(itemId, alreadyUsed + clamped);
+          }
+        } else {
+          adjusted[key] = qty;
+        }
+      }
+
+      if (reasons.length > 0) {
+        setStockNotice(
+          reasons[0] +
+            (reasons.length > 1 ? ` (y ${reasons.length - 1} ajuste(s) más)` : "") +
+            "."
+        );
+      }
+
+      return changed ? adjusted : prev;
+    });
+  }, [itemMap, loading, promoMap, stockMap]);
+
   const cartLines = useMemo<CartLineItem[]>(() => {
     const lines: CartLineItem[] = [];
     for (const [key, qty] of Object.entries(cart)) {
-      if (qty <= 0) continue;
+      if (qty <= 0 || isComboCartKey(key)) continue;
       const { itemId, variantId } = parseCartKey(key);
       const found = itemMap.get(itemId);
-      if (!found || found.outOfStock) continue;
+      if (!found || found.outOfStock || getEffectiveCatalogStock(found) === 0) continue;
       const variant = variantId
         ? found.variants?.find((v) => v.id === variantId) ?? null
         : null;
@@ -713,15 +1135,97 @@ export default function PublicCatalogView() {
     return lines;
   }, [cart, itemMap]);
 
-  const totalBottles = useMemo(
-    () => cartLines.reduce((acc, l) => acc + l.quantity, 0),
-    [cartLines]
+  const promoInputLines = useMemo<PromoInputCartLine[]>(() => {
+    const input: PromoInputCartLine[] = [];
+    for (const [key, qty] of Object.entries(cart)) {
+      if (qty <= 0) continue;
+      if (isComboCartKey(key)) {
+        const promoId = parseComboCartKey(key);
+        const promo = promoId ? promoMap.get(promoId) : undefined;
+        if (!promo || promo.type !== "combo") continue;
+        const avail = getComboStockAvailability(promo.comboComponents, stockMap);
+        if (avail.outOfStock) continue;
+        const compLabel = promo.comboComponents
+          .map((c) => `${c.qty > 1 ? `${c.qty}x ` : ""}${c.nombre}`)
+          .join(" + ");
+        input.push({
+          key,
+          wineId: promo.id,
+          variantId: "",
+          nombre: promo.name,
+          variantLabel: compLabel,
+          bodega: "",
+          codigoBarra: "",
+          unitPrice: promo.comboPrice,
+          qty,
+          imageUrl: promo.imageDataUrl || promo.imageUrl || undefined,
+          explicitComboId: promo.id,
+          comboComponents: promo.comboComponents,
+        });
+        continue;
+      }
+
+      const { itemId, variantId } = parseCartKey(key);
+      const found = itemMap.get(itemId);
+      if (!found || found.outOfStock || getEffectiveCatalogStock(found) === 0) continue;
+      const variant = variantId
+        ? found.variants?.find((v) => v.id === variantId) ?? null
+        : null;
+      if (variant?.outOfStock) continue;
+      const unitPrice = getEffectiveVariantPrice(found, variant);
+      input.push({
+        key,
+        wineId: found.id,
+        variantId: variant?.id || "",
+        nombre: found.nombre,
+        variantLabel: variant
+          ? [variant.label, variant.cosecha].filter(Boolean).join(" · ")
+          : [found.varietal, found.cosecha].filter(Boolean).join(" · "),
+        bodega: found.bodega || "",
+        tipo: variant?.tipo || found.tipo || "",
+        codigoBarra: "",
+        unitPrice,
+        qty,
+        imageUrl: variant
+          ? getWineVariantImage(variant, found.imageDataUrl || found.imageUrl || "")
+          : found.imageDataUrl || found.imageUrl || undefined,
+        stockAvailable: getEffectiveCatalogStock(found),
+      });
+    }
+    return input;
+  }, [cart, itemMap, promoMap, stockMap]);
+
+  const evalResult = useMemo(
+    () =>
+      evaluateCartPromotions({
+        lines: promoInputLines,
+        promotions: activeCatalogPromos,
+        channel: "catalog",
+        unitPriceLookup,
+      }),
+    [activeCatalogPromos, promoInputLines, unitPriceLookup]
   );
 
-  const totalAmount = useMemo(
-    () => cartLines.reduce((acc, l) => acc + l.unitPrice * l.quantity, 0),
-    [cartLines]
+  const cartConsumption = evalResult.componentStockRequired;
+
+  const totalBottles = useMemo(
+    () =>
+      evalResult.lines.reduce(
+        (acc, l) =>
+          acc +
+          (l.isCombo
+            ? (l.comboComponents?.reduce(
+                (s, c) => s + Math.max(1, Math.round(Number(c.qty) || 1)),
+                0
+              ) ?? 1) * l.qty
+            : l.qty),
+        0
+      ),
+    [evalResult.lines]
   );
+
+  const totalAmount = Math.round(evalResult.totalNet);
+  const promoSavings = Math.round(evalResult.totalPromoSavings);
 
   const selectedZone = useMemo(
     () =>
@@ -731,8 +1235,64 @@ export default function PublicCatalogView() {
     [deliveryMode, selectedZoneId, shippingZones]
   );
 
-  const shippingCost = deliveryMode === "delivery" && selectedZone ? selectedZone.cost : 0;
-  const grandTotal = totalAmount + shippingCost;
+  const hasShippingZones = shippingZones.length > 0;
+  const freeShippingRuleActive = freeShippingEnabled && freeShippingThreshold > 0;
+  const hasFreeShipping =
+    freeShippingEnabled &&
+    totalAmount > 0 &&
+    (freeShippingThreshold <= 0 || totalAmount >= freeShippingThreshold);
+  const missingForFreeShipping = freeShippingRuleActive
+    ? Math.max(0, freeShippingThreshold - totalAmount)
+    : 0;
+  const freeShippingProgressPct = freeShippingRuleActive
+    ? Math.min(100, Math.round((totalAmount / freeShippingThreshold) * 100))
+    : 0;
+
+  const baseShippingCost =
+    deliveryMode === "delivery"
+      ? hasShippingZones
+        ? selectedZone
+          ? selectedZone.cost
+          : 0
+        : defaultShippingCost
+      : 0;
+  const shippingCost = Math.round(
+    deliveryMode === "delivery" ? (hasFreeShipping ? 0 : baseShippingCost) : 0
+  );
+  const effectiveShippingZoneId = hasShippingZones ? selectedZone?.id || "" : "standard";
+  const effectiveShippingZoneName = hasShippingZones
+    ? selectedZone?.name || ""
+    : "Envío estándar";
+  const grandTotal = Math.round(totalAmount + shippingCost);
+
+  const computeConsumptionFromCartObj = (
+    cartObj: Record<string, number>,
+    excludeKey?: string
+  ): Map<string, number> => {
+    const lines: Array<{
+      wineId: string;
+      qty: number;
+      comboComponents?: PublicCatalogPromotion["comboComponents"];
+    }> = [];
+    for (const [k, q] of Object.entries(cartObj)) {
+      if (q <= 0 || k === excludeKey) continue;
+      if (isComboCartKey(k)) {
+        const pid = parseComboCartKey(k);
+        const promo = pid ? promoMap.get(pid) : undefined;
+        if (promo) {
+          lines.push({
+            wineId: promo.id,
+            qty: q,
+            comboComponents: promo.comboComponents,
+          });
+        }
+      } else {
+        const { itemId } = parseCartKey(k);
+        if (itemId) lines.push({ wineId: itemId, qty: q });
+      }
+    }
+    return computeCartComponentConsumption(lines);
+  };
 
   const setItemQuantity = (cartKey: string, nextQty: number) => {
     const { itemId, variantId } = parseCartKey(cartKey);
@@ -740,18 +1300,140 @@ export default function PublicCatalogView() {
     const variant = variantId
       ? found?.variants?.find((v) => v.id === variantId) ?? null
       : null;
-    if ((found?.outOfStock || variant?.outOfStock) && nextQty > 0) return;
+    const effectiveStock = found ? getEffectiveCatalogStock(found) : 0;
+    if ((!found || found.outOfStock || variant?.outOfStock || effectiveStock === 0) && nextQty > 0) {
+      return;
+    }
 
     setCart((prev) => {
       const safe = Math.max(0, Math.round(nextQty));
-      if (safe === 0) {
+      let bounded = safe;
+      if (safe > 0 && found && effectiveStock !== null) {
+        const otherConsumption = computeConsumptionFromCartObj(prev, cartKey);
+        const alreadyUsed = otherConsumption.get(itemId) ?? 0;
+        const maxForThisLine = Math.max(0, effectiveStock - alreadyUsed);
+        if (safe > maxForThisLine) {
+          bounded = maxForThisLine;
+          setStockNotice(
+            `Límite de stock para «${found.nombre}»: ${effectiveStock} ${
+              effectiveStock === 1 ? "unidad disponible" : "unidades disponibles"
+            }.`
+          );
+        }
+      }
+      if (bounded === 0) {
         if (!(cartKey in prev)) return prev;
         const copy = { ...prev };
         delete copy[cartKey];
         return copy;
       }
-      return { ...prev, [cartKey]: safe };
+      return { ...prev, [cartKey]: bounded };
     });
+  };
+
+  const setComboQuantity = (promo: PublicCatalogPromotion, nextQty: number) => {
+    const comboKey = makeComboCartKey(promo.id);
+    const avail = getComboStockAvailability(promo.comboComponents, stockMap);
+    if (avail.outOfStock && nextQty > 0) return;
+
+    setCart((prev) => {
+      const safe = Math.max(0, Math.round(nextQty));
+      let bounded = safe;
+      if (safe > 0) {
+        const otherConsumption = computeConsumptionFromCartObj(prev, comboKey);
+        const { maxAddable, limitingName } = getRemainingMaxCombosForCart(
+          promo.comboComponents,
+          stockMap,
+          otherConsumption
+        );
+        if (safe > maxAddable) {
+          bounded = maxAddable;
+          setStockNotice(
+            limitingName
+              ? `Stock máximo alcanzado en «${limitingName}» para el combo «${promo.name}».`
+              : `Stock máximo alcanzado para el combo «${promo.name}».`
+          );
+        }
+      }
+      if (bounded === 0) {
+        if (!(comboKey in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[comboKey];
+        return copy;
+      }
+      return { ...prev, [comboKey]: bounded };
+    });
+  };
+
+  const adjustAutoComboQty = (ev: EvaluatedPromoCartLine, delta: number) => {
+    const comps = ev.comboComponents ?? [];
+    if (comps.length === 0 || delta === 0) return;
+
+    setCart((prev) => {
+      if (delta > 0) {
+        const currentConsumption = computeConsumptionFromCartObj(prev);
+        const { maxAddable, limitingName } = getRemainingMaxCombosForCart(
+          comps,
+          stockMap,
+          currentConsumption
+        );
+        if (maxAddable < delta) {
+          setStockNotice(
+            limitingName
+              ? `Stock máximo alcanzado en «${limitingName}» para sumar otro combo.`
+              : "Stock máximo alcanzado para sumar otro combo."
+          );
+          return prev;
+        }
+        const next = { ...prev };
+        for (const comp of comps) {
+          const addCount = Math.max(1, Math.round(comp.qty)) * delta;
+          const existingKey =
+            ev.sourceKeys.find((k) => {
+              const p = parseCartKey(k);
+              return p.itemId === comp.wineId && (!comp.variantId || p.variantId === comp.variantId);
+            }) ?? makeCartKey(comp.wineId, comp.variantId || undefined);
+          next[existingKey] = (next[existingKey] ?? 0) + addCount;
+        }
+        return next;
+      }
+
+      const removeSets = Math.abs(delta);
+      const next = { ...prev };
+      for (const comp of comps) {
+        let toRemove = Math.max(1, Math.round(comp.qty)) * removeSets;
+        for (const k of ev.sourceKeys) {
+          if (toRemove <= 0) break;
+          const p = parseCartKey(k);
+          if (p.itemId !== comp.wineId) continue;
+          if (comp.variantId && p.variantId !== comp.variantId) continue;
+          const curr = next[k] ?? 0;
+          if (curr <= 0) continue;
+          const take = Math.min(curr, toRemove);
+          if (curr - take <= 0) delete next[k];
+          else next[k] = curr - take;
+          toRemove -= take;
+        }
+      }
+      return next;
+    });
+  };
+
+  const removeEvaluatedLine = (ev: EvaluatedPromoCartLine) => {
+    if (ev.isCombo && !ev.isAutoCombo) {
+      setCart((prev) => {
+        if (!(ev.key in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[ev.key];
+        return copy;
+      });
+      return;
+    }
+    if (ev.isCombo && ev.isAutoCombo) {
+      adjustAutoComboQty(ev, -ev.qty);
+      return;
+    }
+    setItemQuantity(ev.key, 0);
   };
 
   const hasActiveFilters =
@@ -774,7 +1456,30 @@ export default function PublicCatalogView() {
     setFormError(null);
     setSendError(null);
 
-    if (cartLines.length === 0) {
+    // Silent bot/spam protection: honeypot + minimum human dwell time + 15s cooldown
+    if (hpCompanyWebsite.trim().length > 0) {
+      setFormError("No pudimos validar el formulario. Verificá tus datos e intentá nuevamente.");
+      return;
+    }
+
+    if (checkoutOpenedAtRef.current > 0 && Date.now() - checkoutOpenedAtRef.current < 1200) {
+      setFormError("Revisá los datos de tu pedido e intentá confirmarlo nuevamente.");
+      return;
+    }
+
+    const activeCatalogKey = catalog?.catalogId || requestedCatalogId;
+    const cooldownStorageKey = `cavascan_order_last_ts_v1:${activeCatalogKey}`;
+    try {
+      const lastOrderTs = Number(localStorage.getItem(cooldownStorageKey) || "0");
+      if (Number.isFinite(lastOrderTs) && Date.now() - lastOrderTs < 15_000) {
+        setFormError("Ya enviaste un pedido recién. Esperá unos segundos antes de enviar otro.");
+        return;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+
+    if (evalResult.lines.length === 0) {
       setFormError("Agregá al menos un producto antes de confirmar el pedido.");
       return;
     }
@@ -785,13 +1490,7 @@ export default function PublicCatalogView() {
     }
 
     if (deliveryMode === "delivery") {
-      if (shippingZones.length === 0) {
-        setFormError(
-          "Todavía no hay zonas de envío configuradas. Elegí Retiro en local o consultanos por WhatsApp."
-        );
-        return;
-      }
-      if (!selectedZone) {
+      if (hasShippingZones && !selectedZone) {
         setFormError("Seleccioná tu zona o barrio de envío.");
         return;
       }
@@ -827,28 +1526,35 @@ export default function PublicCatalogView() {
       return;
     }
 
-    const orderItems: WebOrderItem[] = cartLines.map(({ item, variant, unitPrice, quantity }) => ({
-      wineId: item.id,
-      variantId: variant?.id || "",
-      nombre: item.nombre,
-      variantLabel: variant
-        ? [variant.label, variant.cosecha].filter(Boolean).join(" · ")
-        : [item.varietal, item.cosecha].filter(Boolean).join(" · "),
-      qty: quantity,
-      unitPrice,
-      lineTotal: unitPrice * quantity,
+    const orderItems: WebOrderItem[] = evalResult.lines.map((ev) => ({
+      wineId: ev.wineId,
+      variantId: ev.variantId || "",
+      nombre: ev.nombre,
+      variantLabel: ev.variantLabel,
+      qty: ev.qty,
+      unitPrice: ev.unitPrice,
+      lineTotal: ev.lineTotal,
+      ...(ev.promoId ? { promoId: ev.promoId } : {}),
+      ...(ev.promoName ? { promoName: ev.promoName } : {}),
+      ...(ev.promoType ? { promoType: ev.promoType } : {}),
+      ...(ev.comboComponents && ev.comboComponents.length > 0
+        ? { comboComponents: ev.comboComponents }
+        : {}),
     }));
 
     const body = buildNtfyOrderBody({
       customerName: cleanName,
       whatsapp: cleanWa,
       deliveryMode,
-      shippingZoneName: selectedZone?.name,
+      shippingZoneName: effectiveShippingZoneName,
       shippingCost,
       streetAddress: streetAddress.trim(),
       floorApartment: floorApartment.trim(),
       references: references.trim(),
+      paymentMethod,
       lines: cartLines,
+      evaluatedLines: evalResult.lines,
+      promoSavings,
       totalBottles,
       subtotal: totalAmount,
       totalAmount: grandTotal,
@@ -857,12 +1563,15 @@ export default function PublicCatalogView() {
     const waMessage = buildWhatsAppOrderMessage({
       customerName: cleanName,
       deliveryMode,
-      shippingZoneName: selectedZone?.name,
+      shippingZoneName: effectiveShippingZoneName,
       shippingCost,
       streetAddress: streetAddress.trim(),
       floorApartment: floorApartment.trim(),
       references: references.trim(),
+      paymentMethod,
       lines: cartLines,
+      evaluatedLines: evalResult.lines,
+      promoSavings,
       totalBottles,
       subtotal: totalAmount,
       totalAmount: grandTotal,
@@ -878,12 +1587,13 @@ export default function PublicCatalogView() {
         customerName: cleanName,
         customerPhone: cleanWa,
         deliveryMode,
-        shippingZoneId: selectedZone?.id || "",
-        shippingZoneName: selectedZone?.name || "",
+        shippingZoneId: effectiveShippingZoneId,
+        shippingZoneName: effectiveShippingZoneName,
         shippingCost,
         streetAddress: deliveryMode === "delivery" ? streetAddress.trim() : "",
         floorApartment: deliveryMode === "delivery" ? floorApartment.trim() : "",
         references: deliveryMode === "delivery" ? references.trim() : "",
+        paymentMethod,
         items: orderItems,
         subtotal: totalAmount,
         total: grandTotal,
@@ -896,14 +1606,20 @@ export default function PublicCatalogView() {
         headers: {
           Title:
             sanitizeNtfyHeader(
-              `Nuevo pedido (${deliveryMode === "delivery" ? selectedZone?.name || "Envío" : "Retiro"}) - ${cleanName}`
+              `Nuevo pedido (${deliveryMode === "delivery" ? effectiveShippingZoneName || "Envío" : "Retiro"}) - ${cleanName}`
             ) || "Nuevo pedido",
           Priority: "high",
-          Tags: deliveryMode === "delivery" ? "truck" : "wine_glass",
+          Tags: deliveryMode === "delivery" ? "truck" : "shopping_bags",
           "Content-Type": "text/plain; charset=utf-8",
         },
         body,
       }).catch(() => undefined);
+
+      try {
+        localStorage.setItem(cooldownStorageKey, String(Date.now()));
+      } catch {
+        // Ignore storage quota
+      }
 
       setCart({});
       setShowOrderModal(false);
@@ -912,13 +1628,24 @@ export default function PublicCatalogView() {
         customerName: cleanName,
         waHref: getWhatsAppHref(waMessage, activeWhatsAppNumber),
         deliveryMode,
-        shippingZoneName: selectedZone?.name,
+        shippingZoneName: effectiveShippingZoneName,
         totalAmount: grandTotal,
       });
-    } catch {
-      setSendError(
-        "No pudimos registrar el pedido en este momento (error de conexión o del servidor). Tu pedido sigue guardado en el carrito para que puedas reintentar."
-      );
+    } catch (err) {
+      if (
+        err instanceof CatalogStockConflictError ||
+        (err && typeof err === "object" && "code" in err && (err as { code?: string }).code === "CATALOG_STOCK_CONFLICT")
+      ) {
+        setSendError(
+          err instanceof Error
+            ? err.message
+            : "El stock disponible cambió en tiempo real. Revisá tu carrito e intentá nuevamente."
+        );
+      } else {
+        setSendError(
+          "No pudimos registrar el pedido en este momento (error de conexión o del servidor). Tu pedido sigue guardado en el carrito para que puedas reintentar."
+        );
+      }
     } finally {
       setSendingOrder(false);
     }
@@ -928,8 +1655,19 @@ export default function PublicCatalogView() {
     return (
       <div className="min-h-screen flex flex-col bg-[#FAF8F5] text-[#171412]">
         <header className="sticky top-0 z-30 bg-[#FAF8F5]/95 backdrop-blur-md border-b border-[#E6DFD5]">
-          <div className="max-w-4xl mx-auto px-4 py-3.5 flex items-center justify-between gap-3">
-            <h1 className="font-editorial text-2xl sm:text-3xl font-bold tracking-tight text-[#7A1C2E]">
+          <div className="max-w-4xl mx-auto px-4 py-3 flex items-center gap-3.5">
+            {activeLogoSrc && !logoLoadFailed && (
+              <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl border border-[#E6DFD5] bg-white overflow-hidden shrink-0 flex items-center justify-center shadow-[0_1px_2px_rgba(23,20,18,0.04)]">
+                <img
+                  src={activeLogoSrc}
+                  alt={`Logo de ${activeStoreName}`}
+                  referrerPolicy="no-referrer"
+                  onError={() => setLogoLoadFailed(true)}
+                  className="w-full h-full object-contain p-1"
+                />
+              </div>
+            )}
+            <h1 className="font-editorial text-2xl sm:text-3xl font-bold tracking-tight text-[#7A1C2E] leading-tight">
               {activeStoreName}
             </h1>
           </div>
@@ -947,7 +1685,7 @@ export default function PublicCatalogView() {
               </h2>
               <p className="text-xs text-[#6E655F]">
                 {submittedConfirmation.deliveryMode === "delivery"
-                  ? `Envío a domicilio (${submittedConfirmation.shippingZoneName || "Zona"}) · Total ${formatARS(submittedConfirmation.totalAmount)}`
+                  ? `Envío a domicilio (${submittedConfirmation.shippingZoneName || "Envío estándar"}) · Total ${formatARS(submittedConfirmation.totalAmount)}`
                   : `Retiro en local (Gratis) · Total ${formatARS(submittedConfirmation.totalAmount)}`}
               </p>
             </div>
@@ -990,9 +1728,20 @@ export default function PublicCatalogView() {
     <div className="min-h-screen flex flex-col bg-[#FAF8F5] text-[#171412]">
       {/* Brand Header */}
       <header className="sticky top-0 z-30 bg-[#FAF8F5]/95 backdrop-blur-md border-b border-[#E6DFD5]">
-        <div className="max-w-5xl mx-auto px-4 py-3.5 flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h1 className="font-editorial text-2xl sm:text-3xl font-bold tracking-tight text-[#7A1C2E] leading-tight">
+        <div className="max-w-5xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
+          <div className="min-w-0 flex items-center gap-3.5">
+            {activeLogoSrc && !logoLoadFailed && (
+              <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl border border-[#E6DFD5] bg-white overflow-hidden shrink-0 flex items-center justify-center shadow-[0_1px_2px_rgba(23,20,18,0.04)]">
+                <img
+                  src={activeLogoSrc}
+                  alt={`Logo de ${activeStoreName}`}
+                  referrerPolicy="no-referrer"
+                  onError={() => setLogoLoadFailed(true)}
+                  className="w-full h-full object-contain p-1"
+                />
+              </div>
+            )}
+            <h1 className="font-editorial text-2xl sm:text-3xl font-bold tracking-tight text-[#7A1C2E] leading-tight truncate">
               {activeStoreName}
             </h1>
           </div>
@@ -1020,6 +1769,114 @@ export default function PublicCatalogView() {
           totalBottles > 0 ? "pb-28" : "pb-10"
         }`}
       >
+        {/* Collapsible Store Information Card */}
+        {!loading && !loadError && catalog && (
+          <section
+            aria-label="Información del local"
+            className="bg-white border border-[#E6DFD5] rounded-2xl overflow-hidden"
+          >
+            <button
+              type="button"
+              onClick={() => setShowStoreInfo((prev) => !prev)}
+              aria-expanded={showStoreInfo}
+              className="w-full min-h-[48px] px-4 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[#FAF8F5]/70 transition-colors"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center shrink-0">
+                  <Store className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs sm:text-sm font-semibold text-[#171412] leading-tight">
+                    Información del local
+                  </p>
+                  <p className="text-[11px] text-[#6E655F] truncate">
+                    {storeAddress || "Ubicación, horarios y contacto directo"}
+                  </p>
+                </div>
+              </div>
+
+              <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#7A1C2E] shrink-0">
+                <span>{showStoreInfo ? "Ocultar" : "Ver info"}</span>
+                {showStoreInfo ? (
+                  <ChevronUp className="w-4 h-4" />
+                ) : (
+                  <ChevronDown className="w-4 h-4" />
+                )}
+              </span>
+            </button>
+
+            {showStoreInfo && (
+              <div className="border-t border-[#E6DFD5] px-4 py-3.5 bg-[#FAF8F5]/55 flex flex-col gap-3">
+                {(storeAddress || safeMapsHref) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <MapPin className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
+                      {safeMapsHref ? (
+                        <a
+                          href={safeMapsHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-xs sm:text-sm font-medium text-[#171412] hover:text-[#7A1C2E] underline decoration-[#E6DFD5] hover:decoration-[#7A1C2E] inline-flex items-center gap-1.5"
+                        >
+                          <span>{storeAddress || "Ver ubicación en Google Maps"}</span>
+                          <ExternalLink className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
+                        </a>
+                      ) : (
+                        <span className="text-xs sm:text-sm text-[#171412]">
+                          {storeAddress}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={storeWaHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[40px] px-3.5 rounded-xl bg-[#1E6B43] hover:bg-[#165434] text-white text-xs font-semibold inline-flex items-center gap-2 transition-colors"
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                    <span>Contactar por WhatsApp</span>
+                  </a>
+
+                  {safeInstagramHref && (
+                    <a
+                      href={safeInstagramHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-2 transition-colors"
+                    >
+                      <Instagram className="w-4 h-4 text-[#7A1C2E]" />
+                      <span>{instagramLabel || "Instagram"}</span>
+                      <ExternalLink className="w-3 h-3 text-[#6E655F]" />
+                    </a>
+                  )}
+
+                  {storeTelHref && (
+                    <a
+                      href={storeTelHref}
+                      className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 font-mono tabular-nums"
+                    >
+                      <Phone className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                      <span>{activeWhatsAppNumber}</span>
+                    </a>
+                  )}
+                </div>
+
+                {storeInfoText && (
+                  <div className="rounded-xl border border-[#E6DFD5] bg-white px-3.5 py-2.5">
+                    <p className="text-xs sm:text-sm text-[#564243] whitespace-pre-line leading-relaxed">
+                      {storeInfoText}
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+
         {loading ? (
           <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 flex flex-col items-center justify-center gap-3 text-sm text-[#6E655F]">
             <RefreshCw className="w-5 h-5 animate-spin text-[#7A1C2E]" />
@@ -1040,17 +1897,36 @@ export default function PublicCatalogView() {
         ) : !catalog || items.length === 0 ? (
           <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 flex flex-col items-center text-center gap-3">
             <div className="w-12 h-12 rounded-2xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center">
-              <Wine className="w-6 h-6" />
+              <Store className="w-6 h-6" />
             </div>
             <h2 className="font-editorial text-2xl font-semibold text-[#171412]">
               Catálogo en preparación
             </h2>
             <p className="text-sm text-[#6E655F] max-w-md">
-              Todavía no hay vinos publicados en este catálogo. Volvé a consultarlo en unos minutos.
+              Todavía no hay productos publicados en este catálogo. Volvé a consultarlo en unos minutos.
             </p>
           </div>
         ) : (
           <>
+            {stockNotice && (
+              <div
+                role="status"
+                className="bg-[#FFFBEB] border border-[#F59E0B]/45 rounded-2xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-[#92400E]"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-[#D97706]" />
+                  <span className="font-medium">{stockNotice}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStockNotice(null)}
+                  aria-label="Cerrar aviso de stock"
+                  className="min-h-[30px] min-w-[30px] rounded-lg flex items-center justify-center hover:bg-[#FEF3C7] shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
             {/* Search & Filters */}
             <section
               aria-label="Buscador y filtros del catálogo"
@@ -1062,8 +1938,8 @@ export default function PublicCatalogView() {
                   type="search"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  aria-label="Buscar por nombre, bodega o variedad"
-                  placeholder="Buscar por nombre de vino, bodega o variedad..."
+                  aria-label="Buscar producto, marca o categoría"
+                  placeholder="Buscar producto, marca o categoría..."
                   className="w-full min-h-[44px] pl-10 pr-10 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                 />
                 {search && (
@@ -1121,15 +1997,15 @@ export default function PublicCatalogView() {
                   >
                     <SlidersHorizontal className="w-3.5 h-3.5" />
                     <span>
-                      Bodega / Variedad
+                      Marca / Variante
                       {wineryFilter !== "all" || varietalFilter !== "all" ? " •" : ""}
                     </span>
                   </button>
 
                   <span className="text-xs text-[#6E655F] tabular-nums">
                     {filteredItems.length === items.length
-                      ? `${items.length} ${items.length === 1 ? "vino" : "vinos"}`
-                      : `${filteredItems.length} de ${items.length} vinos`}
+                      ? `${items.length} ${items.length === 1 ? "producto" : "productos"}`
+                      : `${filteredItems.length} de ${items.length} productos`}
                   </span>
 
                   {hasActiveFilters && (
@@ -1150,7 +2026,7 @@ export default function PublicCatalogView() {
                       e.target.value as "default" | "price_asc" | "price_desc" | "name_asc"
                     )
                   }
-                  aria-label="Ordenar vinos"
+                  aria-label="Ordenar productos"
                   className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412]"
                 >
                   <option value="default">Orden destacado</option>
@@ -1160,7 +2036,7 @@ export default function PublicCatalogView() {
                 </select>
               </div>
 
-              {/* Dropdowns: Bodega y Variedad (always visible on sm+, toggleable on mobile) */}
+              {/* Dropdowns: Marca y Variante (always visible on sm+, toggleable on mobile) */}
               <div
                 className={`${
                   showMobileExtraFilters ? "grid" : "hidden sm:grid"
@@ -1169,10 +2045,10 @@ export default function PublicCatalogView() {
                 <select
                   value={wineryFilter}
                   onChange={(e) => setWineryFilter(e.target.value)}
-                  aria-label="Filtrar por bodega"
+                  aria-label="Filtrar por marca"
                   className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412]"
                 >
-                  <option value="all">Todas las bodegas</option>
+                  <option value="all">Todas las marcas</option>
                   {filterOptions.wineries.map((b) => (
                     <option key={b} value={b}>
                       {b}
@@ -1183,10 +2059,10 @@ export default function PublicCatalogView() {
                 <select
                   value={varietalFilter}
                   onChange={(e) => setVarietalFilter(e.target.value)}
-                  aria-label="Filtrar por variedad"
+                  aria-label="Filtrar por variante"
                   className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412]"
                 >
-                  <option value="all">Todas las variedades</option>
+                  <option value="all">Todas las variantes</option>
                   {filterOptions.varietals.map((v) => (
                     <option key={v} value={v}>
                       {v}
@@ -1196,11 +2072,240 @@ export default function PublicCatalogView() {
               </div>
             </section>
 
+            {/* Promotions & Combos Showcase */}
+            {(activeComboPromos.length > 0 || activeDiscountRules.length > 0) && (
+              <section
+                aria-label="Promociones y combos vigentes"
+                className="flex flex-col gap-3"
+              >
+                <div className="flex items-baseline justify-between gap-2 px-0.5">
+                  <div className="flex items-center gap-2">
+                    <Tag className="w-4 h-4 text-[#7A1C2E]" />
+                    <h2 className="font-editorial text-xl sm:text-2xl font-bold text-[#171412]">
+                      Promociones y Combos
+                    </h2>
+                  </div>
+                  <span className="text-xs text-[#6E655F] tabular-nums">
+                    {activeCatalogPromos.length}{" "}
+                    {activeCatalogPromos.length === 1 ? "vigente" : "vigentes"}
+                  </span>
+                </div>
+
+                {activeComboPromos.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                    {activeComboPromos.map((promo) => {
+                      const avail = getComboStockAvailability(promo.comboComponents, stockMap);
+                      const comboKey = makeComboCartKey(promo.id);
+                      const qtyInCart = cart[comboKey] ?? 0;
+                      const otherConsumption = computeConsumptionFromCartObj(cart, comboKey);
+                      const remaining = getRemainingMaxCombosForCart(
+                        promo.comboComponents,
+                        stockMap,
+                        otherConsumption
+                      );
+                      const atLimit = avail.outOfStock || qtyInCart >= remaining.maxAddable;
+                      const regularSum = promo.comboComponents.reduce((acc, c) => {
+                        const unit =
+                          (c.variantId
+                            ? unitPriceLookup.get(`${c.wineId}::${c.variantId}`)
+                            : undefined) ??
+                          unitPriceLookup.get(c.wineId) ??
+                          0;
+                        return acc + unit * Math.max(1, c.qty);
+                      }, 0);
+                      const savings = Math.max(0, regularSum - promo.comboPrice);
+                      const imgSrc = promo.imageDataUrl || promo.imageUrl || "";
+
+                      return (
+                        <article
+                          key={promo.id}
+                          className={`rounded-2xl p-3.5 sm:p-4 flex gap-3.5 items-stretch border shadow-[0_1px_2px_rgba(23,20,18,0.03)] ${
+                            avail.outOfStock
+                              ? "bg-[#FAF8F5]/80 border-[#E6DFD5]"
+                              : "bg-white border-[#7A1C2E]/25"
+                          }`}
+                        >
+                          {imgSrc && (
+                            <div
+                              className={`w-20 sm:w-22 aspect-[3/4] rounded-xl bg-[#FAF8F5] border border-[#E6DFD5]/80 overflow-hidden shrink-0 flex items-center justify-center self-center ${
+                                avail.outOfStock ? "opacity-55 grayscale-[25%]" : ""
+                              }`}
+                            >
+                              <img
+                                src={imgSrc}
+                                alt={promo.name}
+                                loading="lazy"
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-contain"
+                              />
+                            </div>
+                          )}
+
+                          <div className="flex-1 min-w-0 flex flex-col justify-between gap-2">
+                            <div className="flex flex-col gap-1">
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#7A1C2E]">
+                                    Combo armado
+                                  </span>
+                                  <h3
+                                    className={`font-editorial text-lg font-semibold leading-snug break-words ${
+                                      avail.outOfStock ? "text-[#6E655F]" : "text-[#171412]"
+                                    }`}
+                                  >
+                                    {promo.name}
+                                  </h3>
+                                </div>
+                                {avail.outOfStock && (
+                                  <span className="shrink-0 text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md bg-[#FEF3C7] border border-[#F59E0B]/40 text-[#92400E]">
+                                    Sin stock
+                                  </span>
+                                )}
+                              </div>
+
+                              {promo.description && (
+                                <p className="text-xs text-[#6E655F] leading-snug">
+                                  {promo.description}
+                                </p>
+                              )}
+
+                              <ul className="text-[11px] text-[#564243] space-y-0.5 pt-0.5">
+                                {promo.comboComponents.map((comp, idx) => (
+                                  <li key={`${comp.wineId}-${idx}`} className="truncate">
+                                    · {comp.qty} × {comp.nombre}
+                                    {comp.variantLabel ? ` (${comp.variantLabel})` : ""}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+
+                            <div className="pt-1 flex flex-col gap-1.5">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <div className="flex flex-col tabular-nums">
+                                  {savings > 0 && (
+                                    <span className="font-mono text-[11px] text-[#6E655F] line-through">
+                                      {formatARS(regularSum)}
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`font-mono text-base sm:text-lg font-bold ${
+                                      avail.outOfStock
+                                        ? "text-[#6E655F] line-through"
+                                        : "text-[#7A1C2E]"
+                                    }`}
+                                  >
+                                    {formatARS(promo.comboPrice)}
+                                  </span>
+                                  {savings > 0 && !avail.outOfStock && (
+                                    <span className="text-[11px] font-semibold text-[#1E6B43]">
+                                      Ahorrás {formatARS(savings)}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {avail.outOfStock ? (
+                                  <span className="min-h-[36px] px-3 rounded-xl border border-[#E6DFD5] bg-[#F2EEE8] text-xs font-semibold text-[#6E655F] inline-flex items-center">
+                                    Sin stock
+                                  </span>
+                                ) : (
+                                  <div
+                                    className={`inline-flex items-center rounded-xl border ${
+                                      qtyInCart > 0
+                                        ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.04]"
+                                        : "border-[#E6DFD5] bg-[#FAF8F5]"
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      disabled={qtyInCart === 0}
+                                      onClick={() => setComboQuantity(promo, qtyInCart - 1)}
+                                      aria-label={`Quitar un combo ${promo.name}`}
+                                      className="min-h-[38px] min-w-[38px] flex items-center justify-center text-[#171412] disabled:opacity-35 hover:bg-black/5 rounded-l-xl transition-colors"
+                                    >
+                                      <Minus className="w-4 h-4" />
+                                    </button>
+                                    <span className="min-w-[26px] text-center font-mono text-sm font-semibold tabular-nums text-[#7A1C2E]">
+                                      {qtyInCart}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={atLimit}
+                                      onClick={() => setComboQuantity(promo, qtyInCart + 1)}
+                                      aria-label={`Agregar un combo ${promo.name}`}
+                                      className="min-h-[38px] min-w-[38px] flex items-center justify-center text-[#7A1C2E] disabled:opacity-35 disabled:cursor-not-allowed hover:bg-[#7A1C2E]/10 rounded-r-xl transition-colors"
+                                    >
+                                      <Plus className="w-4 h-4" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+
+                              {!avail.outOfStock && remaining.maxAddable <= 5 && (
+                                <p className="text-[11px] font-medium text-[#6E655F] tabular-nums">
+                                  Disponibles ahora: {Math.max(0, remaining.maxAddable - qtyInCart)}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {activeDiscountRules.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {activeDiscountRules.map((rule) => (
+                      <div
+                        key={rule.id}
+                        className="rounded-xl border border-[#1E6B43]/25 bg-white px-3.5 py-2.5 flex flex-col gap-0.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-[#171412] truncate">
+                            {rule.name}
+                          </span>
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-[#1E6B43] shrink-0">
+                            Automática
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-semibold text-[#1E6B43] tabular-nums">
+                          {formatPromoTierSummary(rule.tiers)}
+                        </p>
+                        <p className="text-[11px] text-[#6E655F] truncate">
+                          {rule.type === "winery_qty"
+                            ? `Bodega / Marca (combinables): ${rule.targetWineries.join(", ")}`
+                            : rule.type === "category_qty"
+                              ? [
+                                  (rule.targetCategories ?? []).length > 0
+                                    ? `Cat.: ${(rule.targetCategories ?? []).join(", ")}`
+                                    : "",
+                                  rule.targetWineIds.length > 0
+                                    ? `${rule.targetWineIds.length} ${
+                                        rule.targetWineIds.length === 1 ? "producto" : "productos"
+                                      }`
+                                    : "",
+                                  rule.targetWineries.length > 0
+                                    ? `Bodega: ${rule.targetWineries.join(", ")}`
+                                    : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ") || "Escala mixta"
+                              : `${rule.targetWineIds.length} ${
+                                  rule.targetWineIds.length === 1 ? "producto incluido" : "productos incluidos"
+                                }`}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+
             {/* Wine Grid */}
             {filteredItems.length === 0 ? (
               <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 flex flex-col items-center text-center gap-3">
                 <p className="text-sm font-medium text-[#171412]">
-                  No encontramos vinos con esos filtros.
+                  No encontramos productos con esos filtros.
                 </p>
                 {hasActiveFilters && (
                   <button
@@ -1219,6 +2324,14 @@ export default function PublicCatalogView() {
                     key={item.id}
                     item={item}
                     cart={cart}
+                    cartConsumption={cartConsumption}
+                    promoHints={
+                      getPromotionsAffectingWine(
+                        activeCatalogPromos,
+                        { id: item.id, bodega: item.bodega, tipo: item.tipo },
+                        "catalog"
+                      ) as PublicCatalogPromotion[]
+                    }
                     onSetQuantity={setItemQuantity}
                     activeTypeFilter={typeFilter}
                     activeVarietalFilter={varietalFilter}
@@ -1252,7 +2365,8 @@ export default function PublicCatalogView() {
           <div className="max-w-5xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
             <div className="flex flex-col min-w-0">
               <span className="text-xs font-medium text-[#6E655F] tabular-nums">
-                {totalBottles} {totalBottles === 1 ? "botella" : "botellas"}
+                {totalBottles} {totalBottles === 1 ? "unidad" : "unidades"}
+                {promoSavings > 0 ? ` · Ahorrás ${formatARS(promoSavings)}` : ""}
               </span>
               <span className="font-mono text-lg font-bold text-[#171412] tabular-nums">
                 {formatARS(totalAmount)}
@@ -1294,7 +2408,7 @@ export default function PublicCatalogView() {
                   {showCheckoutForm ? "Confirmar pedido" : "Tu pedido"}
                 </h2>
                 <p className="text-xs text-[#6E655F] tabular-nums">
-                  {totalBottles} {totalBottles === 1 ? "botella" : "botellas"} ·{" "}
+                  {totalBottles} {totalBottles === 1 ? "unidad" : "unidades"} ·{" "}
                   {formatARS(totalAmount)}
                 </p>
               </div>
@@ -1308,7 +2422,7 @@ export default function PublicCatalogView() {
               </button>
             </div>
 
-            {cartLines.length === 0 ? (
+            {evalResult.lines.length === 0 ? (
               <div className="p-8 text-center flex flex-col items-center gap-3">
                 <p className="text-sm text-[#6E655F]">Tu pedido está vacío.</p>
                 <button
@@ -1316,45 +2430,101 @@ export default function PublicCatalogView() {
                   onClick={() => setShowOrderModal(false)}
                   className="min-h-[44px] px-4 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold"
                 >
-                  Seguir eligiendo vinos
+                  Seguir viendo productos
                 </button>
               </div>
             ) : !showCheckoutForm ? (
               <>
                 <div className="p-4 sm:p-5 overflow-y-auto flex flex-col gap-3">
-                  {cartLines.map(({ key, item, variant, unitPrice, quantity }) => {
-                    const lineLabel = variant
-                      ? `${item.nombre} · ${variant.label}`
-                      : item.nombre;
-                    const lineVarietal = variant ? variant.label : item.varietal;
-                    const lineCosecha = (variant?.cosecha || item.cosecha || "").trim();
+                  {stockNotice && (
+                    <div
+                      role="status"
+                      className="rounded-xl border border-[#F59E0B]/45 bg-[#FFFBEB] px-3 py-2.5 flex items-center justify-between gap-2 text-xs text-[#92400E]"
+                    >
+                      <span>{stockNotice}</span>
+                      <button
+                        type="button"
+                        onClick={() => setStockNotice(null)}
+                        aria-label="Cerrar aviso"
+                        className="p-1 rounded hover:bg-[#FEF3C7] shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                  {evalResult.lines.map((ev) => {
+                    const promoRule = ev.promoId ? promoMap.get(ev.promoId) : undefined;
+                    const foundItem = !ev.isCombo ? itemMap.get(ev.wineId) : undefined;
+                    const effectiveStock = foundItem ? getEffectiveCatalogStock(foundItem) : null;
+                    const totalParentUsed = !ev.isCombo ? cartConsumption.get(ev.wineId) ?? 0 : 0;
+
+                    let lineAtStockLimit = false;
+                    if (ev.isCombo && ev.comboComponents) {
+                      const rem = getRemainingMaxCombosForCart(
+                        ev.comboComponents,
+                        stockMap,
+                        cartConsumption
+                      );
+                      lineAtStockLimit = rem.maxAddable <= 0;
+                    } else if (effectiveStock !== null) {
+                      lineAtStockLimit = totalParentUsed >= effectiveStock;
+                    }
+
+                    const grossLineTotal = ev.isCombo
+                      ? ev.regularUnitPrice * ev.qty
+                      : ev.unitPrice * ev.qty;
+                    const hasLineSavings = grossLineTotal > ev.lineTotal;
+
                     return (
                       <div
-                        key={key}
-                        className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3 flex flex-col gap-2"
+                        key={ev.key}
+                        className={`rounded-xl border p-3 flex flex-col gap-2 ${
+                          ev.isCombo
+                            ? "border-[#7A1C2E]/30 bg-[#FAF8F5]"
+                            : "border-[#E6DFD5] bg-[#FAF8F5]"
+                        }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0 flex-1">
                             <p className="font-editorial text-base font-semibold text-[#171412] leading-snug">
-                              {lineLabel}
+                              {ev.nombre}
+                              {!ev.isCombo && ev.variantLabel ? ` · ${ev.variantLabel}` : ""}
                             </p>
-                            {(item.bodega || lineVarietal || lineCosecha) && (
-                              <p className="text-xs text-[#6E655F]">
-                                {[item.bodega, lineVarietal, lineCosecha]
-                                  .map((s) => s.trim())
-                                  .filter(Boolean)
-                                  .join(" · ")}
+                            {!ev.isCombo && ev.bodega && (
+                              <p className="text-xs text-[#6E655F]">{ev.bodega}</p>
+                            )}
+                            {ev.isCombo && (
+                              <p className="text-[11px] font-semibold text-[#7A1C2E] mt-0.5">
+                                {ev.isAutoCombo ? "Combo aplicado automáticamente" : "Combo promocional"}
+                              </p>
+                            )}
+                            {ev.isCombo && ev.comboComponents && ev.comboComponents.length > 0 && (
+                              <ul className="text-[11px] text-[#564243] space-y-0.5 mt-0.5">
+                                {ev.comboComponents.map((c, idx) => (
+                                  <li key={`${c.wineId}-${idx}`}>
+                                    · {c.qty * ev.qty} × {c.nombre}
+                                    {c.variantLabel ? ` (${c.variantLabel})` : ""}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                            {!ev.isCombo && ev.promoName && ev.discountAmount > 0 && (
+                              <p className="text-[11px] font-semibold text-[#1E6B43] mt-0.5 tabular-nums">
+                                Promo: {ev.promoName} (−{formatARS(ev.discountAmount)})
                               </p>
                             )}
                             <p className="text-xs font-mono text-[#6E655F] tabular-nums mt-0.5">
-                              Precio unitario: {formatARS(unitPrice)}
+                              {ev.isCombo ? "Precio combo" : "Precio unitario"}: {formatARS(ev.unitPrice)}
+                              {!ev.isCombo && effectiveStock !== null
+                                ? ` · Máx. ${effectiveStock} disp.`
+                                : ""}
                             </p>
                           </div>
 
                           <button
                             type="button"
-                            onClick={() => setItemQuantity(key, 0)}
-                            aria-label={`Quitar ${lineLabel} del pedido`}
+                            onClick={() => removeEvaluatedLine(ev)}
+                            aria-label={`Quitar ${ev.nombre} del pedido`}
                             className="min-h-[36px] min-w-[36px] rounded-lg flex items-center justify-center text-[#B91C1C] hover:bg-[#FEF2F2]"
                           >
                             <Trash2 className="w-4 h-4" />
@@ -1365,28 +2535,55 @@ export default function PublicCatalogView() {
                           <div className="inline-flex items-center rounded-xl border border-[#E6DFD5] bg-white">
                             <button
                               type="button"
-                              onClick={() => setItemQuantity(key, quantity - 1)}
-                              aria-label={`Restar una botella de ${lineLabel}`}
+                              onClick={() => {
+                                if (ev.isCombo && ev.isAutoCombo) {
+                                  adjustAutoComboQty(ev, -1);
+                                } else if (ev.isCombo && promoRule) {
+                                  setComboQuantity(promoRule, ev.qty - 1);
+                                } else {
+                                  setItemQuantity(ev.key, ev.qty - 1);
+                                }
+                              }}
+                              aria-label={`Restar uno de ${ev.nombre}`}
                               className="min-h-[38px] min-w-[38px] flex items-center justify-center text-[#171412] hover:bg-[#FAF8F5] rounded-l-xl"
                             >
                               <Minus className="w-3.5 h-3.5" />
                             </button>
                             <span className="min-w-[28px] text-center font-mono text-sm font-semibold tabular-nums">
-                              {quantity}
+                              {ev.qty}
                             </span>
                             <button
                               type="button"
-                              onClick={() => setItemQuantity(key, quantity + 1)}
-                              aria-label={`Sumar una botella de ${lineLabel}`}
-                              className="min-h-[38px] min-w-[38px] flex items-center justify-center text-[#7A1C2E] hover:bg-[#7A1C2E]/10 rounded-r-xl"
+                              disabled={lineAtStockLimit}
+                              onClick={() => {
+                                if (ev.isCombo && ev.isAutoCombo) {
+                                  adjustAutoComboQty(ev, 1);
+                                } else if (ev.isCombo && promoRule) {
+                                  setComboQuantity(promoRule, ev.qty + 1);
+                                } else {
+                                  setItemQuantity(ev.key, ev.qty + 1);
+                                }
+                              }}
+                              title={
+                                lineAtStockLimit ? "Stock límite alcanzado" : undefined
+                              }
+                              aria-label={`Sumar uno de ${ev.nombre}`}
+                              className="min-h-[38px] min-w-[38px] flex items-center justify-center text-[#7A1C2E] disabled:opacity-35 disabled:cursor-not-allowed hover:bg-[#7A1C2E]/10 rounded-r-xl"
                             >
                               <Plus className="w-3.5 h-3.5" />
                             </button>
                           </div>
 
-                          <span className="font-mono text-sm font-bold text-[#171412] tabular-nums">
-                            {formatARS(unitPrice * quantity)}
-                          </span>
+                          <div className="text-right tabular-nums">
+                            {hasLineSavings && (
+                              <span className="block font-mono text-[11px] text-[#6E655F] line-through">
+                                {formatARS(grossLineTotal)}
+                              </span>
+                            )}
+                            <span className="font-mono text-sm font-bold text-[#171412]">
+                              {formatARS(ev.lineTotal)}
+                            </span>
+                          </div>
                         </div>
                       </div>
                     );
@@ -1394,10 +2591,16 @@ export default function PublicCatalogView() {
                 </div>
 
                 <div className="px-5 py-4 border-t border-[#E6DFD5] bg-white flex flex-col gap-3">
+                  {promoSavings > 0 && (
+                    <div className="flex items-center justify-between text-xs font-semibold text-[#1E6B43] tabular-nums">
+                      <span>Ahorro en promociones / combos</span>
+                      <span className="font-mono">−{formatARS(promoSavings)}</span>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-medium text-[#6E655F]">
                       Total ({totalBottles}{" "}
-                      {totalBottles === 1 ? "botella" : "botellas"})
+                      {totalBottles === 1 ? "unidad" : "unidades"})
                     </span>
                     <span className="font-mono text-xl font-bold text-[#7A1C2E] tabular-nums">
                       {formatARS(totalAmount)}
@@ -1488,17 +2691,78 @@ export default function PublicCatalogView() {
                           <p className="text-xs font-bold text-[#171412]">
                             Envío a domicilio
                           </p>
-                          <p className="text-[11px] text-[#6E655F]">
-                            {selectedZone
-                              ? selectedZone.cost === 0
-                                ? `${selectedZone.name} · Gratis`
-                                : `${selectedZone.name} · ${formatARS(selectedZone.cost)}`
-                              : shippingZones.length > 0
-                                ? "Elegí tu zona"
-                                : "Consultar zonas"}
+                          <p
+                            className={`text-[11px] ${
+                              hasFreeShipping
+                                ? "font-semibold text-[#1E6B43]"
+                                : "text-[#6E655F]"
+                            }`}
+                          >
+                            {hasFreeShipping
+                              ? "¡Envío gratis!"
+                              : hasShippingZones
+                                ? selectedZone
+                                  ? selectedZone.cost === 0
+                                    ? `${selectedZone.name} · Gratis`
+                                    : `${selectedZone.name} · ${formatARS(selectedZone.cost)}`
+                                  : "Elegí tu zona"
+                                : defaultShippingCost === 0
+                                  ? "Envío estándar · Gratis"
+                                  : `Envío estándar · ${formatARS(defaultShippingCost)}`}
                           </p>
                         </div>
                       </button>
+                    </div>
+                  </div>
+
+                  {/* Payment Method Selector */}
+                  <div className="flex flex-col gap-2">
+                    <span className="text-xs font-semibold text-[#171412]">
+                      Forma de pago *
+                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {[
+                        { id: "Efectivo", label: "Efectivo", desc: "Pago al recibir / retirar", icon: Banknote },
+                        { id: "Transferencia / QR", label: "Transferencia / QR", desc: "Alias o código QR", icon: QrCode },
+                        { id: "Tarjeta", label: "Tarjeta", desc: "Débito o crédito", icon: CreditCard },
+                      ].map((opt) => {
+                        const Icon = opt.icon;
+                        const active = paymentMethod === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setPaymentMethod(opt.id);
+                              if (formError) setFormError(null);
+                            }}
+                            aria-pressed={active}
+                            className={`p-2.5 rounded-xl border text-left transition-all flex items-start gap-2 ${
+                              active
+                                ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.06] ring-1 ring-[#7A1C2E]/30"
+                                : "border-[#E6DFD5] bg-[#FAF8F5] hover:border-[#7A1C2E]/50"
+                            }`}
+                          >
+                            <div
+                              className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                                active
+                                  ? "bg-[#7A1C2E] text-white"
+                                  : "bg-white border border-[#E6DFD5] text-[#6E655F]"
+                              }`}
+                            >
+                              <Icon className="w-3.5 h-3.5" />
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-[#171412] truncate">
+                                {opt.label}
+                              </p>
+                              <p className="text-[10px] text-[#6E655F] truncate">
+                                {opt.desc}
+                              </p>
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -1510,9 +2774,81 @@ export default function PublicCatalogView() {
                         <span>Datos para el envío a domicilio</span>
                       </div>
 
-                      {shippingZones.length === 0 ? (
-                        <div className="rounded-lg border border-[#F59E0B]/40 bg-[#FFFBEB] px-3 py-2 text-xs text-[#92400E]">
-                          Todavía no hay zonas de envío cargadas. Podés elegir &quot;Retiro en local&quot; o consultarnos por WhatsApp.
+                      {freeShippingEnabled && (
+                        hasFreeShipping ? (
+                          <div
+                            role="status"
+                            className="rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] p-3 flex flex-col gap-2"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[#065F46]">
+                              <span className="inline-flex items-center gap-1.5">
+                                <CheckCircle2 className="w-4 h-4 text-[#1E6B43] shrink-0" />
+                                <span>¡Tenés envío gratis!</span>
+                              </span>
+                              <span className="font-mono text-[#1E6B43]">$0</span>
+                            </div>
+                            {freeShippingRuleActive && (
+                              <div className="w-full h-2 rounded-full bg-[#D1FAE5] overflow-hidden">
+                                <div className="h-full w-full bg-[#1E6B43] rounded-full" />
+                              </div>
+                            )}
+                          </div>
+                        ) : freeShippingRuleActive ? (
+                          <div
+                            role="status"
+                            className="rounded-xl border border-[#E6DFD5] bg-white p-3 flex flex-col gap-2"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-xs text-[#171412] tabular-nums">
+                              <span className="font-medium">
+                                Te faltan{" "}
+                                <strong className="font-mono font-bold text-[#7A1C2E]">
+                                  {formatARS(missingForFreeShipping)}
+                                </strong>{" "}
+                                para tener envío gratis
+                              </span>
+                              <span className="font-mono text-[11px] font-semibold text-[#6E655F] shrink-0">
+                                {freeShippingProgressPct}%
+                              </span>
+                            </div>
+                            <div
+                              role="progressbar"
+                              aria-valuenow={freeShippingProgressPct}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-label="Progreso hacia envío gratis"
+                              className="w-full h-2 rounded-full bg-[#E6DFD5] overflow-hidden"
+                            >
+                              <div
+                                className="h-full bg-[#7A1C2E] rounded-full transition-all duration-300"
+                                style={{ width: `${freeShippingProgressPct}%` }}
+                              />
+                            </div>
+                            <p className="text-[11px] text-[#6E655F] tabular-nums">
+                              Envío gratis a domicilio superando {formatARS(freeShippingThreshold)}.
+                            </p>
+                          </div>
+                        ) : null
+                      )}
+
+                      {!hasShippingZones ? (
+                        <div className="rounded-xl border border-[#E6DFD5] bg-white px-3 py-2.5 flex items-center justify-between gap-2 text-xs tabular-nums">
+                          <span className="font-medium text-[#171412]">
+                            Envío estándar a domicilio
+                          </span>
+                          <span className="font-mono font-semibold text-[#171412]">
+                            {hasFreeShipping && baseShippingCost > 0 ? (
+                              <>
+                                <span className="line-through text-[#6E655F] mr-1.5">
+                                  {formatARS(baseShippingCost)}
+                                </span>
+                                <span className="text-[#1E6B43]">Gratis ($0)</span>
+                              </>
+                            ) : shippingCost === 0 ? (
+                              <span className="text-[#1E6B43]">Gratis ($0)</span>
+                            ) : (
+                              formatARS(shippingCost)
+                            )}
+                          </span>
                         </div>
                       ) : (
                         <div className="flex flex-col gap-1.5">
@@ -1534,7 +2870,10 @@ export default function PublicCatalogView() {
                             <option value="">Seleccioná tu zona o barrio...</option>
                             {shippingZones.map((zone) => (
                               <option key={zone.id} value={zone.id}>
-                                {zone.name} — {zone.cost === 0 ? "Gratis" : formatARS(zone.cost)}
+                                {zone.name} —{" "}
+                                {hasFreeShipping || zone.cost === 0
+                                  ? "Gratis"
+                                  : formatARS(zone.cost)}
                               </option>
                             ))}
                           </select>
@@ -1610,25 +2949,34 @@ export default function PublicCatalogView() {
                     <span className="font-semibold text-[#171412]">
                       Resumen del pedido
                     </span>
-                    {cartLines.map(({ key, item, variant, unitPrice, quantity }) => (
+                    {evalResult.lines.map((ev) => (
                       <div
-                        key={key}
+                        key={ev.key}
                         className="flex items-center justify-between gap-2 tabular-nums"
                       >
                         <span className="truncate">
-                          {quantity} × {item.nombre}
-                          {variant ? ` (${variant.label})` : ""}
+                          {ev.qty} × {ev.isCombo ? `[Combo] ${ev.nombre}` : ev.nombre}
+                          {!ev.isCombo && ev.variantLabel ? ` (${ev.variantLabel})` : ""}
+                          {!ev.isCombo && ev.discountAmount > 0 && ev.promoName
+                            ? ` · ${ev.promoName}`
+                            : ""}
                         </span>
                         <span className="font-mono font-medium text-[#171412] shrink-0">
-                          {formatARS(unitPrice * quantity)}
+                          {formatARS(ev.lineTotal)}
                         </span>
                       </div>
                     ))}
                     <div className="pt-1.5 mt-1 border-t border-[#E6DFD5] flex flex-col gap-1 tabular-nums">
+                      {promoSavings > 0 && (
+                        <div className="flex items-center justify-between text-[#1E6B43] font-semibold">
+                          <span>Ahorro en promociones</span>
+                          <span className="font-mono">−{formatARS(promoSavings)}</span>
+                        </div>
+                      )}
                       <div className="flex items-center justify-between text-[#6E655F]">
                         <span>
                           Subtotal ({totalBottles}{" "}
-                          {totalBottles === 1 ? "producto" : "productos"})
+                          {totalBottles === 1 ? "unidad" : "unidades"})
                         </span>
                         <span className="font-mono font-medium text-[#171412]">
                           {formatARS(totalAmount)}
@@ -1637,21 +2985,42 @@ export default function PublicCatalogView() {
                       <div className="flex items-center justify-between text-[#6E655F]">
                         <span>
                           {deliveryMode === "delivery"
-                            ? `Envío (${selectedZone?.name || "seleccioná zona"})`
+                            ? `Envío (${hasShippingZones ? selectedZone?.name || "seleccioná zona" : "estándar"})`
                             : deliveryMode === "pickup"
                               ? "Retiro en local"
                               : "Envío / Retiro"}
                         </span>
                         <span className="font-mono font-medium text-[#171412]">
-                          {deliveryMode === "pickup"
-                            ? "Gratis ($0)"
-                            : deliveryMode === "delivery"
-                              ? selectedZone
-                                ? selectedZone.cost === 0
-                                  ? "Gratis ($0)"
-                                  : formatARS(shippingCost)
-                                : "A definir"
-                              : "—"}
+                          {deliveryMode === "pickup" ? (
+                            "Gratis ($0)"
+                          ) : deliveryMode === "delivery" ? (
+                            hasShippingZones && !selectedZone ? (
+                              hasFreeShipping ? (
+                                <span className="text-[#1E6B43] font-semibold">
+                                  Gratis ($0)
+                                </span>
+                              ) : (
+                                "A definir"
+                              )
+                            ) : hasFreeShipping ? (
+                              <>
+                                {baseShippingCost > 0 && (
+                                  <span className="line-through text-[#6E655F] mr-1.5">
+                                    {formatARS(baseShippingCost)}
+                                  </span>
+                                )}
+                                <span className="text-[#1E6B43] font-semibold">
+                                  Gratis ($0)
+                                </span>
+                              </>
+                            ) : shippingCost === 0 ? (
+                              "Gratis ($0)"
+                            ) : (
+                              formatARS(shippingCost)
+                            )
+                          ) : (
+                            "—"
+                          )}
                         </span>
                       </div>
                       <div className="pt-1 border-t border-[#E6DFD5] flex items-center justify-between font-bold text-sm text-[#171412]">
@@ -1661,6 +3030,19 @@ export default function PublicCatalogView() {
                         </span>
                       </div>
                     </div>
+                  </div>
+
+                  <div className="sr-only" aria-hidden="true">
+                    <label htmlFor="order-company-website">Sitio web</label>
+                    <input
+                      id="order-company-website"
+                      name="company_website"
+                      type="text"
+                      tabIndex={-1}
+                      autoComplete="off"
+                      value={hpCompanyWebsite}
+                      onChange={(e) => setHpCompanyWebsite(e.target.value)}
+                    />
                   </div>
 
                   <div className="flex flex-col gap-1.5">

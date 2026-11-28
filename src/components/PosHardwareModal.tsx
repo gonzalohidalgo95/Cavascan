@@ -108,7 +108,7 @@ export default function PosHardwareModal({
     setLastScannedResult({
       code: clean,
       matchedName: match
-        ? `${match.wine.nombre}${match.variant ? ` (${match.variant.label})` : ""}`
+        ? `${match.wine.nombre}${match.variant ? ` (${match.variant.label})` : ""}${match.isBox ? ` [Caja x${match.unidadesPorCaja || 6}]` : ""}`
         : null,
     });
     setTestScanInput("");

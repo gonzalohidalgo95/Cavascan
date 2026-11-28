@@ -1,4 +1,5 @@
 import type { EnrichApiResponse, ScanApiResponse, WineItem } from "../types/wine";
+import { authFetch } from "./authFetch";
 import { normalizeSearchText, normalizeTextKey } from "./storage";
 
 const CACHE_DB_NAME = "cavascan_enrich_cache_db";
@@ -375,7 +376,7 @@ export async function fetchEnrichWithCache(
     }
   }
 
-  const res = await fetch("/api/wine/enrich", {
+  const res = await authFetch("/api/wine/enrich", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     signal: options.signal,

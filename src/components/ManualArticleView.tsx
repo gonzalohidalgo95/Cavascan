@@ -3,6 +3,7 @@ import {
   Building2,
   Camera,
   Check,
+  Globe,
   ImagePlus,
   PackagePlus,
   Plus,
@@ -26,15 +27,19 @@ import {
 import type { Supplier } from "../types/erp";
 import { generateInternalSku, normalizeBarcode } from "../lib/barcodeUtils";
 import { compressDataUrlForFirestore } from "../lib/firestoreStore";
+import { findStrictInventoryDuplicate } from "../lib/globalCatalog";
 import { formatARS, getDisplayImage } from "../lib/storage";
 import ArticlePricingEditor, {
   type ArticlePricingValues,
 } from "./ArticlePricingEditor";
 import BarcodeCameraModal from "./BarcodeCameraModal";
+import GlobalCatalogModal from "./GlobalCatalogModal";
 
 interface ManualArticleViewProps {
   wines: WineItem[];
   suppliers?: Supplier[];
+  userUid?: string | null;
+  isSuperAdmin?: boolean;
   onCreateWine: (wine: WineItem) => Promise<void>;
   onOpenWineDetail: (wine: WineItem) => void;
   onGoToInventory: () => void;
@@ -43,6 +48,8 @@ interface ManualArticleViewProps {
 export default function ManualArticleView({
   wines,
   suppliers = [],
+  userUid = null,
+  isSuperAdmin = false,
   onCreateWine,
   onOpenWineDetail,
   onGoToInventory,
@@ -63,25 +70,37 @@ export default function ManualArticleView({
     wholesaleMarkupMode: "percent",
     wholesaleMarkupValue: 30,
     precioMayorista: null,
+    precioSugeridoBodega: null,
   });
   const [precioEtiquetaStr, setPrecioEtiquetaStr] = useState("");
   const [cantidadStr, setCantidadStr] = useState("1");
   const [codigoBarra, setCodigoBarra] = useState("");
+  const [codigoBarraCaja, setCodigoBarraCaja] = useState("");
+  const [unidadesPorCajaStr, setUnidadesPorCajaStr] = useState("6");
   const [notas, setNotas] = useState("");
   const [imageDataUrl, setImageDataUrl] = useState("");
   const [selectedSupplierIds, setSelectedSupplierIds] = useState<string[]>([]);
-  const [supplierFilter, setSupplierFilter] = useState("");
+  const [showExtraSupplierPicker, setShowExtraSupplierPicker] = useState(false);
   const [extraCustomCategories, setExtraCustomCategories] = useState<string[]>([]);
   const [showNewCategoryInput, setShowNewCategoryInput] = useState(false);
   const [newCategoryDraft, setNewCategoryDraft] = useState("");
 
   const [saving, setSaving] = useState(false);
-  const [showBarcodeCam, setShowBarcodeCam] = useState(false);
+  const [showBarcodeCam, setShowBarcodeCam] = useState<"unit" | "box" | null>(null);
+  const [showGlobalPicker, setShowGlobalPicker] = useState(false);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(
     null
   );
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const nombreInputRef = useRef<HTMLInputElement | null>(null);
+
+  const duplicateWarning = useMemo(() => {
+    if (!nombre.trim() && !codigoBarra.trim()) return null;
+    return findStrictInventoryDuplicate(
+      { nombre, bodega, varietal, volumen, codigoBarra },
+      wines
+    );
+  }, [bodega, codigoBarra, nombre, varietal, volumen, wines]);
 
   const profile = useMemo(() => getCategoryFieldProfile(tipo), [tipo]);
 
@@ -119,15 +138,10 @@ export default function ManualArticleView({
     setShowNewCategoryInput(false);
   };
 
-  const toggleSupplierId = (supId: string) => {
-    setSelectedSupplierIds((prev) =>
-      prev.includes(supId)
-        ? prev.filter((id) => id !== supId)
-        : prev.length >= 50
-          ? prev
-          : [...prev, supId]
-    );
-  };
+  const sortedSuppliers = useMemo(
+    () => [...suppliers].sort((a, b) => a.name.localeCompare(b.name, "es")),
+    [suppliers]
+  );
 
   const resetForm = () => {
     setNombre("");
@@ -146,14 +160,17 @@ export default function ManualArticleView({
       wholesaleMarkupMode: "percent",
       wholesaleMarkupValue: 30,
       precioMayorista: null,
+      precioSugeridoBodega: null,
     });
     setPrecioEtiquetaStr("");
     setCantidadStr("1");
     setCodigoBarra("");
+    setCodigoBarraCaja("");
+    setUnidadesPorCajaStr("6");
     setNotas("");
     setImageDataUrl("");
     setSelectedSupplierIds([]);
-    setSupplierFilter("");
+    setShowExtraSupplierPicker(false);
   };
 
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -219,6 +236,7 @@ export default function ManualArticleView({
       wholesaleMarkupMode: pricing.wholesaleMarkupMode,
       wholesaleMarkupValue: pricing.wholesaleMarkupValue,
       precioMayorista: pricing.precioMayorista,
+      precioSugeridoBodega: pricing.precioSugeridoBodega ?? null,
       precioEtiqueta: parsedPrecioEtiqueta,
       cantidad: parsedCantidad,
       fuentePrecio: parsedPrecio !== null ? "Manual" : "",
@@ -234,6 +252,12 @@ export default function ManualArticleView({
       outOfStock: parsedCantidad === 0,
       ...(codigoBarra.trim()
         ? { codigoBarra: normalizeBarcode(codigoBarra.trim()) }
+        : {}),
+      ...(codigoBarraCaja.trim()
+        ? {
+            codigoBarraCaja: normalizeBarcode(codigoBarraCaja.trim()),
+            unidadesPorCaja: Math.max(1, Math.round(Number(unidadesPorCajaStr) || 6)),
+          }
         : {}),
       ...(selectedSups.length > 0
         ? {
@@ -285,14 +309,40 @@ export default function ManualArticleView({
             Cargá un producto nuevo con código de barras, precio y stock inicial. Queda disponible al instante en Inventario, Compras y Caja POS.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onGoToInventory}
-          className="min-h-[40px] px-4 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] hover:bg-[#F2EEE8] whitespace-nowrap shrink-0"
-        >
-          Ver inventario ({wines.length})
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowGlobalPicker(true)}
+            className="min-h-[40px] px-3.5 rounded-xl border border-[#7A1C2E]/30 bg-[#7A1C2E]/[0.06] text-xs font-semibold text-[#7A1C2E] hover:bg-[#7A1C2E]/10 inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <Globe className="w-4 h-4" />
+            <span>Autocompletar desde Base Global</span>
+          </button>
+          <button
+            type="button"
+            onClick={onGoToInventory}
+            className="min-h-[40px] px-4 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] hover:bg-[#F2EEE8] whitespace-nowrap"
+          >
+            Ver inventario ({wines.length})
+          </button>
+        </div>
       </div>
+
+      {duplicateWarning && (
+        <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 text-xs text-[#92400E] flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <strong>Posible duplicado detectado:</strong> ya tenés «{duplicateWarning.nombre}»
+            {duplicateWarning.bodega ? ` (${duplicateWarning.bodega})` : ""} en tu inventario.
+          </span>
+          <button
+            type="button"
+            onClick={() => onOpenWineDetail(duplicateWarning)}
+            className="font-semibold underline hover:no-underline"
+          >
+            Ver artículo existente
+          </button>
+        </div>
+      )}
 
       {notice && (
         <div
@@ -526,7 +576,7 @@ export default function ManualArticleView({
 
             <div className="flex flex-col gap-1 sm:col-span-2">
               <span className="text-xs font-medium text-[#6E655F]">
-                Código de barras / SKU alfanumérico (POS y Compras)
+                Código de barras / SKU alfanumérico (Unidad - POS y Compras)
               </span>
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative flex-1 min-w-[200px]">
@@ -542,7 +592,7 @@ export default function ManualArticleView({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setShowBarcodeCam(true)}
+                  onClick={() => setShowBarcodeCam("unit")}
                   className="min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs font-medium text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                 >
                   <Camera className="w-4 h-4 text-[#7A1C2E]" />
@@ -559,64 +609,134 @@ export default function ManualArticleView({
               </div>
             </div>
 
-            <div className="flex flex-col gap-2 sm:col-span-2 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5">
+            <div className="flex flex-col gap-1 sm:col-span-2">
+              <span className="text-xs font-medium text-[#6E655F]">
+                Código de barras de caja (Caja completa / Pack) y Equivalencia
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[180px]">
+                  <ScanBarcode className="w-4 h-4 text-[#6E655F] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    maxLength={64}
+                    value={codigoBarraCaja}
+                    onChange={(e) => setCodigoBarraCaja(e.target.value)}
+                    placeholder="Ej. ITF-14 o EAN-14 de caja"
+                    className="w-full min-h-[40px] pl-9 pr-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono text-[#171412]"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="text-xs text-[#6E655F] whitespace-nowrap">Unid/Caja:</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10000}
+                    value={unidadesPorCajaStr}
+                    onChange={(e) => setUnidadesPorCajaStr(e.target.value)}
+                    className="w-[82px] min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono font-semibold text-[#171412]"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowBarcodeCam("box")}
+                  className="min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs font-medium text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Camera className="w-4 h-4 text-[#7A1C2E]" />
+                  <span>Cámara caja</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2 sm:col-span-2 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5">
                   <Building2 className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                  <span>Proveedores del producto (opcional)</span>
+                  <span>Proveedor (opcional)</span>
                 </span>
-                <span className="text-[11px] text-[#6E655F]">
-                  {selectedSupplierIds.length === 0
-                    ? "Sin proveedor asignado · podés dejarlo vacío o elegir 1 o más"
-                    : `${selectedSupplierIds.length} proveedor(es) seleccionado(s)`}
-                </span>
+                {sortedSuppliers.length > 0 && selectedSupplierIds.length >= 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowExtraSupplierPicker((v) => !v)}
+                    className="text-[11px] font-semibold text-[#7A1C2E] hover:underline"
+                  >
+                    {showExtraSupplierPicker ? "Ocultar adicional" : "+ Agregar otro proveedor"}
+                  </button>
+                )}
               </div>
 
-              {suppliers.length === 0 ? (
+              {sortedSuppliers.length === 0 ? (
                 <p className="text-[11px] text-[#6E655F]">
-                  Todavía no cargaste proveedores. Podés dejar este campo vacío y asignarlos más adelante desde Editar artículo.
+                  Todavía no cargaste proveedores. Podés dejar este campo vacío y asignarlos luego desde Editar artículo.
                 </p>
               ) : (
-                <>
-                  {suppliers.length > 6 && (
-                    <input
-                      type="text"
-                      value={supplierFilter}
-                      onChange={(e) => setSupplierFilter(e.target.value)}
-                      placeholder="Filtrar proveedores..."
-                      className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                    />
-                  )}
-                  <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
-                    {suppliers
-                      .filter((s) =>
-                        !supplierFilter.trim()
-                          ? true
-                          : s.name
-                              .toLowerCase()
-                              .includes(supplierFilter.trim().toLowerCase())
-                      )
-                      .map((s) => {
-                        const checked = selectedSupplierIds.includes(s.id);
+                <div className="flex flex-col gap-2">
+                  {selectedSupplierIds.length <= 1 ? (
+                    <select
+                      value={selectedSupplierIds[0] ?? ""}
+                      onChange={(e) =>
+                        setSelectedSupplierIds(e.target.value ? [e.target.value] : [])
+                      }
+                      aria-label="Seleccionar proveedor del artículo"
+                      className="w-full min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs font-medium text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                    >
+                      <option value="">— Sin proveedor asignado —</option>
+                      {sortedSuppliers.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {selectedSupplierIds.map((sid) => {
+                        const sup = sortedSuppliers.find((s) => s.id === sid);
                         return (
                           <button
-                            key={s.id}
+                            key={sid}
                             type="button"
-                            onClick={() => toggleSupplierId(s.id)}
-                            aria-pressed={checked}
-                            className={`min-h-[34px] px-3 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
-                              checked
-                                ? "border-[#7A1C2E] bg-[#7A1C2E] text-white"
-                                : "border-[#E6DFD5] bg-white text-[#171412] hover:border-[#7A1C2E]/60"
-                            }`}
+                            onClick={() =>
+                              setSelectedSupplierIds((prev) =>
+                                prev.filter((id) => id !== sid)
+                              )
+                            }
+                            className="min-h-[30px] px-2.5 rounded-lg border border-[#7A1C2E]/35 bg-white text-xs font-medium text-[#171412] inline-flex items-center gap-1.5 hover:bg-[#FEF2F2] hover:text-[#B91C1C]"
                           >
-                            {checked && <Check className="w-3.5 h-3.5 shrink-0" />}
-                            <span>{s.name}</span>
+                            <span>{sup?.name || sid}</span>
+                            <Trash2 className="w-3 h-3" />
                           </button>
                         );
                       })}
-                  </div>
-                </>
+                    </div>
+                  )}
+
+                  {showExtraSupplierPicker && (
+                    <select
+                      value=""
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        if (nextId) {
+                          setSelectedSupplierIds((prev) =>
+                            prev.includes(nextId) || prev.length >= 50
+                              ? prev
+                              : [...prev, nextId]
+                          );
+                          setShowExtraSupplierPicker(false);
+                        }
+                      }}
+                      aria-label="Agregar proveedor adicional"
+                      className="w-full min-h-[38px] px-3 rounded-xl border border-[#7A1C2E]/40 bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                    >
+                      <option value="">Elegí un proveedor adicional para sumar...</option>
+                      {sortedSuppliers
+                        .filter((s) => !selectedSupplierIds.includes(s.id))
+                        .map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
+                    </select>
+                  )}
+                </div>
               )}
             </div>
 
@@ -772,13 +892,69 @@ export default function ManualArticleView({
         </div>
       </div>
 
-      {showBarcodeCam && (
+      {showBarcodeCam !== null && (
         <BarcodeCameraModal
+          title={
+            showBarcodeCam === "box"
+              ? "Escanear código de barras de caja / pack"
+              : "Escanear código de barras de unidad"
+          }
+          subtitle={
+            showBarcodeCam === "box"
+              ? "Apuntá la cámara al código de barras de la caja o dispará con tu lector USB."
+              : "Apuntá la cámara al código de la botella o dispará con tu lector USB."
+          }
           onDetected={(code) => {
-            setCodigoBarra(normalizeBarcode(code));
-            setShowBarcodeCam(false);
+            const clean = normalizeBarcode(code);
+            if (showBarcodeCam === "box") {
+              setCodigoBarraCaja(clean);
+            } else {
+              setCodigoBarra(clean);
+            }
+            setShowBarcodeCam(null);
           }}
-          onClose={() => setShowBarcodeCam(false)}
+          onClose={() => setShowBarcodeCam(null)}
+        />
+      )}
+
+      {showGlobalPicker && (
+        <GlobalCatalogModal
+          mode="pick"
+          wines={wines}
+          userUid={userUid}
+          isSuperAdmin={isSuperAdmin}
+          onPickProduct={(gp, pickedPriceMode) => {
+            setTipo(gp.tipo);
+            setNombre(gp.nombre);
+            setBodega(gp.bodega);
+            setVarietal(gp.varietal);
+            setCosecha(gp.cosecha);
+            setRegion(gp.region);
+            setVolumen(gp.volumen || "750 ml");
+            setHasEditedVolumen(true);
+            setCodigoBarra(gp.codigoBarra || "");
+            setCodigoBarraCaja(gp.codigoBarraCaja || "");
+            setUnidadesPorCajaStr(String(gp.unidadesPorCaja || 6));
+            if (gp.imageDataUrl) {
+              setImageDataUrl(gp.imageDataUrl);
+            }
+            const refPrice =
+              pickedPriceMode === "with_reference_price"
+                ? gp.precioReferencia ?? gp.precioSugeridoBodega ?? null
+                : null;
+            setPricing((prev) => ({
+              ...prev,
+              precio: refPrice ?? prev.precio,
+              precioSugeridoBodega:
+                gp.precioSugeridoBodega ?? prev.precioSugeridoBodega,
+            }));
+            setShowGlobalPicker(false);
+            setNotice({
+              type: "ok",
+              text: `Datos cargados desde Base Global para «${gp.nombre}». Completá costo/stock y guardá.`,
+            });
+          }}
+          onClose={() => setShowGlobalPicker(false)}
         />
       )}
     </div>

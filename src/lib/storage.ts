@@ -1,4 +1,5 @@
 import type { WineItem } from "../types/wine";
+import { authFetch } from "./authFetch";
 
 const DB_NAME = "cavascan_db";
 const DB_VERSION = 1;
@@ -134,6 +135,7 @@ function hasWineChanged(existing: WineItem, incoming: WineItem): boolean {
     existing.precioMayorista !== incoming.precioMayorista ||
     existing.wholesaleMarkupMode !== incoming.wholesaleMarkupMode ||
     existing.wholesaleMarkupValue !== incoming.wholesaleMarkupValue ||
+    (existing.precioSugeridoBodega ?? null) !== (incoming.precioSugeridoBodega ?? null) ||
     existing.precioEtiqueta !== incoming.precioEtiqueta ||
     existing.enriched !== incoming.enriched ||
     existing.nombre !== incoming.nombre ||
@@ -152,6 +154,8 @@ function hasWineChanged(existing: WineItem, incoming: WineItem): boolean {
     existing.scannedImageDataUrl !== incoming.scannedImageDataUrl ||
     Boolean(existing.outOfStock) !== Boolean(incoming.outOfStock) ||
     (existing.codigoBarra ?? "") !== (incoming.codigoBarra ?? "") ||
+    (existing.codigoBarraCaja ?? "") !== (incoming.codigoBarraCaja ?? "") ||
+    (existing.unidadesPorCaja ?? 6) !== (incoming.unidadesPorCaja ?? 6) ||
     JSON.stringify(existing.variants ?? []) !== JSON.stringify(incoming.variants ?? []) ||
     JSON.stringify(existing.supplierIds ?? []) !== JSON.stringify(incoming.supplierIds ?? []) ||
     JSON.stringify(existing.supplierNames ?? []) !== JSON.stringify(incoming.supplierNames ?? []) ||
@@ -250,7 +254,7 @@ export function matchesWineSearch(wine: WineItem, query: string): boolean {
     ? wine.supplierNames.join(" ")
     : "";
   const haystack = normalizeSearchText(
-    `${wine.nombre} ${wine.bodega} ${wine.varietal} ${wine.tipo} ${wine.region} ${wine.cosecha} ${wine.notas} ${wine.codigoBarra || ""} ${variantsText} ${suppliersText}`
+    `${wine.nombre} ${wine.bodega} ${wine.varietal} ${wine.tipo} ${wine.region} ${wine.cosecha} ${wine.notas} ${wine.codigoBarra || ""} ${wine.codigoBarraCaja || ""} ${variantsText} ${suppliersText}`
   );
   return tokens.every((token) => {
     if (token === "rose" || token === "rosado") {
@@ -413,7 +417,7 @@ export async function fetchProxiedImageAsDataUrl(
 ): Promise<string | null> {
   if (!remoteUrl || !remoteUrl.startsWith("http")) return null;
   try {
-    const res = await fetch(`/api/image-proxy?url=${encodeURIComponent(remoteUrl)}`, {
+    const res = await authFetch(`/api/image-proxy?url=${encodeURIComponent(remoteUrl)}`, {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return null;

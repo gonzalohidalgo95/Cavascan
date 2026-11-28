@@ -228,12 +228,21 @@ export default function CatalogHubView({
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-10 h-10 rounded-xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center">
-                    <Store className="w-5 h-5" />
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center overflow-hidden shrink-0 border border-[#E6DFD5]/60">
+                    {publishedCatalog?.logoDataUrl || publishedCatalog?.logoUrl ? (
+                      <img
+                        src={publishedCatalog.logoDataUrl || publishedCatalog.logoUrl}
+                        alt={publishedCatalog.storeName}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-contain bg-white"
+                      />
+                    ) : (
+                      <Store className="w-5 h-5" />
+                    )}
                   </div>
-                  <div>
-                    <h2 className="text-sm font-semibold text-[#171412]">
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-semibold text-[#171412] truncate">
                       {publishedCatalog?.storeName || PUBLIC_STORE_NAME}
                     </h2>
                     <p className="text-xs text-[#6E655F]">
@@ -244,7 +253,7 @@ export default function CatalogHubView({
                   </div>
                 </div>
                 {publishedCatalog?.published && (
-                  <span className="px-2.5 py-1 rounded-lg bg-[#ECFDF5] text-[#1E6B43] text-xs font-semibold">
+                  <span className="px-2.5 py-1 rounded-lg bg-[#ECFDF5] text-[#1E6B43] text-xs font-semibold shrink-0">
                     En línea
                   </span>
                 )}
@@ -318,7 +327,7 @@ export default function CatalogHubView({
                   className="min-h-[42px] px-4 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5"
                 >
                   <SlidersHorizontal className="w-4 h-4 text-[#7A1C2E]" />
-                  <span>Configurar empresa y enlace</span>
+                  <span>Configurar comercio y envíos</span>
                 </button>
               </div>
             </div>
@@ -472,9 +481,38 @@ export default function CatalogHubView({
               </div>
             )}
 
+            <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[#564243] tabular-nums">
+                <span>
+                  Envío estándar:{" "}
+                  <strong className="font-mono text-[#171412]">
+                    {(publishedCatalog?.defaultShippingCost ?? 0) === 0
+                      ? "Gratis ($0)"
+                      : formatARS(publishedCatalog?.defaultShippingCost ?? 0)}
+                  </strong>
+                </span>
+                <span>
+                  Envío gratis:{" "}
+                  <strong className="font-mono text-[#1E6B43]">
+                    {publishedCatalog?.freeShippingEnabled &&
+                    (publishedCatalog?.freeShippingThreshold ?? 0) > 0
+                      ? `Desde ${formatARS(publishedCatalog.freeShippingThreshold ?? 0)}`
+                      : "Desactivado"}
+                  </strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenAdminSettings}
+                className="text-xs font-semibold text-[#7A1C2E] hover:underline"
+              >
+                Editar reglas de envío
+              </button>
+            </div>
+
             {zones.length === 0 ? (
               <div className="rounded-xl border border-dashed border-[#D9D0C3] bg-[#FAF8F5]/70 p-6 text-center text-xs text-[#6E655F]">
-                Todavía no cargaste zonas de envío. Agregá al menos una zona (por ej. Centro) para habilitar entregas a domicilio en el catálogo público.
+                No tenés zonas por barrio cargadas: los clientes usarán automáticamente el envío estándar ({(publishedCatalog?.defaultShippingCost ?? 0) === 0 ? "Gratis" : formatARS(publishedCatalog?.defaultShippingCost ?? 0)}). Si querés tarifas diferenciadas por barrio, agregá zonas arriba.
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">

@@ -1,4 +1,4 @@
-import * as XLSX from "xlsx";
+import ExcelJS from "exceljs";
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import type { WineItem } from "../types/wine";
@@ -12,74 +12,86 @@ function getDateSlug(): string {
   return `${y}-${m}-${d}`;
 }
 
-export function exportToExcel(wines: WineItem[]): void {
-  const rows = wines.map((w, idx) => {
+export async function exportToExcel(
+  wines: WineItem[],
+  options: { onlyOutOfStock?: boolean } = {}
+): Promise<void> {
+  const onlyOutOfStock = Boolean(options.onlyOutOfStock);
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = "CavaScan";
+  workbook.created = new Date();
+
+  const mainSheet = workbook.addWorksheet(
+    onlyOutOfStock ? "Productos Sin Stock" : "Inventario de Vinos"
+  );
+  mainSheet.columns = [
+    { header: "#", key: "idx", width: 6 },
+    { header: "Vino", key: "nombre", width: 32 },
+    { header: "Bodega", key: "bodega", width: 24 },
+    { header: "Varietal", key: "varietal", width: 20 },
+    { header: "Tipo", key: "tipo", width: 14 },
+    { header: "Añada", key: "cosecha", width: 9 },
+    { header: "Región", key: "region", width: 20 },
+    { header: "Volumen", key: "volumen", width: 12 },
+    { header: "Cantidad", key: "cantidad", width: 10 },
+    { header: "Costo Unitario (ARS)", key: "costo", width: 18 },
+    { header: "Precio Minorista (ARS)", key: "precio", width: 20 },
+    { header: "Precio Mayorista (ARS)", key: "precioMayorista", width: 20 },
+    { header: "Subtotal Minorista (ARS)", key: "subtotal", width: 22 },
+    { header: "Fuente de Precio", key: "fuente", width: 24 },
+    { header: "URL Referencia", key: "url", width: 36 },
+    { header: "Fecha Alta", key: "fechaAlta", width: 14 },
+    { header: "Notas", key: "notas", width: 30 },
+  ];
+  mainSheet.getRow(1).font = { bold: true };
+
+  wines.forEach((w, idx) => {
     const unitPrice = w.precio ?? 0;
     const subtotal = unitPrice * w.cantidad;
-    return {
-      "#": idx + 1,
-      Vino: w.nombre,
-      Bodega: w.bodega || "—",
-      Varietal: w.varietal || "—",
-      Tipo: w.tipo,
-      Añada: w.cosecha || "—",
-      Región: w.region || "—",
-      Volumen: w.volumen || "750 ml",
-      Cantidad: w.cantidad,
-      "Costo Unitario (ARS)": w.costo ?? "",
-      "Precio Minorista (ARS)": w.precio ?? "",
-      "Precio Mayorista (ARS)": w.precioMayorista ?? "",
-      "Subtotal Minorista (ARS)": w.precio !== null ? subtotal : "",
-      "Fuente de Precio": w.fuentePrecio || (w.precioEtiqueta ? "Etiqueta" : "Manual"),
-      "URL Referencia": w.productoUrl || "",
-      "Fecha Alta": new Date(w.scannedAt).toLocaleDateString("es-AR"),
-      Notas: w.notas || "",
-    };
+    mainSheet.addRow({
+      idx: idx + 1,
+      nombre: w.nombre,
+      bodega: w.bodega || "—",
+      varietal: w.varietal || "—",
+      tipo: w.tipo,
+      cosecha: w.cosecha || "—",
+      region: w.region || "—",
+      volumen: w.volumen || "750 ml",
+      cantidad: w.cantidad,
+      costo: w.costo ?? "",
+      precio: w.precio ?? "",
+      precioMayorista: w.precioMayorista ?? "",
+      subtotal: w.precio !== null ? subtotal : "",
+      fuente: w.fuentePrecio || (w.precioEtiqueta ? "Etiqueta" : "Manual"),
+      url: w.productoUrl || "",
+      fechaAlta: new Date(w.scannedAt).toLocaleDateString("es-AR"),
+      notas: w.notas || "",
+    });
   });
 
   const totalBotellas = wines.reduce((acc, w) => acc + w.cantidad, 0);
   const totalValor = wines.reduce((acc, w) => acc + (w.precio ?? 0) * w.cantidad, 0);
 
-  rows.push({
-    "#": wines.length + 1,
-    Vino: "TOTAL GENERAL",
-    Bodega: "",
-    Varietal: "",
-    Tipo: "Otro" as WineItem["tipo"],
-    Añada: "",
-    Región: "",
-    Volumen: "",
-    Cantidad: totalBotellas,
-    "Costo Unitario (ARS)": "",
-    "Precio Minorista (ARS)": "",
-    "Precio Mayorista (ARS)": "",
-    "Subtotal Minorista (ARS)": totalValor,
-    "Fuente de Precio": "",
-    "URL Referencia": "",
-    "Fecha Alta": "",
-    Notas: "",
+  const totalRow = mainSheet.addRow({
+    idx: wines.length + 1,
+    nombre: "TOTAL GENERAL",
+    bodega: "",
+    varietal: "",
+    tipo: "Otro",
+    cosecha: "",
+    region: "",
+    volumen: "",
+    cantidad: totalBotellas,
+    costo: "",
+    precio: "",
+    precioMayorista: "",
+    subtotal: totalValor,
+    fuente: "",
+    url: "",
+    fechaAlta: "",
+    notas: "",
   });
-
-  const worksheet = XLSX.utils.json_to_sheet(rows);
-  worksheet["!cols"] = [
-    { wch: 5 },
-    { wch: 32 },
-    { wch: 24 },
-    { wch: 20 },
-    { wch: 14 },
-    { wch: 8 },
-    { wch: 20 },
-    { wch: 12 },
-    { wch: 10 },
-    { wch: 18 },
-    { wch: 20 },
-    { wch: 20 },
-    { wch: 20 },
-    { wch: 24 },
-    { wch: 36 },
-    { wch: 14 },
-    { wch: 30 },
-  ];
+  totalRow.font = { bold: true };
 
   // Summary sheet by winery
   const byWinery = new Map<
@@ -95,23 +107,40 @@ export function exportToExcel(wines: WineItem[]): void {
     byWinery.set(key, current);
   }
 
-  const summaryRows = Array.from(byWinery.values())
+  const summarySheet = workbook.addWorksheet("Resumen por Bodega");
+  summarySheet.columns = [
+    { header: "Bodega", key: "bodega", width: 28 },
+    { header: "Etiquetas Únicas", key: "etiquetas", width: 18 },
+    { header: "Total Botellas", key: "botellas", width: 16 },
+    { header: "Valorización Estimada (ARS)", key: "valor", width: 26 },
+  ];
+  summarySheet.getRow(1).font = { bold: true };
+
+  Array.from(byWinery.values())
     .sort((a, b) => b.valor - a.valor)
-    .map((entry) => ({
-      Bodega: entry.bodega,
-      "Etiquetas Únicas": entry.etiquetas,
-      "Total Botellas": entry.botellas,
-      "Valorización Estimada (ARS)": entry.valor,
-    }));
+    .forEach((entry) => {
+      summarySheet.addRow({
+        bodega: entry.bodega,
+        etiquetas: entry.etiquetas,
+        botellas: entry.botellas,
+        valor: entry.valor,
+      });
+    });
 
-  const summarySheet = XLSX.utils.json_to_sheet(summaryRows);
-  summarySheet["!cols"] = [{ wch: 28 }, { wch: 18 }, { wch: 16 }, { wch: 26 }];
-
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, "Inventario de Vinos");
-  XLSX.utils.book_append_sheet(workbook, summarySheet, "Resumen por Bodega");
-
-  XLSX.writeFile(workbook, `CavaScan_Inventario_${getDateSlug()}.xlsx`);
+  const buffer = await workbook.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = onlyOutOfStock
+    ? `CavaScan_Sin_Stock_${getDateSlug()}.xlsx`
+    : `CavaScan_Inventario_${getDateSlug()}.xlsx`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
 async function preparePdfThumbnail(dataUrl: string): Promise<string | null> {
@@ -148,10 +177,14 @@ async function preparePdfThumbnail(dataUrl: string): Promise<string | null> {
 
 export async function exportToPDF(
   wines: WineItem[],
-  options: { includePhotos?: boolean } = { includePhotos: true }
+  options: { includePhotos?: boolean; onlyOutOfStock?: boolean } = {
+    includePhotos: true,
+    onlyOutOfStock: false,
+  }
 ): Promise<void> {
   const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
   const includePhotos = options.includePhotos !== false;
+  const onlyOutOfStock = Boolean(options.onlyOutOfStock);
 
   const totalBotellas = wines.reduce((acc, w) => acc + w.cantidad, 0);
   const totalValor = wines.reduce((acc, w) => acc + (w.precio ?? 0) * w.cantidad, 0);
@@ -164,12 +197,18 @@ export async function exportToPDF(
   doc.setTextColor(255, 255, 255);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(18);
-  doc.text("CavaScan — Inventario de Vinos", 14, 12);
+  doc.text(
+    onlyOutOfStock ? "CavaScan — Productos Sin Stock" : "CavaScan — Inventario de Vinos",
+    14,
+    12
+  );
 
   doc.setFont("helvetica", "normal");
   doc.setFontSize(9.5);
   doc.text(
-    `Emitido el ${new Date().toLocaleDateString("es-AR")} · ${wines.length} etiquetas · ${totalBotellas} botellas`,
+    onlyOutOfStock
+      ? `Emitido el ${new Date().toLocaleDateString("es-AR")} · ${wines.length} artículos sin stock para reposición`
+      : `Emitido el ${new Date().toLocaleDateString("es-AR")} · ${wines.length} etiquetas · ${totalBotellas} botellas`,
     14,
     19
   );

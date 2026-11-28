@@ -279,10 +279,23 @@ export function buildReceiptPlainText(
           ? `  Dto. ${item.discountValue}% (-${formatARS(itemDto)})`
           : `  Dto. -${formatARS(itemDto)}`
         : "";
+    const isComboItem = Boolean(
+      item.comboComponents && item.comboComponents.length > 0
+    );
+    const promoTag =
+      item.promoName && !isComboItem ? `  Promo: ${item.promoName}` : "";
     if (tpl.showUnitBreakdown) {
       lines.push(...wrapLine(label, cols));
       if (tpl.showSku && item.codigoBarra) {
         lines.push(...wrapLine(`Cod: ${item.codigoBarra}`, cols));
+      }
+      if (isComboItem) {
+        for (const comp of item.comboComponents!) {
+          const vPart = comp.variantLabel ? ` (${comp.variantLabel})` : "";
+          lines.push(
+            ...wrapLine(`  - ${comp.qty * item.qty}x ${comp.nombre}${vPart}`, cols)
+          );
+        }
       }
       lines.push(
         padTwoCols(
@@ -291,6 +304,9 @@ export function buildReceiptPlainText(
           cols
         )
       );
+      if (promoTag) {
+        lines.push(...wrapLine(promoTag, cols));
+      }
       if (dtoTag) {
         lines.push(...wrapLine(dtoTag, cols));
       }
@@ -298,6 +314,17 @@ export function buildReceiptPlainText(
       lines.push(
         padTwoCols(`${item.qty}x ${label}`, formatARS(item.lineTotal), cols)
       );
+      if (isComboItem) {
+        for (const comp of item.comboComponents!) {
+          const vPart = comp.variantLabel ? ` (${comp.variantLabel})` : "";
+          lines.push(
+            ...wrapLine(`  - ${comp.qty * item.qty}x ${comp.nombre}${vPart}`, cols)
+          );
+        }
+      }
+      if (promoTag) {
+        lines.push(...wrapLine(promoTag, cols));
+      }
       if (dtoTag) {
         lines.push(...wrapLine(dtoTag, cols));
       }
@@ -440,11 +467,27 @@ export async function printEscPosReceiptToSerial(
           ? `  Dto. ${item.discountValue}% (-${formatARS(itemDto)})`
           : `  Dto. -${formatARS(itemDto)}`
         : "";
+    const isComboItem = Boolean(
+      item.comboComponents && item.comboComponents.length > 0
+    );
+    const promoTag =
+      item.promoName && !isComboItem ? `  Promo: ${item.promoName}` : "";
     if (tpl.showUnitBreakdown) {
       for (const l of wrapLine(label, cols)) pushTextLine(l);
       if (tpl.showSku && item.codigoBarra) {
         for (const l of wrapLine(`Cod: ${item.codigoBarra}`, cols)) {
           pushTextLine(l);
+        }
+      }
+      if (isComboItem) {
+        for (const comp of item.comboComponents!) {
+          const vPart = comp.variantLabel ? ` (${comp.variantLabel})` : "";
+          for (const l of wrapLine(
+            `  - ${comp.qty * item.qty}x ${comp.nombre}${vPart}`,
+            cols
+          )) {
+            pushTextLine(l);
+          }
         }
       }
       pushTextLine(
@@ -454,6 +497,9 @@ export async function printEscPosReceiptToSerial(
           cols
         )
       );
+      if (promoTag) {
+        for (const l of wrapLine(promoTag, cols)) pushTextLine(l);
+      }
       if (dtoTag) {
         for (const l of wrapLine(dtoTag, cols)) pushTextLine(l);
       }
@@ -461,6 +507,20 @@ export async function printEscPosReceiptToSerial(
       pushTextLine(
         padTwoCols(`${item.qty}x ${label}`, formatARS(item.lineTotal), cols)
       );
+      if (isComboItem) {
+        for (const comp of item.comboComponents!) {
+          const vPart = comp.variantLabel ? ` (${comp.variantLabel})` : "";
+          for (const l of wrapLine(
+            `  - ${comp.qty * item.qty}x ${comp.nombre}${vPart}`,
+            cols
+          )) {
+            pushTextLine(l);
+          }
+        }
+      }
+      if (promoTag) {
+        for (const l of wrapLine(promoTag, cols)) pushTextLine(l);
+      }
       if (dtoTag) {
         for (const l of wrapLine(dtoTag, cols)) pushTextLine(l);
       }

@@ -398,10 +398,27 @@ export async function generateReceiptPngBlob(
           : `Dto. -${formatARS(itemDto)}`
         : "";
 
+    const isComboItem = Boolean(
+      item.comboComponents && item.comboComponents.length > 0
+    );
+    const promoText =
+      item.promoName && !isComboItem ? `Promo: ${item.promoName}` : "";
+
     if (tpl.showUnitBreakdown) {
       addLeftWrapped(fullName, `700 ${baseSize}px ${monoFont}`, lineH);
       if (tpl.showSku && item.codigoBarra) {
         addLeftWrapped(`Cod: ${item.codigoBarra}`, `500 ${smallSize}px ${monoFont}`, smallLineH);
+      }
+      if (isComboItem) {
+        for (const comp of item.comboComponents!) {
+          const vPart = comp.variantLabel ? ` (${comp.variantLabel})` : "";
+          addLeftWrapped(
+            `- ${comp.qty * item.qty}x ${comp.nombre}${vPart}`,
+            `500 ${smallSize}px ${monoFont}`,
+            smallLineH,
+            14
+          );
+        }
       }
       addRow(
         `${item.qty} x ${formatARS(item.unitPrice)}`,
@@ -412,6 +429,9 @@ export async function generateReceiptPngBlob(
         14,
         itemDto > 0 && grossTotal > item.lineTotal ? formatARS(grossTotal) : undefined
       );
+      if (promoText) {
+        addLeftWrapped(promoText, `600 ${smallSize}px ${monoFont}`, smallLineH, 14);
+      }
       if (dtoText) {
         addLeftWrapped(dtoText, `600 ${smallSize}px ${monoFont}`, smallLineH, 14);
       }
@@ -423,6 +443,20 @@ export async function generateReceiptPngBlob(
         `700 ${baseSize}px ${monoFont}`,
         lineH
       );
+      if (isComboItem) {
+        for (const comp of item.comboComponents!) {
+          const vPart = comp.variantLabel ? ` (${comp.variantLabel})` : "";
+          addLeftWrapped(
+            `- ${comp.qty * item.qty}x ${comp.nombre}${vPart}`,
+            `500 ${smallSize}px ${monoFont}`,
+            smallLineH,
+            14
+          );
+        }
+      }
+      if (promoText) {
+        addLeftWrapped(promoText, `600 ${smallSize}px ${monoFont}`, smallLineH, 14);
+      }
       if (dtoText) {
         addLeftWrapped(dtoText, `600 ${smallSize}px ${monoFont}`, smallLineH, 14);
       }
@@ -699,10 +733,28 @@ export function generateReceiptPdfBlob(
             : `Dto. -${formatARS(itemDto)}`
           : "";
 
+      const isComboItem = Boolean(
+        item.comboComponents && item.comboComponents.length > 0
+      );
+      const promoText =
+        item.promoName && !isComboItem ? `Promo: ${item.promoName}` : "";
+
       if (tpl.showUnitBreakdown) {
         drawLeft(fullName, basePt, true, lineMm);
         if (tpl.showSku && item.codigoBarra) {
           drawLeft(`Cod: ${item.codigoBarra}`, smallPt, false, smallLineMm);
+        }
+        if (isComboItem) {
+          for (const comp of item.comboComponents!) {
+            const vPart = comp.variantLabel ? ` (${comp.variantLabel})` : "";
+            drawLeft(
+              `- ${comp.qty * item.qty}x ${comp.nombre}${vPart}`,
+              smallPt,
+              false,
+              smallLineMm,
+              2.5
+            );
+          }
         }
         drawRow(
           `${item.qty} x ${formatARS(item.unitPrice)}`,
@@ -713,6 +765,9 @@ export function generateReceiptPdfBlob(
           lineMm,
           2.5
         );
+        if (promoText) {
+          drawLeft(promoText, smallPt, true, smallLineMm, 2.5);
+        }
         if (dtoText) {
           drawLeft(dtoText, smallPt, true, smallLineMm, 2.5);
         }
@@ -725,6 +780,21 @@ export function generateReceiptPdfBlob(
           true,
           lineMm
         );
+        if (isComboItem) {
+          for (const comp of item.comboComponents!) {
+            const vPart = comp.variantLabel ? ` (${comp.variantLabel})` : "";
+            drawLeft(
+              `- ${comp.qty * item.qty}x ${comp.nombre}${vPart}`,
+              smallPt,
+              false,
+              smallLineMm,
+              2.5
+            );
+          }
+        }
+        if (promoText) {
+          drawLeft(promoText, smallPt, true, smallLineMm, 2.5);
+        }
         if (dtoText) {
           drawLeft(dtoText, smallPt, true, smallLineMm, 2.5);
         }

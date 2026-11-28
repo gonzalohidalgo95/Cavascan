@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
-import { ExternalLink, MonitorDown, Share2, WifiOff, X } from "lucide-react";
+import { ExternalLink, MonitorDown, RefreshCw, Share2, WifiOff, X } from "lucide-react";
 import { usePWAInstall } from "../hooks/usePWAInstall";
+import {
+  applyPendingPwaUpdate,
+  hasPendingPwaUpdate,
+  subscribePwaUpdateAvailable,
+} from "../lib/pwaUpdate";
 
 export function PWAInstallButton() {
   const { isInstallable, isInstalled, isIOS, isInIframe, install } = usePWAInstall();
@@ -150,6 +155,80 @@ export function OfflineIndicator() {
     <div className="fixed bottom-20 md:bottom-4 left-4 z-50 flex items-center gap-2 rounded-lg bg-[#171412] px-3 py-2 text-xs font-medium text-white shadow-lg border border-[#E6DFD5]/20">
       <WifiOff className="w-3.5 h-3.5 text-[#D49B54]" />
       <span>Sin conexión — usando inventario local</span>
+    </div>
+  );
+}
+
+export function PWAUpdateBanner() {
+  const [available, setAvailable] = useState(() => hasPendingPwaUpdate());
+  const [dismissed, setDismissed] = useState(false);
+  const [applying, setApplying] = useState(false);
+
+  useEffect(() => {
+    if (hasPendingPwaUpdate()) {
+      setAvailable(true);
+    }
+    return subscribePwaUpdateAvailable(() => {
+      setAvailable(true);
+      setDismissed(false);
+    });
+  }, []);
+
+  if (!available || dismissed) return null;
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed bottom-20 md:bottom-4 right-4 z-40 w-[min(360px,calc(100vw-2rem))] rounded-2xl bg-white border border-[#E6DFD5] p-3.5 text-[#171412] shadow-xl flex flex-col gap-2.5"
+    >
+      <div className="flex items-start justify-between gap-2.5">
+        <div className="flex items-start gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center shrink-0 mt-0.5">
+            <RefreshCw className={`w-4 h-4 ${applying ? "animate-spin" : ""}`} />
+          </div>
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-[#171412] leading-snug">
+              Nueva actualización disponible
+            </p>
+            <p className="text-[11px] text-[#6E655F] leading-snug mt-0.5">
+              Solo renueva la aplicación; tus datos en la nube no se modifican.
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setDismissed(true)}
+          aria-label="Ocultar aviso de actualización"
+          className="min-h-[32px] min-w-[32px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#6E655F] hover:text-[#171412] hover:bg-[#FAF8F5] shrink-0"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      <div className="flex items-center justify-end gap-2">
+        <button
+          type="button"
+          disabled={applying}
+          onClick={() => setDismissed(true)}
+          className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] transition-colors whitespace-nowrap disabled:opacity-50"
+        >
+          Más tarde
+        </button>
+        <button
+          type="button"
+          disabled={applying}
+          onClick={() => {
+            setApplying(true);
+            void applyPendingPwaUpdate();
+          }}
+          className="min-h-[40px] px-4 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-60"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${applying ? "animate-spin" : ""}`} />
+          <span>{applying ? "Actualizando..." : "Actualizar"}</span>
+        </button>
+      </div>
     </div>
   );
 }

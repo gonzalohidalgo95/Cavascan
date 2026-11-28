@@ -1,22 +1,28 @@
 import {
   ArrowRight,
+  Banknote,
   BookMarked,
   BookOpen,
-  Building2,
   Calculator,
   Camera,
   CheckCircle2,
+  Clock,
+   CreditCard,
   Download,
   FileText,
   History,
   Keyboard,
   Package,
   Printer,
+  QrCode,
   Receipt,
+  Repeat,
   ScanBarcode,
   ShoppingBag,
   Sparkles,
+  Store,
   TrendingUp,
+  Truck,
   Users,
 } from "lucide-react";
 import type { AppTab } from "../types/wine";
@@ -28,7 +34,6 @@ import type {
 } from "../types/erp";
 import heroWorkflowImg from "../assets/images/guide_hero_workflow_1795468984621.jpg";
 import articlesPricingImg from "../assets/images/guide_articles_pricing_1795468986165.jpg";
-import purchasesSuppliersImg from "../assets/images/guide_purchases_suppliers_1795468987456.jpg";
 import posCheckoutImg from "../assets/images/guide_pos_checkout_1795468986411.jpg";
 
 interface HowToUseViewProps {
@@ -44,12 +49,14 @@ interface HowToUseViewProps {
 }
 
 const GUIDE_SECTIONS = [
-  { id: "guia-articulos", label: "1. Artículos, Costos y Precios" },
-  { id: "guia-proveedores", label: "2. Proveedores y Pagos" },
-  { id: "guia-compras", label: "3. Compras e Impuestos" },
-  { id: "guia-pos", label: "4. Caja / POS e Impresora" },
+  { id: "guia-articulos", label: "1. Artículos y Precios" },
+  { id: "guia-proveedores", label: "2. Proveedores y Cheques" },
+  { id: "guia-compras", label: "3. Compras y Stock" },
+  { id: "guia-pos", label: "4. Caja POS, Bonos y Último Pedido" },
   { id: "guia-clientes", label: "5. Clientes y Cta. Cte." },
-  { id: "guia-ventas-catalogo", label: "6. Ventas, Catálogo y Exportar" },
+  { id: "guia-ventas-catalogo", label: "6. Ventas y Pedidos Web" },
+  { id: "guia-promos", label: "7. Promociones y Combos" },
+  { id: "guia-respaldo", label: "8. Respaldo y Ajustes" },
 ] as const;
 
 export default function HowToUseView({ onNavigate }: HowToUseViewProps) {
@@ -68,22 +75,22 @@ export default function HowToUseView({ onNavigate }: HowToUseViewProps) {
           <div className="flex flex-col gap-3">
             <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#7A1C2E]">
               <BookMarked className="w-4 h-4" />
-              <span>Manual didáctico paso a paso</span>
+              <span>Manual Didáctico Paso a Paso · Explicación Sencilla</span>
             </div>
             <h1 className="font-editorial text-3xl sm:text-4xl font-bold text-[#171412] leading-tight tracking-tight">
               ¿Cómo se usa el sistema?
             </h1>
             <p className="text-sm text-[#6E655F] leading-relaxed max-w-2xl">
-              Guía práctica para operar todo tu negocio desde el celular o la PC: cargá vinos, cervezas, snacks, fiambres o tabacos con su costo y márgenes Minorista / Mayorista, registrá facturas de proveedores, cobrá rápido en Caja POS e imprimí tickets de 80mm o compartilos por WhatsApp.
+              Bienvenido a la guía oficial. Aquí aprenderás de forma muy fácil y paso a paso cómo funciona cada rincón de tu sistema: desde cargar productos con fotos o listas de precios, registrar facturas de proveedores, cobrar en la Caja POS con bonificaciones y repetición de último pedido, hasta vender por internet y controlar cuentas corrientes.
             </p>
           </div>
 
           {/* Quick Jump Index */}
           <div className="flex flex-col gap-2">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-[#6E655F]">
-              Ir directo a una sección
+              Índice rápido de secciones
             </span>
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
               {GUIDE_SECTIONS.map((sec) => (
                 <button
                   key={sec.id}
@@ -102,57 +109,56 @@ export default function HowToUseView({ onNavigate }: HowToUseViewProps) {
         <div className="lg:col-span-5 relative min-h-[220px] lg:min-h-[300px] bg-[#F2EEE8] border-t lg:border-t-0 lg:border-l border-[#E6DFD5]">
           <img
             src={heroWorkflowImg}
-            alt="Mostrador de vinoteca y almacén con lector de códigos e impresora térmica"
+            alt="Mostrador de comercio con lector de códigos e impresora térmica"
             referrerPolicy="no-referrer"
             className="w-full h-full object-cover"
           />
           <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/35 to-transparent p-4 text-white">
             <p className="text-xs font-semibold">
-              Todo sincronizado en tiempo real
+              Todo conectado y en la nube
             </p>
             <p className="text-[11px] text-white/85">
-              Cada venta, compra o cambio de precio actualiza automáticamente tu stock, cuentas y respaldo en la nube.
+              Cualquier cambio que hagas en stock, precios o ventas se actualiza al instante en todos tus dispositivos.
             </p>
           </div>
         </div>
       </section>
 
-      {/* Big-Picture Flow Strip */}
+      {/* 4 Core Workflow Steps */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {[
           {
             step: "Paso 1",
             title: "Cargá tus Artículos",
-            desc: "Manual, por foto o importando PDF/imagen. Definí costo, % o $ de ganancia Minorista y Mayorista.",
+            desc: "Creá productos manuales, escaneá códigos o importá listas en PDF/imagen con tus costos y ganancias.",
             actionLabel: "Ir a Artículos",
             onClick: () => onNavigate("articles", { articlesSubTab: "manual" }),
           },
           {
             step: "Paso 2",
-            title: "Proveedores y Compras",
-            desc: "Cargá tus boletas con impuestos, plazos de pago y sumá stock de forma automática.",
+            title: "Proveedores y Stock",
+            desc: "Registrá facturas de proveedores y actualiza tu inventario de forma automática al recibir mercadería.",
             actionLabel: "Ir a Compras",
-            onClick: () =>
-              onNavigate("purchases", { purchasesSubTab: "register" }),
+            onClick: () => onNavigate("purchases", { purchasesSubTab: "register" }),
           },
           {
             step: "Paso 3",
             title: "Cobrá en Caja POS",
-            desc: "Escaneá con lector USB o cámara, elegí Minorista o Mayorista, aplicá descuentos e imprimí.",
+            desc: "Escaneá con pistola o cámara, aplicá bonificaciones 100% sin cargo o repetí el último pedido al toque.",
             actionLabel: "Abrir Caja POS",
             onClick: () => onNavigate("pos"),
           },
           {
             step: "Paso 4",
-            title: "Controlá Ventas y Deudas",
-            desc: "Revisá caja por medio de pago, cuenta corriente de clientes y publicá tu catálogo online.",
+            title: "Ventas y Catálogo Web",
+            desc: "Monitoreá caja diaria, cuentas corrientes y recibí pedidos online directos a tu WhatsApp.",
             actionLabel: "Ver Ventas",
             onClick: () => onNavigate("sales"),
           },
         ].map((item) => (
           <div
             key={item.step}
-            className="bg-white border border-[#E6DFD5] rounded-2xl p-4 flex flex-col justify-between gap-3"
+            className="bg-white border border-[#E6DFD5] rounded-2xl p-4 flex flex-col justify-between gap-3 shadow-2xs"
           >
             <div className="flex flex-col gap-1">
               <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#7A1C2E]">
@@ -180,7 +186,7 @@ export default function HowToUseView({ onNavigate }: HowToUseViewProps) {
       {/* SECTION 1: ARTICULOS */}
       <section
         id="guia-articulos"
-        className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 sm:p-6 flex flex-col gap-5"
+        className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 sm:p-6 flex flex-col gap-5 shadow-2xs"
       >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F2EEE8] pb-4">
           <div className="flex items-center gap-3">
@@ -189,201 +195,145 @@ export default function HowToUseView({ onNavigate }: HowToUseViewProps) {
             </div>
             <div>
               <h2 className="font-editorial text-2xl font-bold text-[#171412]">
-                1. Artículos: Categorías Adaptativas, Costos, Márgenes e Historial
+                1. Artículos, Costos y Precios
               </h2>
               <p className="text-xs text-[#6E655F]">
-                Submódulos: Agregar manual · Escáner / Lotes · Cargar archivo PDF o Imagen · Inventario
+                Cómo dar de alta productos, definir márgenes Minorista y Mayorista y controlar el stock.
               </p>
             </div>
           </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onNavigate("articles", { articlesSubTab: "manual" })}
-              className="min-h-[38px] px-3.5 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] inline-flex items-center gap-1.5"
-            >
-              <span>Agregar artículo manual</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onNavigate("articles", { articlesSubTab: "inventory" })
-              }
-              className="min-h-[38px] px-3.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8]"
-            >
-              Ir a Inventario
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate("articles", { articlesSubTab: "manual" })}
+            className="min-h-[38px] px-3.5 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] inline-flex items-center gap-1.5"
+          >
+            <span>Crear Artículo Manual</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           <div className="lg:col-span-5 rounded-xl overflow-hidden border border-[#E6DFD5] bg-[#FAF8F5]">
             <img
               src={articlesPricingImg}
-              alt="Productos variados de almacén y vinoteca con etiquetas de precios y planilla de costos"
+              alt="Artículos y planillas de precios"
               referrerPolicy="no-referrer"
               className="w-full aspect-[4/3] object-cover"
             />
             <div className="p-3 bg-[#FAF8F5] border-t border-[#E6DFD5] text-[11px] text-[#6E655F]">
-              Podés cargar vinos, cervezas, gaseosas, snacks, quesos, salames, alfajores, tabacos o crear tus propias categorías personalizadas.
+              Podés elegir categorías predeterminadas (Vinos, Cervezas, Salames, Quesos, Snacks, Gaseosas, Tabacos, etc.) o crear categorías propias.
             </div>
           </div>
 
-          <div className="lg:col-span-7 flex flex-col gap-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-1.5">
-                <div className="flex items-center gap-2 text-xs font-bold text-[#171412]">
-                  <Sparkles className="w-4 h-4 text-[#7A1C2E]" />
-                  <span>Categorías y formularios inteligentes</span>
-                </div>
-                <p className="text-xs text-[#6E655F] leading-relaxed">
-                  Al elegir categorías como <strong className="text-[#171412]">Salames, Quesos, Snacks, Gaseosas, Aguas, Tabacos, Hielo</strong> o una <strong className="text-[#171412]">categoría nueva que vos crees</strong> (botón «+ Nueva categoría»), el sistema oculta Varietal, Cosecha y Región y adapta los campos a «Marca» y «Peso / Contenido».
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-1.5">
-                <div className="flex items-center gap-2 text-xs font-bold text-[#171412]">
-                  <Calculator className="w-4 h-4 text-[#7A1C2E]" />
-                  <span>Costo + % o $ fijo (Minorista y Mayorista)</span>
-                </div>
-                <p className="text-xs text-[#6E655F] leading-relaxed">
-                  Cargá el <strong className="text-[#171412]">Costo</strong> y elegí sumar un porcentaje (ej. <strong className="text-[#171412]">+30%, +40%, +50%, +80%</strong>) o un monto fijo (ej. <strong className="text-[#171412]">+$1.000</strong> o más) tanto para <strong className="text-[#171412]">Precio Minorista</strong> como para <strong className="text-[#171412]">Precio Mayorista</strong>. También podés escribir el precio final a mano en cualquier momento.
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-1.5">
-                <div className="flex items-center gap-2 text-xs font-bold text-[#171412]">
-                  <History className="w-4 h-4 text-[#7A1C2E]" />
-                  <span>Registro de creación y cambios de precios</span>
-                </div>
-                <p className="text-xs text-[#6E655F] leading-relaxed">
-                  Dentro de cada artículo (haciendo clic en el producto) ves la <strong className="text-[#171412]">fecha de creación</strong>, la <strong className="text-[#171412]">última modificación</strong> y la línea de tiempo con cada cambio de <strong className="text-[#171412]">Costo, Minorista y Mayorista</strong> (incluyendo cambios desde ficha, edición rápida en tabla o compras).
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-1.5">
-                <div className="flex items-center gap-2 text-xs font-bold text-[#171412]">
-                  <Camera className="w-4 h-4 text-[#7A1C2E]" />
-                  <span>Escáner, PDF / Imagen y Edición rápida</span>
-                </div>
-                <p className="text-xs text-[#6E655F] leading-relaxed">
-                  Usá <strong className="text-[#171412]">Escáner / Lotes</strong> para sacar fotos en serie, <strong className="text-[#171412]">Cargar PDF o Imagen</strong> para importar listas completas de proveedores, y <strong className="text-[#171412]">Edición rápida</strong> en Inventario para actualizar precios en lote con Enter.
-                </p>
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-[#E6DFD5] bg-[#F2EEE8]/60 p-3.5 flex flex-wrap items-center gap-3 text-xs text-[#171412]">
-              <CheckCircle2 className="w-4 h-4 text-[#1E6B43] shrink-0" />
-              <span>
-                <strong>Tip:</strong> Cada producto puede quedar sin proveedor o asociado a uno o varios proveedores desde su ficha o al crearlo manualmente.
-              </span>
-            </div>
+          <div className="lg:col-span-7 flex flex-col gap-3 text-xs text-[#6E655F] leading-relaxed">
+            <p>
+              El módulo de <strong className="text-[#171412]">Artículos</strong> es el corazón de tu comercio. Aquí organizas todo lo que vendes:
+            </p>
+            <ul className="flex flex-col gap-2">
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-[#171412]">Categorías Inteligentes:</strong> Al elegir una categoría como Vinos, el formulario te pide añada (cosecha) y varietal. Si elegís Quesos, Fiambres o Snacks, cambia automáticamente a marca y peso/contenido. También podés crear nuevas categorías con el botón «+ Nueva categoría».
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-[#171412]">Costo y Ganancia:</strong> Ingresas el costo de compra y el sistema calcula o te permite fijar el porcentaje (%) o monto fijo ($) de ganancia para venta <strong className="text-[#171412]">Minorista</strong> (mostrador) y <strong className="text-[#171412]">Mayorista</strong> (revendedores).
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-[#171412]">Escáner de Lotes y Archivos:</strong> Podés usar la cámara de tu celular para escanear etiquetas o importar listas completas en PDF / foto con extracción automática de productos.
+                </span>
+              </li>
+            </ul>
           </div>
         </div>
       </section>
 
-      {/* SECTION 2 & 3: PROVEEDORES & COMPRAS */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <section
-          id="guia-proveedores"
-          className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4"
-        >
-          <div className="flex items-center justify-between gap-2 border-b border-[#F2EEE8] pb-3">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center shrink-0">
-                <Building2 className="w-5 h-5" />
-              </div>
-              <div>
-                <h2 className="font-editorial text-xl font-bold text-[#171412]">
-                  2. Proveedores, Plazos y Pagos
-                </h2>
-                <p className="text-xs text-[#6E655F]">
-                  Agregar · Listado · Deudas · Registro de pagos
-                </p>
-              </div>
+      {/* SECTION 2: PROVEEDORES Y CHEQUES */}
+      <section
+        id="guia-proveedores"
+        className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 sm:p-6 flex flex-col gap-4 shadow-2xs"
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-[#F2EEE8] pb-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center shrink-0">
+              <Truck className="w-5 h-5" />
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                onNavigate("suppliers", { suppliersSubTab: "debts" })
-              }
-              className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#7A1C2E] hover:border-[#7A1C2E]"
-            >
-              Abrir →
-            </button>
-          </div>
-
-          <ol className="flex flex-col gap-2.5 text-xs text-[#171412] leading-relaxed">
-            <li className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
-              <strong>1. Ficha del proveedor:</strong> Cargá razón social, teléfono, CUIT/alias, plazo habitual (Contado, 7, 15, 30, 60, 90 días u otro personalizado) y opcionalmente qué bodegas, marcas o artículos vende.
-            </li>
-            <li className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
-              <strong>2. Deudas a proveedores:</strong> Muestra automáticamente cada boleta pendiente, días para el vencimiento, estado (al día o vencida) y el saldo pendiente real.
-            </li>
-            <li className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3">
-              <strong>3. Pagos parciales o totales:</strong> Desde <em>Registro de pagos</em> podés abonar un monto parcial (ej. seña o entrega a cuenta) o cancelar el total de una factura, eligiendo medio de pago y comprobante.
-            </li>
-          </ol>
-        </section>
-
-        <section
-          id="guia-compras"
-          className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4"
-        >
-          <div className="flex items-center justify-between gap-2 border-b border-[#F2EEE8] pb-3">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center shrink-0">
-                <ShoppingBag className="w-5 h-5" />
-              </div>
-              <div>
-                <h2 className="font-editorial text-xl font-bold text-[#171412]">
-                  3. Compras e Impuestos
-                </h2>
-                <p className="text-xs text-[#6E655F]">
-                  Registro de compras · Control de compras
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() =>
-                onNavigate("purchases", { purchasesSubTab: "register" })
-              }
-              className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#7A1C2E] hover:border-[#7A1C2E]"
-            >
-              Abrir →
-            </button>
-          </div>
-
-          <div className="rounded-xl overflow-hidden border border-[#E6DFD5] bg-[#FAF8F5] grid grid-cols-1 sm:grid-cols-12">
-            <img
-              src={purchasesSuppliersImg}
-              alt="Control de mercadería y boletas de proveedor en depósito"
-              referrerPolicy="no-referrer"
-              className="sm:col-span-5 w-full h-36 sm:h-full object-cover"
-            />
-            <div className="sm:col-span-7 p-3 flex flex-col justify-center gap-2 text-xs text-[#6E655F]">
-              <p>
-                <strong className="text-[#171412]">Por unidad o por caja:</strong> Elegí si ingresás precios unitarios o por caja/bulto (indicando unidades por caja); el sistema calcula el costo unitario y suma automáticamente el stock al inventario.
-              </p>
-              <p>
-                <strong className="text-[#171412]">Impuestos automáticos:</strong> Cargá precios <em>Sin impuestos</em> o <em>Con impuestos</em> y marcá IVA (21% / 10.5%), Ingresos Brutos, Impuestos Internos o percepciones para calcular el total exacto de la boleta.
+            <div>
+              <h2 className="font-editorial text-2xl font-bold text-[#171412]">
+                2. Proveedores y Cheques
+              </h2>
+              <p className="text-xs text-[#6E655F]">
+                Gestión de cuentas corrientes de proveedores y control automático de cheques emitidos/recibidos.
               </p>
             </div>
           </div>
+          <button
+            type="button"
+            onClick={() => onNavigate("suppliers", { suppliersSubTab: "list" })}
+            className="min-h-[38px] px-3.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8]"
+          >
+            Abrir Proveedores →
+          </button>
+        </div>
 
-          <p className="text-xs text-[#6E655F] leading-relaxed">
-            Si la compra se carga <strong className="text-[#171412]">a plazo</strong>, genera automáticamente la deuda y cuotas en el módulo de Proveedores según la fecha de vencimiento elegida.
-          </p>
-        </section>
-      </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-[#6E655F] leading-relaxed">
+          <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-2">
+            <h3 className="font-bold text-[#171412] text-sm">Directorio y Cuentas de Proveedores</h3>
+            <p>
+              Registrá a cada distribuidor o bodega con sus datos de contacto. Cuando cargues facturas o realices pagos, el sistema mantendrá al día la cuenta corriente y saldo pendiente con cada proveedor.
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-2">
+            <h3 className="font-bold text-[#171412] text-sm">Gestión de Cheques (Automática y Manual)</h3>
+            <p>
+              Cuando recibís o entregas cheques con fecha de cobro diferida, el sistema acredita el pago automáticamente en la deuda al llegar la fecha correspondiente, incluyendo la opción de registrar un rechazo manual de forma sencilla.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* SECTION 3: COMPRAS */}
+      <section
+        id="guia-compras"
+        className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 sm:p-6 flex flex-col gap-4 shadow-2xs"
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-[#F2EEE8] pb-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center shrink-0">
+              <FileText className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="font-editorial text-2xl font-bold text-[#171412]">
+                3. Compras e Ingreso de Stock
+              </h2>
+              <p className="text-xs text-[#6E655F]">
+                Registro de facturas, desglose de impuestos y actualización automática de inventario.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate("purchases", { purchasesSubTab: "register" })}
+            className="min-h-[38px] px-3.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8]"
+          >
+            Registrar Compra →
+          </button>
+        </div>
+
+        <p className="text-xs text-[#6E655F] leading-relaxed">
+          Cada vez que reabasteces tu negocio, vas al módulo de <strong className="text-[#171412]">Compras</strong>, seleccionas el proveedor, cargas los ítems de la factura y el sistema sumará de forma automática las unidades a tu stock disponible y registrará el movimiento financiero en tus costos.
+        </p>
+      </section>
 
       {/* SECTION 4: CAJA POS */}
       <section
         id="guia-pos"
-        className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 sm:p-6 flex flex-col gap-5"
+        className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 sm:p-6 flex flex-col gap-5 shadow-2xs"
       >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F2EEE8] pb-4">
           <div className="flex items-center gap-3">
@@ -392,108 +342,75 @@ export default function HowToUseView({ onNavigate }: HowToUseViewProps) {
             </div>
             <div>
               <h2 className="font-editorial text-2xl font-bold text-[#171412]">
-                4. Caja / POS: Venta Rápida, Minorista / Mayorista e Impresión 80mm
+                4. Caja / POS: Cobros, Bonificación y Último Pedido
               </h2>
               <p className="text-xs text-[#6E655F]">
-                Pensada para cobrar en segundos con lector de código de barras, teclado o celular
+                Escaneo rápido, listas minorista/mayorista, bonos sin cargo, repetición de ventas e impresión térmica.
               </p>
             </div>
           </div>
-
           <button
             type="button"
             onClick={() => onNavigate("pos")}
-            className="min-h-[38px] px-4 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] inline-flex items-center gap-1.5"
+            className="min-h-[38px] px-3.5 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] inline-flex items-center gap-1.5"
           >
-            <span>Abrir Caja / POS</span>
+            <span>Ir a Caja POS</span>
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          <div className="lg:col-span-7 flex flex-col gap-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-1">
-                <span className="font-bold text-[#171412] inline-flex items-center gap-1.5">
-                  <ScanBarcode className="w-4 h-4 text-[#7A1C2E]" />
-                  <span>Buscador y 6 más consumidos</span>
+          <div className="lg:col-span-7 flex flex-col gap-3 text-xs text-[#6E655F] leading-relaxed">
+            <p>
+              La <strong className="text-[#171412]">Caja POS</strong> es donde atendés a tus clientes en el mostrador de forma veloz:
+            </p>
+            <ul className="flex flex-col gap-2.5">
+              <li className="flex items-start gap-2">
+                <ScanBarcode className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-[#171412]">Búsqueda y Escaneo:</strong> Podés usar un lector de código de barras USB / Bluetooth, buscar por nombre o tipear para agregar productos al carrito.
                 </span>
-                <p className="text-[#6E655F] leading-relaxed">
-                  Al entrar a Caja POS el cursor se posiciona directo en el buscador y ves los 6 productos más vendidos. Dispará con tu lector USB/Bluetooth o tocá <strong className="text-[#171412]">Lector Cámara</strong>.
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-1">
-                <span className="font-bold text-[#171412] inline-flex items-center gap-1.5">
-                  <TrendingUp className="w-4 h-4 text-[#1E6B43]" />
-                  <span>Cambio fácil Minorista / Mayorista</span>
+              </li>
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#1E6B43] shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-[#171412]">Botón Bonificación (Sin Cargo):</strong> Al activar el botón <strong className="text-[#171412]">Bonificar</strong> en la barra superior de la caja, cualquier producto que escanees o elijas se agrega en un campo separado etiquetado como <strong className="text-[#171412]">Bonificado</strong> con valor $0 (sin mezclarse con las unidades cobradas).
                 </span>
-                <p className="text-[#6E655F] leading-relaxed">
-                  Con el selector superior <strong className="text-[#171412]">Minorista | Mayorista</strong> cambiás al instante los precios de todo el catálogo y de los productos ya cargados en el ticket.
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-1">
-                <span className="font-bold text-[#171412] inline-flex items-center gap-1.5">
-                  <Sparkles className="w-4 h-4 text-[#7A1C2E]" />
-                  <span>Descuento individual o global</span>
+              </li>
+              <li className="flex items-start gap-2">
+                <Repeat className="w-4 h-4 text-[#1E6B43] shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-[#171412]">Botón Último Pedido:</strong> Si querés repetir la última venta realizada, hacé clic en <strong className="text-[#171412]">Último pedido</strong> y todos los artículos se cargarán de inmediato al carrito para facturarlos o modificarlos en un segundo.
                 </span>
-                <p className="text-[#6E655F] leading-relaxed">
-                  Cada ítem del ticket tiene su botón <strong className="text-[#171412]">+ Desc.</strong> para aplicar % o $ fijo por producto. Además abajo podés sumar descuento o recargo global y cobrar en Efectivo, Transferencia, QR, Débito, Crédito, Cta. Cte. o Pago Mixto.
-                </p>
-              </div>
-
-              <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-1">
-                <span className="font-bold text-[#171412] inline-flex items-center gap-1.5">
-                  <Printer className="w-4 h-4 text-[#7A1C2E]" />
-                  <span>Impresión automática y WhatsApp</span>
+              </li>
+              <li className="flex items-start gap-2">
+                <Banknote className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-[#171412]">Medios de Pago:</strong> Acepta Efectivo (con cálculo automático de vuelto), Transferencia, QR Interoperable, Tarjetas (Débito/Crédito), Cuenta Corriente o pagos Mixtos divididos.
                 </span>
-                <p className="text-[#6E655F] leading-relaxed">
-                  Activá <em>Imprimir ESC/POS</em> para enviar directo a tu impresora 80mm/58mm USB o del sistema al confirmar (<kbd className="px-1 bg-white border border-[#E6DFD5] rounded font-mono">F12</kbd>). Luego podés enviar el comprobante por WhatsApp como <strong className="text-[#171412]">imagen PNG o PDF</strong>.
-                </p>
-              </div>
-            </div>
-
-            {/* Keyboard shortcuts strip */}
-            <div className="rounded-xl border border-[#E6DFD5] bg-[#F2EEE8]/70 p-3.5 flex flex-wrap items-center gap-3 text-xs">
-              <span className="font-semibold text-[#171412] inline-flex items-center gap-1.5">
-                <Keyboard className="w-4 h-4 text-[#7A1C2E]" />
-                <span>Atajos en PC:</span>
-              </span>
-              <span className="text-[#6E655F]">
-                <kbd className="px-1.5 py-0.5 rounded bg-white border border-[#E6DFD5] font-mono text-[#171412] font-semibold">F2</kbd> Buscar producto
-              </span>
-              <span className="text-[#6E655F]">
-                <kbd className="px-1.5 py-0.5 rounded bg-white border border-[#E6DFD5] font-mono text-[#171412] font-semibold">F4</kbd> Cliente
-              </span>
-              <span className="text-[#6E655F]">
-                <kbd className="px-1.5 py-0.5 rounded bg-white border border-[#E6DFD5] font-mono text-[#171412] font-semibold">F8</kbd> Venta en espera
-              </span>
-              <span className="text-[#6E655F]">
-                <kbd className="px-1.5 py-0.5 rounded bg-white border border-[#E6DFD5] font-mono text-[#171412] font-semibold">F12</kbd> Confirmar cobro
-              </span>
-            </div>
+              </li>
+            </ul>
           </div>
 
           <div className="lg:col-span-5 rounded-xl overflow-hidden border border-[#E6DFD5] bg-[#FAF8F5]">
             <img
               src={posCheckoutImg}
-              alt="Caja POS con ticket térmico de 80mm, lector de códigos y terminal de pago"
+              alt="Caja POS y impresora térmica"
               referrerPolicy="no-referrer"
               className="w-full aspect-[4/3] object-cover"
             />
             <div className="p-3 bg-[#FAF8F5] border-t border-[#E6DFD5] text-[11px] text-[#6E655F]">
-              En pantallas de escritorio podés ocultar el panel lateral izquierdo con el botón de la esquina superior para trabajar con toda la Caja POS expandida.
+              Atajos de teclado en PC: <kbd className="px-1 bg-white border border-[#E6DFD5] rounded font-mono">F2</kbd> Buscar · <kbd className="px-1 bg-white border border-[#E6DFD5] rounded font-mono">F4</kbd> Cliente · <kbd className="px-1 bg-white border border-[#E6DFD5] rounded font-mono">F12</kbd> Cobrar / Confirmar.
             </div>
           </div>
         </div>
       </section>
 
-      {/* SECTION 5 & 6: CLIENTES, VENTAS, CATALOGO Y EXPORTAR */}
+      {/* SECTION 5 & 6: CLIENTES Y VENTAS */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <section
           id="guia-clientes"
-          className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3.5"
+          className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3.5 shadow-2xs"
         >
           <div className="flex items-center justify-between gap-2 border-b border-[#F2EEE8] pb-3">
             <div className="flex items-center gap-2.5">
@@ -505,29 +422,26 @@ export default function HowToUseView({ onNavigate }: HowToUseViewProps) {
                   5. Clientes y Cuenta Corriente
                 </h2>
                 <p className="text-xs text-[#6E655F]">
-                  Agregar clientes · Listado · Deuda de clientes
+                  Saldos deudores, pagos parciales y notas de crédito.
                 </p>
               </div>
             </div>
             <button
               type="button"
-              onClick={() =>
-                onNavigate("customers", { customersSubTab: "debts" })
-              }
+              onClick={() => onNavigate("customers", { customersSubTab: "debts" })}
               className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#7A1C2E] hover:border-[#7A1C2E]"
             >
               Abrir →
             </button>
           </div>
-
           <p className="text-xs text-[#6E655F] leading-relaxed">
-            Cuando cobrás una venta en Caja POS seleccionando el medio <strong className="text-[#171412]">Cuenta Corriente</strong> y un cliente, el saldo deudor se suma automáticamente en <strong className="text-[#171412]">Deuda de clientes</strong>. Desde ahí podés registrar entregas o pagos totales y consultar el historial completo de cada cliente.
+            Lleva el registro de clientes que compran fiado o en cuenta corriente. Cada vez que vendes a cuenta, la deuda se acumula en su perfil y podrás registrar cobros totales o parciales en cualquier momento con total transparencia.
           </p>
         </section>
 
         <section
           id="guia-ventas-catalogo"
-          className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3.5"
+          className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3.5 shadow-2xs"
         >
           <div className="flex items-center justify-between gap-2 border-b border-[#F2EEE8] pb-3">
             <div className="flex items-center gap-2.5">
@@ -536,10 +450,10 @@ export default function HowToUseView({ onNavigate }: HowToUseViewProps) {
               </div>
               <div>
                 <h2 className="font-editorial text-xl font-bold text-[#171412]">
-                  6. Ventas, Catálogo Público y Exportar
+                  6. Ventas y Pedidos Web Online
                 </h2>
                 <p className="text-xs text-[#6E655F]">
-                  Reportes · Tienda online WhatsApp · Excel / PDF
+                  Historial de ventas y tienda online con alertas WhatsApp.
                 </p>
               </div>
             </div>
@@ -547,41 +461,87 @@ export default function HowToUseView({ onNavigate }: HowToUseViewProps) {
               <button
                 type="button"
                 onClick={() => onNavigate("catalog")}
-                className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#7A1C2E] hover:border-[#7A1C2E]"
+                className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#7A1C2E]"
               >
                 Catálogo
               </button>
               <button
                 type="button"
-                onClick={() => onNavigate("export")}
-                className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#171412] hover:border-[#7A1C2E] inline-flex items-center gap-1"
+                onClick={() => onNavigate("sales")}
+                className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#171412]"
               >
-                <Download className="w-3.5 h-3.5" />
-                <span>Exportar</span>
+                Ventas
               </button>
             </div>
           </div>
+          <p className="text-xs text-[#6E655F] leading-relaxed">
+            Consulta el reporte de ventas por día, semana o mes, filtrado por medio de pago. Publica tu <strong className="text-[#171412]">Catálogo Público</strong> para que tus clientes te pidan por la web: los pedidos entran con alerta sonora al instante y se cargan a la caja con un clic.
+          </p>
+        </section>
+      </div>
 
-          <ul className="flex flex-col gap-2 text-xs text-[#6E655F] leading-relaxed">
-            <li className="flex items-start gap-2">
-              <TrendingUp className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
-              <span>
-                <strong className="text-[#171412]">Ventas:</strong> Totales filtrados por Hoy, 7 días, Mes y por medio de pago (Efectivo, Transferencia, QR, Posnet, Cta. Cte.). Podés reimprimir, enviar por WhatsApp, editar o anular tickets restaurando stock.
-              </span>
-            </li>
-            <li className="flex items-start gap-2">
-              <BookOpen className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
-              <span>
-                <strong className="text-[#171412]">Catálogo Público:</strong> Publicá tus artículos en un enlace corto para que tus clientes armen su pedido desde el celular y te llegue directo a WhatsApp y notificaciones.
-              </span>
-            </li>
-            <li className="flex items-start gap-2">
-              <FileText className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
-              <span>
-                <strong className="text-[#171412]">Exportar:</strong> Descargá el inventario completo o un listado específico en Excel/CSV o PDF profesional listo para imprimir o compartir.
-              </span>
-            </li>
-          </ul>
+      {/* SECTION 7 & 8: PROMOS Y RESPALDO */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <section
+          id="guia-promos"
+          className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3.5 shadow-2xs"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-[#F2EEE8] pb-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center shrink-0">
+                <Sparkles className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="font-editorial text-xl font-bold text-[#171412]">
+                  7. Promociones y Combos
+                </h2>
+                <p className="text-xs text-[#6E655F]">
+                  Descuentos por cantidad y combos armados.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate("promotions")}
+              className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#7A1C2E]"
+            >
+              Promos →
+            </button>
+          </div>
+          <p className="text-xs text-[#6E655F] leading-relaxed">
+            Crea ofertas especiales como 2x1, 3 por 2 o combos de vino + picada. El sistema los detecta y aplica automáticamente cuando vendes en la Caja POS o en el Catálogo Web.
+          </p>
+        </section>
+
+        <section
+          id="guia-respaldo"
+          className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3.5 shadow-2xs"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-[#F2EEE8] pb-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center shrink-0">
+                <Download className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="font-editorial text-xl font-bold text-[#171412]">
+                  8. Respaldo, Exportación y Ajustes
+                </h2>
+                <p className="text-xs text-[#6E655F]">
+                  Sincronización en la nube y reportes en Excel/PDF.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate("export")}
+              className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#171412]"
+            >
+              Exportar →
+            </button>
+          </div>
+          <p className="text-xs text-[#6E655F] leading-relaxed">
+            Tus datos están seguros con guardado automático en la nube. Puedes exportar inventarios y reportes completos en formato Excel (CSV) o PDF para imprimir o compartir en segundos.
+          </p>
         </section>
       </div>
     </div>

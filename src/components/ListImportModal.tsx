@@ -1,9 +1,12 @@
 import { useRef, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
   Clock,
+  FileSpreadsheet,
   FileText,
+  Globe,
   Image as ImageIcon,
   RefreshCw,
   Upload,
@@ -11,27 +14,58 @@ import {
   X,
 } from "lucide-react";
 import type { ListImportItem } from "../types/wine";
+import {
+  computeEffectiveImportPrices,
+  type ListImportDuplicateMode,
+  type ListImportPriceMode,
+} from "../hooks/useListImport";
 import { formatARS } from "../lib/storage";
 
 interface ListImportStats {
   total: number;
+  selected: number;
+  duplicates: number;
+  selectedDuplicates: number;
+  croppedPhotos: number;
   pending: number;
   processing: number;
   done: number;
   error: number;
+  skipped: number;
   isRunning: boolean;
 }
 
 interface ListImportModalProps {
-  phase: "idle" | "extracting" | "importing" | "completed" | "error";
+  phase: "idle" | "extracting" | "review" | "importing" | "completed" | "error";
   fileName: string;
+  extractProgress?: string | null;
   errorMessage: string | null;
   items: ListImportItem[];
   stats: ListImportStats;
+  importWithPrices: boolean;
+  onChangeImportWithPrices: (val: boolean) => void;
+  priceImportMode: ListImportPriceMode;
+  onChangePriceImportMode: (mode: ListImportPriceMode) => void;
+  retailMarginPct: number;
+  onChangeRetailMarginPct: (pct: number) => void;
+  searchMissingImages: boolean;
+  onChangeSearchMissingImages: (val: boolean) => void;
+  enrichMissingPrices: boolean;
+  onChangeEnrichMissingPrices: (val: boolean) => void;
+  replaceExistingImages: boolean;
+  onChangeReplaceExistingImages: (val: boolean) => void;
+  duplicateMode: ListImportDuplicateMode;
+  onChangeDuplicateMode: (mode: ListImportDuplicateMode) => void;
   onStartFile: (
     file: File,
     options: { searchMissingImages: boolean; enrichMissingPrices: boolean }
   ) => void;
+  onToggleSelect: (id: string) => void;
+  onSelectNonDuplicates: () => void;
+  onSelectDuplicatesForUpdate: () => void;
+  onSelectAll: () => void;
+  onDeselectAll: () => void;
+  onConfirmSelected: () => void;
   onCancelImport: () => void;
   onReset: () => void;
   onClose: () => void;
@@ -41,18 +75,37 @@ interface ListImportModalProps {
 export default function ListImportModal({
   phase,
   fileName,
+  extractProgress,
   errorMessage,
   items,
   stats,
+  importWithPrices,
+  onChangeImportWithPrices,
+  priceImportMode,
+  onChangePriceImportMode,
+  retailMarginPct,
+  onChangeRetailMarginPct,
+  searchMissingImages,
+  onChangeSearchMissingImages,
+  enrichMissingPrices,
+  onChangeEnrichMissingPrices,
+  replaceExistingImages,
+  onChangeReplaceExistingImages,
+  duplicateMode,
+  onChangeDuplicateMode,
   onStartFile,
+  onToggleSelect,
+  onSelectNonDuplicates,
+  onSelectDuplicatesForUpdate,
+  onSelectAll,
+  onDeselectAll,
+  onConfirmSelected,
   onCancelImport,
   onReset,
   onClose,
   onGoToInventory,
 }: ListImportModalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [searchMissingImages, setSearchMissingImages] = useState(true);
-  const [enrichMissingPrices, setEnrichMissingPrices] = useState(true);
   const [isDragging, setIsDragging] = useState(false);
 
   const handleSelectedFile = (file: File | undefined | null) => {
@@ -60,25 +113,28 @@ export default function ListImportModal({
     onStartFile(file, { searchMissingImages, enrichMissingPrices });
   };
 
+  const progressTotal = Math.max(1, stats.selected || stats.total);
   const progressPct =
-    stats.total > 0 ? Math.round(((stats.done + stats.error) / stats.total) * 100) : 0;
+    stats.total > 0
+      ? Math.min(100, Math.round(((stats.done + stats.error) / progressTotal) * 100))
+      : 0;
 
   return (
     <div
       className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Importar lista desde PDF o imagen"
+      aria-label="Importar lista desde PDF, Excel o imagen"
     >
-      <div className="bg-[#FAF8F5] w-full sm:max-w-2xl max-h-[92vh] rounded-t-3xl sm:rounded-2xl border border-[#E6DFD5] flex flex-col overflow-hidden shadow-2xl">
+      <div className="bg-[#FAF8F5] w-full sm:max-w-3xl max-h-[92vh] rounded-t-3xl sm:rounded-2xl border border-[#E6DFD5] flex flex-col overflow-hidden shadow-2xl">
         {/* Header */}
         <div className="px-5 py-4 bg-white border-b border-[#E6DFD5] flex items-center justify-between gap-4 shrink-0">
           <div className="min-w-0">
             <h2 className="text-lg sm:text-xl font-semibold text-[#171412] truncate">
-              Importar lista de vinos y destilados
+              Importar lista de productos
             </h2>
             <p className="text-xs text-[#6E655F] truncate">
-              Subí un PDF o imagen; el sistema extrae cada producto y busca su foto si falta.
+              Subí un PDF, planilla Excel (.xlsx/.xls/.csv) o imagen; revisá y elegí qué productos cargar.
             </p>
           </div>
           <button
@@ -96,7 +152,7 @@ export default function ListImportModal({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".pdf,application/pdf,image/*"
+            accept=".pdf,application/pdf,image/*,.xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv"
             onChange={(e) => {
               handleSelectedFile(e.target.files?.[0]);
               if (fileInputRef.current) fileInputRef.current.value = "";
@@ -123,16 +179,17 @@ export default function ListImportModal({
                     : "border-[#D6CDC1] bg-white"
                 }`}
               >
-                <div className="flex items-center gap-2 text-[#7A1C2E]">
+                <div className="flex items-center gap-3 text-[#7A1C2E]">
+                  <FileSpreadsheet className="w-7 h-7" />
                   <FileText className="w-7 h-7" />
                   <ImageIcon className="w-7 h-7" />
                 </div>
                 <div className="flex flex-col gap-1">
                   <p className="text-sm font-semibold text-[#171412]">
-                    Elegí un archivo PDF o imagen de tu lista
+                    Elegí un archivo Excel, PDF o Imagen de tu lista
                   </p>
                   <p className="text-xs text-[#6E655F] max-w-md">
-                    Catálogos, cartas de restaurante, listas de precios de distribuidoras o capturas de pantalla con vinos y destilados.
+                    Listas de distribuidoras (.xlsx, .xls, .csv), catálogos en PDF o capturas de pantalla. Antes de guardar vas a poder marcar qué productos importar y si incluir precios.
                   </p>
                 </div>
 
@@ -142,32 +199,32 @@ export default function ListImportModal({
                   className="mt-1 min-h-[44px] px-5 rounded-xl bg-[#7A1C2E] text-white text-sm font-medium hover:bg-[#9E2A3F] transition-colors inline-flex items-center gap-2 whitespace-nowrap"
                 >
                   <Upload className="w-4 h-4" />
-                  <span>Seleccionar PDF o Imagen</span>
+                  <span>Seleccionar Excel, PDF o Imagen</span>
                 </button>
               </div>
 
               <div className="bg-white border border-[#E6DFD5] rounded-xl p-4 flex flex-col gap-2.5">
-                <label className="flex items-center gap-2.5 text-xs text-[#171412] cursor-pointer min-h-[36px]">
+                <label className="flex items-center gap-2.5 text-xs text-[#171412] cursor-pointer min-h-[34px]">
                   <input
                     type="checkbox"
                     checked={searchMissingImages}
-                    onChange={(e) => setSearchMissingImages(e.target.checked)}
+                    onChange={(e) => onChangeSearchMissingImages(e.target.checked)}
                     className="w-4 h-4 accent-[#7A1C2E]"
                   />
                   <span>
-                    Buscar y agregar foto de botella automáticamente cuando el archivo no tenga imagen
+                    Buscar foto de botella automáticamente si falta en la Base Global o el archivo
                   </span>
                 </label>
 
-                <label className="flex items-center gap-2.5 text-xs text-[#171412] cursor-pointer min-h-[36px]">
+                <label className="flex items-center gap-2.5 text-xs text-[#171412] cursor-pointer min-h-[34px]">
                   <input
                     type="checkbox"
                     checked={enrichMissingPrices}
-                    onChange={(e) => setEnrichMissingPrices(e.target.checked)}
+                    onChange={(e) => onChangeEnrichMissingPrices(e.target.checked)}
                     className="w-4 h-4 accent-[#7A1C2E]"
                   />
                   <span>
-                    Consultar precio en vinotecas online para los vinos sin precio en el archivo
+                    Consultar precio en vinotecas online para artículos sin precio (cuando importes con precios)
                   </span>
                 </label>
               </div>
@@ -189,10 +246,401 @@ export default function ListImportModal({
                   Leyendo {fileName || "archivo"}...
                 </p>
                 <p className="text-xs text-[#6E655F]">
-                  Extrayendo uno por uno los vinos y destilados de la lista.
+                  {extractProgress ||
+                    "Extrayendo productos, precios y fotos del archivo."}
                 </p>
               </div>
             </div>
+          )}
+
+          {phase === "review" && items.length > 0 && (
+            <>
+              <div className="bg-white border border-[#E6DFD5] rounded-xl p-4 flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-semibold text-[#171412] truncate">
+                      {fileName || "Lista extraída"}
+                    </p>
+                    <p className="text-xs text-[#6E655F] tabular-nums">
+                      {stats.total} detectado{stats.total === 1 ? "" : "s"} ·{" "}
+                      <span className="font-semibold text-[#1E6B43]">
+                        {stats.selected} seleccionado{stats.selected === 1 ? "" : "s"}
+                      </span>
+                      {stats.croppedPhotos > 0 && (
+                        <>
+                          {" "}
+                          ·{" "}
+                          <span className="font-semibold text-[#7A1C2E]">
+                            {stats.croppedPhotos} con foto del archivo
+                          </span>
+                        </>
+                      )}
+                      {stats.duplicates > 0 && (
+                        <>
+                          {" "}
+                          ·{" "}
+                          <span className="font-semibold text-[#92400E]">
+                            {stats.duplicates} ya en tu inventario
+                          </span>
+                        </>
+                      )}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {stats.duplicates > 0 && (
+                      <button
+                        type="button"
+                        onClick={onSelectNonDuplicates}
+                        className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-[11px] font-medium text-[#171412] hover:bg-[#F2EEE8]"
+                      >
+                        Solo nuevos ({stats.total - stats.duplicates})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onSelectAll}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[11px] font-medium text-[#171412] hover:bg-[#FAF8F5]"
+                    >
+                      Todos
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onDeselectAll}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[11px] font-medium text-[#6E655F] hover:text-[#171412]"
+                    >
+                      Ninguno
+                    </button>
+                  </div>
+                </div>
+
+                {/* Price mode toggle */}
+                <div className="pt-2 border-t border-[#F2EEE8] flex flex-col gap-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="inline-flex rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-1">
+                      <button
+                        type="button"
+                        onClick={() => onChangeImportWithPrices(true)}
+                        className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold transition-colors ${
+                          importWithPrices
+                            ? "bg-[#7A1C2E] text-white"
+                            : "text-[#6E655F] hover:text-[#171412]"
+                        }`}
+                      >
+                        Importar con precios
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onChangeImportWithPrices(false)}
+                        className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold transition-colors ${
+                          !importWithPrices
+                            ? "bg-[#171412] text-white"
+                            : "text-[#6E655F] hover:text-[#171412]"
+                        }`}
+                      >
+                        Solo datos del producto (sin precios)
+                      </button>
+                    </div>
+
+                    <label className="flex items-center gap-2 text-xs text-[#171412] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={searchMissingImages}
+                        onChange={(e) => onChangeSearchMissingImages(e.target.checked)}
+                        className="w-4 h-4 accent-[#7A1C2E]"
+                      />
+                      <span>Buscar fotos faltantes</span>
+                    </label>
+                  </div>
+
+                  {importWithPrices && (
+                    <div className="flex flex-wrap items-center gap-1.5 bg-[#FAF8F5] border border-[#E6DFD5] rounded-xl px-3 py-2">
+                      <span className="text-[11px] font-medium text-[#6E655F] mr-1">
+                        Precios del archivo:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onChangePriceImportMode("as_extracted")}
+                        className={`min-h-[28px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          priceImportMode === "as_extracted"
+                            ? "bg-[#171412] text-white border-[#171412]"
+                            : "bg-white text-[#171412] border-[#D6CDC1] hover:bg-[#F2EEE8]"
+                        }`}
+                      >
+                        Como Costo / Lista
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onChangePriceImportMode("cost_plus_margin")}
+                        className={`min-h-[28px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          priceImportMode === "cost_plus_margin"
+                            ? "bg-[#7A1C2E] text-white border-[#7A1C2E]"
+                            : "bg-white text-[#171412] border-[#D6CDC1] hover:bg-[#F2EEE8]"
+                        }`}
+                      >
+                        Costo + Margen %
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onChangePriceImportMode("as_retail")}
+                        className={`min-h-[28px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                          priceImportMode === "as_retail"
+                            ? "bg-[#1E6B43] text-white border-[#1E6B43]"
+                            : "bg-white text-[#171412] border-[#D6CDC1] hover:bg-[#F2EEE8]"
+                        }`}
+                      >
+                        Como Precio de Venta
+                      </button>
+
+                      {priceImportMode === "cost_plus_margin" && (
+                        <div className="inline-flex items-center gap-1 ml-1">
+                          <span className="text-[11px] text-[#6E655F]">Margen:</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={500}
+                            step={5}
+                            value={retailMarginPct}
+                            onChange={(e) => {
+                              const parsed = Number(e.target.value);
+                              onChangeRetailMarginPct(
+                                Number.isFinite(parsed) && parsed >= 0 ? Math.min(500, parsed) : 0
+                              );
+                            }}
+                            aria-label="Margen minorista en porcentaje"
+                            className="w-14 h-7 px-1.5 rounded-lg border border-[#D6CDC1] bg-white text-xs font-mono font-semibold text-center text-[#171412] tabular-nums"
+                          />
+                          <span className="text-[11px] font-mono text-[#6E655F]">%</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {stats.duplicates > 0 && (
+                <div
+                  role="alert"
+                  className={`rounded-xl border p-3.5 flex flex-col gap-2.5 ${
+                    stats.duplicates === stats.total
+                      ? "bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]"
+                      : "bg-[#FFFBEB] border-[#FCD34D] text-[#92400E]"
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+                    <div className="min-w-0 flex-1 text-xs leading-relaxed">
+                      <p className="font-semibold text-sm">
+                        {stats.duplicates === stats.total
+                          ? "¡Atención! Todos estos productos ya fueron cargados anteriormente"
+                          : `¡Alerta de duplicados! ${stats.duplicates} de ${stats.total} producto(s) ya existen en tu inventario`}
+                      </p>
+                      <p className="mt-0.5 opacity-90">
+                        Los productos repetidos se desmarcaron automáticamente para evitar cargas duplicadas. Si subiste una lista actualizada, podés actualizarles el costo y precio sugerido sin duplicar el artículo.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pl-7">
+                    {stats.selectedDuplicates === 0 ? (
+                      <button
+                        type="button"
+                        onClick={onSelectDuplicatesForUpdate}
+                        className="min-h-[34px] px-3 rounded-lg bg-white border border-current/25 text-xs font-semibold hover:bg-white/80"
+                      >
+                        Actualizar costo/precio en existentes ({stats.duplicates})
+                      </button>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-semibold">
+                          Con los {stats.selectedDuplicates} ya existente(s):
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onChangeDuplicateMode("update_existing")}
+                          className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                            duplicateMode === "update_existing"
+                              ? "bg-[#171412] text-white border-[#171412]"
+                              : "bg-white text-[#171412] border-[#D6CDC1]"
+                          }`}
+                        >
+                          Actualizar existente (sin duplicar)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onChangeDuplicateMode("create_new")}
+                          className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                            duplicateMode === "create_new"
+                              ? "bg-[#B91C1C] text-white border-[#B91C1C]"
+                              : "bg-white text-[#171412] border-[#D6CDC1]"
+                          }`}
+                        >
+                          Crear copia nueva igual
+                        </button>
+                      </div>
+                    )}
+                    {stats.selectedDuplicates > 0 &&
+                      duplicateMode === "update_existing" &&
+                      stats.croppedPhotos > 0 && (
+                        <label className="flex items-center gap-2 text-[11px] font-medium cursor-pointer w-full mt-1">
+                          <input
+                            type="checkbox"
+                            checked={replaceExistingImages}
+                            onChange={(e) => onChangeReplaceExistingImages(e.target.checked)}
+                            className="w-3.5 h-3.5 accent-[#7A1C2E]"
+                          />
+                          <span>
+                            Reemplazar también fotos existentes con las extraídas del archivo
+                          </span>
+                        </label>
+                      )}
+                  </div>
+                </div>
+              )}
+
+              <div className="bg-white border border-[#E6DFD5] rounded-xl divide-y divide-[#F2EEE8] max-h-[46vh] overflow-y-auto">
+                {items.map((item, idx) => {
+                  const thumb =
+                    item.croppedImageDataUrl ||
+                    item.globalImageDataUrl ||
+                    item.globalImageUrl;
+                  const ext = item.extracted;
+                  const effective = computeEffectiveImportPrices(
+                    ext,
+                    importWithPrices,
+                    priceImportMode,
+                    retailMarginPct
+                  );
+
+                  return (
+                    <label
+                      key={item.id}
+                      className={`p-3 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
+                        item.selected ? "bg-white hover:bg-[#FAF8F5]" : "bg-[#FAF8F5]/70 opacity-75"
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <input
+                          type="checkbox"
+                          checked={item.selected}
+                          onChange={() => onToggleSelect(item.id)}
+                          className="w-4 h-4 accent-[#7A1C2E] shrink-0"
+                        />
+
+                        <div className="w-10 h-12 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] overflow-hidden flex items-center justify-center shrink-0">
+                          {thumb ? (
+                            <img
+                              src={thumb}
+                              alt={ext.nombre}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-contain"
+                            />
+                          ) : (
+                            <Wine className="w-4 h-4 text-[#C8B9AA]" />
+                          )}
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="text-xs sm:text-sm font-semibold text-[#171412] truncate">
+                              <span className="font-mono tabular-nums text-[#6E655F] mr-1.5">
+                                #{idx + 1}
+                              </span>
+                              {ext.nombre}
+                            </p>
+                            {item.isDuplicateInInventory && (
+                              <span
+                                title={
+                                  item.duplicateWineName
+                                    ? `Coincide con: ${item.duplicateWineName}`
+                                    : undefined
+                                }
+                                className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] text-[10px] font-semibold"
+                              >
+                                {item.isDuplicateInBatch
+                                  ? "Repetido en archivo"
+                                  : item.duplicateWineName
+                                    ? `Ya cargado: ${item.duplicateWineName}`
+                                    : "Ya en inventario"}
+                              </span>
+                            )}
+                            {item.globalMatchId && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#ECFDF5] text-[#1E6B43] text-[10px] font-semibold">
+                                <Globe className="w-2.5 h-2.5" />
+                                Base Global
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[#6E655F] truncate">
+                            {[
+                              ext.bodega,
+                              ext.varietal,
+                              ext.tipo,
+                              ext.cosecha,
+                              ext.volumen,
+                              ext.unidadesPorCaja ? `Caja x${ext.unidadesPorCaja}` : "",
+                              ext.codigoBarra ? `EAN ${ext.codigoBarra}` : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="text-right shrink-0">
+                        {importWithPrices ? (
+                          <div className="flex flex-col items-end gap-0.5">
+                            {effective.retailPrice !== null ? (
+                              <>
+                                <p className="text-xs font-mono font-semibold tabular-nums text-[#171412]">
+                                  {effective.isSuggestedOnly
+                                    ? "Sug. "
+                                    : effective.isCalculatedFromCost
+                                      ? `PVP (+${retailMarginPct}%) `
+                                      : ""}
+                                  {formatARS(effective.retailPrice)}
+                                </p>
+                                {effective.costo != null && (
+                                  <p className="text-[10px] font-mono tabular-nums text-[#6E655F]">
+                                    Costo {formatARS(effective.costo)}
+                                  </p>
+                                )}
+                              </>
+                            ) : effective.costo !== null ? (
+                              <p className="text-xs font-mono font-semibold tabular-nums text-[#171412]">
+                                Costo {formatARS(effective.costo)}
+                              </p>
+                            ) : (
+                              <p className="text-xs font-mono font-medium text-[#6E655F]">
+                                Sin precio
+                              </p>
+                            )}
+                            {effective.costoCaja != null && (
+                              <p className="text-[10px] font-mono tabular-nums text-[#6E655F]">
+                                {ext.unidadesPorCaja ? `Pack x${ext.unidadesPorCaja}` : "Caja"}{" "}
+                                {formatARS(effective.costoCaja)}
+                              </p>
+                            )}
+                            {!effective.isSuggestedOnly && effective.suggestedPrice != null && (
+                              <p className="text-[10px] font-mono tabular-nums text-[#7A1C2E]">
+                                Sug. {formatARS(effective.suggestedPrice)}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <p className="text-[11px] font-medium text-[#6E655F]">
+                            Sin precio
+                          </p>
+                        )}
+                        <p className="text-[10px] font-mono tabular-nums text-[#6E655F] mt-0.5">
+                          Stock x{ext.cantidad}
+                        </p>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            </>
           )}
 
           {(phase === "importing" || phase === "completed") && items.length > 0 && (
@@ -205,10 +653,12 @@ export default function ListImportModal({
                     </p>
                     <p className="text-xs text-[#6E655F] tabular-nums">
                       {phase === "importing"
-                        ? `Cargando ${Math.min(stats.total, stats.done + stats.error + stats.processing)} de ${stats.total} productos por separado...`
-                        : `${stats.done} de ${stats.total} producto${
-                            stats.total === 1 ? "" : "s"
-                          } agregado${stats.done === 1 ? "" : "s"} al listado`}
+                        ? `Cargando ${Math.min(progressTotal, stats.done + stats.error + stats.processing)} de ${progressTotal} seleccionados...`
+                        : `${stats.done} de ${progressTotal} producto${
+                            progressTotal === 1 ? "" : "s"
+                          } agregado${stats.done === 1 ? "" : "s"} al inventario${
+                            stats.skipped > 0 ? ` (${stats.skipped} omitidos)` : ""
+                          }`}
                     </p>
                   </div>
                   <span className="text-xs font-mono font-semibold tabular-nums text-[#7A1C2E]">
@@ -226,13 +676,24 @@ export default function ListImportModal({
 
               <div className="bg-white border border-[#E6DFD5] rounded-xl divide-y divide-[#F2EEE8] max-h-[46vh] overflow-y-auto">
                 {items.map((item, idx) => {
-                  const thumb = item.croppedImageDataUrl || item.foundImageDataUrl;
+                  const thumb =
+                    item.croppedImageDataUrl ||
+                    item.foundImageDataUrl ||
+                    item.globalImageDataUrl;
                   const ext = item.extracted;
+                  const effective = computeEffectiveImportPrices(
+                    ext,
+                    importWithPrices,
+                    priceImportMode,
+                    retailMarginPct
+                  );
 
                   return (
                     <div
                       key={item.id}
-                      className="p-3 flex items-center justify-between gap-3"
+                      className={`p-3 flex items-center justify-between gap-3 ${
+                        item.status === "skipped" ? "opacity-55" : ""
+                      }`}
                     >
                       <div className="flex items-center gap-3 min-w-0 flex-1">
                         <div className="w-11 h-14 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] overflow-hidden flex items-center justify-center shrink-0">
@@ -282,16 +743,47 @@ export default function ListImportModal({
                                 ? item.statusDetail || "Cargando producto..."
                                 : item.status === "done"
                                   ? item.statusDetail || "Agregado"
-                                  : item.statusDetail || "No se pudo agregar"}
+                                  : item.status === "skipped"
+                                    ? "Omitido"
+                                    : item.statusDetail || "No se pudo agregar"}
                           </p>
                         </div>
                       </div>
 
                       <div className="flex items-center gap-2.5 shrink-0">
                         <div className="text-right">
-                          <p className="text-xs font-mono font-semibold tabular-nums text-[#171412]">
-                            {formatARS(ext.precio)}
-                          </p>
+                          {!importWithPrices ? (
+                            <p className="text-xs font-mono font-semibold tabular-nums text-[#6E655F]">
+                              Sin $
+                            </p>
+                          ) : effective.retailPrice !== null ? (
+                            <>
+                              <p className="text-xs font-mono font-semibold tabular-nums text-[#171412]">
+                                {formatARS(effective.retailPrice)}
+                              </p>
+                              {effective.costo != null && (
+                                <p className="text-[10px] font-mono tabular-nums text-[#6E655F]">
+                                  Costo {formatARS(effective.costo)}
+                                </p>
+                              )}
+                            </>
+                          ) : effective.costo !== null ? (
+                            <>
+                              <p className="text-xs font-mono font-semibold tabular-nums text-[#171412]">
+                                Costo {formatARS(effective.costo)}
+                              </p>
+                              {effective.costoCaja != null && (
+                                <p className="text-[10px] font-mono tabular-nums text-[#6E655F]">
+                                  {ext.unidadesPorCaja ? `Pack x${ext.unidadesPorCaja}` : "Caja"}{" "}
+                                  {formatARS(effective.costoCaja)}
+                                </p>
+                              )}
+                            </>
+                          ) : (
+                            <p className="text-xs font-mono font-semibold tabular-nums text-[#6E655F]">
+                              Sin precio
+                            </p>
+                          )}
                           <p className="text-[11px] font-mono tabular-nums text-[#6E655F]">
                             x{ext.cantidad}
                           </p>
@@ -323,7 +815,29 @@ export default function ListImportModal({
 
         {/* Footer */}
         <div className="px-5 py-3.5 bg-white border-t border-[#E6DFD5] flex flex-wrap items-center justify-between gap-2 shrink-0">
-          {phase === "importing" ? (
+          {phase === "review" ? (
+            <>
+              <button
+                type="button"
+                onClick={onReset}
+                className="min-h-[44px] px-4 rounded-xl border border-[#E6DFD5] bg-white text-xs font-medium text-[#171412] hover:bg-[#F2EEE8] whitespace-nowrap"
+              >
+                Elegir otro archivo
+              </button>
+              <button
+                type="button"
+                disabled={stats.selected === 0}
+                onClick={onConfirmSelected}
+                className="min-h-[44px] px-5 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] disabled:opacity-45 whitespace-nowrap"
+              >
+                {stats.selectedDuplicates > 0 && duplicateMode === "update_existing"
+                  ? stats.selected === stats.selectedDuplicates
+                    ? `Actualizar existentes (${stats.selected})`
+                    : `Importar y actualizar (${stats.selected})`
+                  : `Importar seleccionados (${stats.selected})`}
+              </button>
+            </>
+          ) : phase === "importing" ? (
             <>
               <button
                 type="button"

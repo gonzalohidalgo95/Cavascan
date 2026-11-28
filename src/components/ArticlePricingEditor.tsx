@@ -1,5 +1,6 @@
-import { Calculator, DollarSign, Percent, Tag } from "lucide-react";
+import { Calculator, DollarSign, Percent, Sparkles, Tag } from "lucide-react";
 import {
+  computeCostFromPriceAndMarkup,
   computePriceFromCostAndMarkup,
   type PriceMarkupMode,
 } from "../types/wine";
@@ -13,6 +14,7 @@ export interface ArticlePricingValues {
   wholesaleMarkupMode: PriceMarkupMode;
   wholesaleMarkupValue: number | null;
   precioMayorista: number | null;
+  precioSugeridoBodega?: number | null;
 }
 
 interface ArticlePricingEditorProps {
@@ -110,6 +112,71 @@ export default function ArticlePricingEditor({
     });
   };
 
+  const handleDirectRetailPriceChange = (raw: string) => {
+    const nextPrice = parseNumericInput(raw, false);
+    if (nextPrice === null) {
+      onChange({
+        ...value,
+        precio: null,
+      });
+      return;
+    }
+
+    // Cost remains untouched. Recalculate margin based on fixed cost if present.
+    let nextMarkupVal = value.markupValue;
+    if (value.costo !== null && value.costo > 0) {
+      if (value.markupMode === "percent") {
+        nextMarkupVal = Math.round(((nextPrice - value.costo) / value.costo) * 1000) / 10;
+      } else {
+        nextMarkupVal = Math.max(0, Math.round(nextPrice - value.costo));
+      }
+    }
+    onChange({
+      ...value,
+      precio: nextPrice,
+      markupValue: nextMarkupVal,
+    });
+  };
+
+  const handleDirectWholesalePriceChange = (raw: string) => {
+    const nextPrice = parseNumericInput(raw, false);
+    if (nextPrice === null) {
+      onChange({
+        ...value,
+        precioMayorista: null,
+      });
+      return;
+    }
+
+    // Cost remains untouched. Recalculate wholesale margin based on fixed cost if present.
+    let nextMarkupVal = value.wholesaleMarkupValue;
+    if (value.costo !== null && value.costo > 0) {
+      nextMarkupVal =
+        value.wholesaleMarkupMode === "percent"
+          ? Math.round(((nextPrice - value.costo) / value.costo) * 1000) / 10
+          : Math.max(0, Math.round(nextPrice - value.costo));
+    }
+    onChange({
+      ...value,
+      precioMayorista: nextPrice,
+      wholesaleMarkupValue: nextMarkupVal,
+    });
+  };
+
+  const handleSuggestedPriceChange = (raw: string) => {
+    onChange({
+      ...value,
+      precioSugeridoBodega: parseNumericInput(raw, false),
+    });
+  };
+
+  const applySuggestedToRetail = () => {
+    if (value.precioSugeridoBodega === null || value.precioSugeridoBodega === undefined) {
+      return;
+    }
+    handleDirectRetailPriceChange(String(value.precioSugeridoBodega));
+  };
+
   const retailMargin = getEffectiveMarginInfo(value.costo, value.precio);
   const wholesaleMargin = getEffectiveMarginInfo(
     value.costo,
@@ -124,37 +191,76 @@ export default function ArticlePricingEditor({
           <span>{title}</span>
         </span>
         <span className="text-[11px] text-[#6E655F]">
-          Elegí % o monto fijo sobre costo, o editá el precio final directo
+          Cálculo bidireccional: cargá Costo o Precio Minorista según el margen elegido
         </span>
       </div>
 
-      {/* Cost Input */}
-      <div className="rounded-lg border border-[#E6DFD5] bg-white p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-        <div className="min-w-0">
-          <label
-            htmlFor="article-cost-input"
-            className="text-xs font-semibold text-[#171412] block"
-          >
-            Precio de costo ($ ARS)
-          </label>
-          <p className="text-[11px] text-[#6E655F]">
-            Base para calcular automáticamente el precio minorista y mayorista.
-          </p>
+      {/* Cost Input + Optional Suggested Winery Price */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <div className="rounded-lg border border-[#E6DFD5] bg-white p-3 flex flex-col gap-2">
+          <div className="min-w-0">
+            <label
+              htmlFor="article-cost-input"
+              className="text-xs font-semibold text-[#171412] block"
+            >
+              Precio de costo ($ ARS)
+            </label>
+            <p className="text-[11px] text-[#6E655F]">
+              Calcula Minorista y Mayorista, o se deduce al editar Venta Minorista.
+            </p>
+          </div>
+          <div className="relative">
+            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-mono font-semibold text-[#6E655F]">
+              $
+            </span>
+            <input
+              id="article-cost-input"
+              type="number"
+              min={0}
+              step="any"
+              value={value.costo ?? ""}
+              onChange={(e) => handleCostChange(e.target.value)}
+              placeholder="Ej. 10000"
+              className="w-full min-h-[40px] pl-7 pr-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-right font-mono tabular-nums text-sm font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+            />
+          </div>
         </div>
-        <div className="relative w-full sm:w-44 shrink-0">
-          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-mono font-semibold text-[#6E655F]">
-            $
-          </span>
-          <input
-            id="article-cost-input"
-            type="number"
-            min={0}
-            step="any"
-            value={value.costo ?? ""}
-            onChange={(e) => handleCostChange(e.target.value)}
-            placeholder="Ej. 10000"
-            className="w-full min-h-[40px] pl-7 pr-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-right font-mono tabular-nums text-sm font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
-          />
+
+        <div className="rounded-lg border border-[#E6DFD5] bg-white p-3 flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="article-suggested-price-input"
+              className="text-xs font-semibold text-[#171412] block"
+            >
+              Precio sugerido por bodega (opcional)
+            </label>
+            {value.precioSugeridoBodega !== null &&
+              value.precioSugeridoBodega !== undefined && (
+                <button
+                  type="button"
+                  onClick={applySuggestedToRetail}
+                  className="text-[11px] font-semibold text-[#7A1C2E] hover:underline inline-flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>Usar en Minorista</span>
+                </button>
+              )}
+          </div>
+          <div className="relative">
+            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-mono font-semibold text-[#6E655F]">
+              $
+            </span>
+            <input
+              id="article-suggested-price-input"
+              type="number"
+              min={0}
+              step={1}
+              value={value.precioSugeridoBodega ?? ""}
+              onChange={(e) => handleSuggestedPriceChange(e.target.value)}
+              placeholder="Referencia lista PDF / bodega"
+              className="w-full min-h-[40px] pl-7 pr-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-right font-mono tabular-nums text-sm font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+            />
+          </div>
         </div>
       </div>
 
@@ -257,13 +363,7 @@ export default function ArticlePricingEditor({
                 min={0}
                 step={1}
                 value={value.precio ?? ""}
-                onChange={(e) =>
-                  onChange({
-                    ...value,
-                    precio: parseNumericInput(e.target.value, false),
-                    markupValue: null,
-                  })
-                }
+                onChange={(e) => handleDirectRetailPriceChange(e.target.value)}
                 placeholder="Ej. 18500"
                 className="w-full min-h-[38px] px-2.5 rounded-lg border border-[#7A1C2E]/40 bg-white text-right font-mono tabular-nums text-sm font-bold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
               />
@@ -394,13 +494,7 @@ export default function ArticlePricingEditor({
                 min={0}
                 step={1}
                 value={value.precioMayorista ?? ""}
-                onChange={(e) =>
-                  onChange({
-                    ...value,
-                    precioMayorista: parseNumericInput(e.target.value, false),
-                    wholesaleMarkupValue: null,
-                  })
-                }
+                onChange={(e) => handleDirectWholesalePriceChange(e.target.value)}
                 placeholder="Opcional"
                 className="w-full min-h-[38px] px-2.5 rounded-lg border border-[#1E6B43]/40 bg-white text-right font-mono tabular-nums text-sm font-bold text-[#171412] focus:outline-none focus:border-[#1E6B43]"
               />

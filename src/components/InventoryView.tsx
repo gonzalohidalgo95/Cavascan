@@ -45,6 +45,11 @@ import {
   type WineItem,
 } from "../types/wine";
 import type { Supplier } from "../types/erp";
+import type { PromotionRule } from "../types/promotions";
+import {
+  formatPromoRuleShortLabel,
+  getPromotionsAffectingWine,
+} from "../lib/promotionsEngine";
 import {
   DEFAULT_PUBLIC_CATALOG_ID,
   PUBLIC_STORE_NAME,
@@ -130,6 +135,7 @@ interface InventoryViewProps {
   onSelectWine: (wine: WineItem, options?: { openImagePicker?: boolean }) => void;
   onGoToScanner: () => void;
   onOpenListImport?: () => void;
+  onOpenGlobalCatalog?: () => void;
   listImportStatus?: {
     isRunning: boolean;
     done: number;
@@ -137,6 +143,7 @@ interface InventoryViewProps {
     fileName: string;
   };
   readOnlyEmployee?: boolean;
+  promotions?: PromotionRule[];
 }
 
 
@@ -361,8 +368,10 @@ export default function InventoryView({
   onSelectWine,
   onGoToScanner,
   onOpenListImport,
+  onOpenGlobalCatalog,
   listImportStatus,
   readOnlyEmployee = false,
+  promotions = [],
 }: InventoryViewProps) {
   const [search, setSearch] = useState("");
   const [wineryFilter, setWineryFilter] = useState<string>("all");
@@ -421,7 +430,7 @@ export default function InventoryView({
     const fallbackFullUrl = shareOrigin
       ? `${shareOrigin}${catalogPublicPath}`
       : catalogPublicPath;
-    const url = publishedCatalog?.shortUrl?.trim() || fallbackFullUrl;
+    const url = fallbackFullUrl;
     try {
       await navigator.clipboard.writeText(url);
       setCatalogLinkCopied(true);
@@ -535,7 +544,10 @@ export default function InventoryView({
     ).size;
     const missingPrices = scopedWines.filter((w) => w.precio === null).length;
     const outOfStockCount = scopedWines.filter(
-      (w) => Boolean(w.outOfStock) || Boolean(w.variants?.some((v) => v.outOfStock))
+      (w) =>
+        Boolean(w.outOfStock) ||
+        w.cantidad <= 0 ||
+        Boolean(w.variants?.some((v) => v.outOfStock))
     ).length;
     return {
       uniqueLabels: scopedWines.length,
@@ -560,6 +572,7 @@ export default function InventoryView({
       if (
         onlyOutOfStock &&
         !w.outOfStock &&
+        w.cantidad > 0 &&
         !w.variants?.some((v) => v.outOfStock)
       ) {
         return false;
@@ -973,11 +986,12 @@ export default function InventoryView({
 
   const handleToggleOutOfStock = (wine: WineItem) => {
     if (readOnlyEmployee) return;
-    const nextOut = !wine.outOfStock;
+    const currentlyOut = Boolean(wine.outOfStock) || wine.cantidad <= 0;
+    const nextOut = !currentlyOut;
     onUpdateWine({
       ...wine,
       outOfStock: nextOut,
-      cantidad: !nextOut && wine.cantidad === 0 ? 1 : wine.cantidad,
+      cantidad: !nextOut && wine.cantidad <= 0 ? 1 : wine.cantidad,
       updatedAt: new Date().toISOString(),
     });
   };
@@ -1350,7 +1364,17 @@ export default function InventoryView({
                     className="min-h-[46px] px-5 rounded-xl border border-[#E6DFD5] bg-white text-[#171412] text-sm font-medium hover:bg-[#F2EEE8] transition-colors inline-flex items-center gap-2 whitespace-nowrap"
                   >
                     <FileText className="w-4 h-4 text-[#7A1C2E]" />
-                    <span>Importar PDF / Imagen</span>
+                    <span>Importar Excel / PDF / Img</span>
+                  </button>
+                )}
+                {onOpenGlobalCatalog && (
+                  <button
+                    type="button"
+                    onClick={onOpenGlobalCatalog}
+                    className="min-h-[46px] px-5 rounded-xl border border-[#7A1C2E]/30 bg-[#7A1C2E]/[0.06] text-[#7A1C2E] text-sm font-semibold hover:bg-[#7A1C2E]/10 transition-colors inline-flex items-center gap-2 whitespace-nowrap"
+                  >
+                    <Globe className="w-4 h-4" />
+                    <span>Base Global</span>
                   </button>
                 )}
               </div>
@@ -1856,6 +1880,17 @@ export default function InventoryView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {!readOnlyEmployee && onOpenGlobalCatalog && (
+              <button
+                type="button"
+                onClick={onOpenGlobalCatalog}
+                className="min-h-[44px] px-3.5 rounded-xl border border-[#7A1C2E]/30 bg-[#7A1C2E]/[0.06] text-[#7A1C2E] text-xs font-semibold hover:bg-[#7A1C2E]/10 transition-colors inline-flex items-center gap-2 whitespace-nowrap"
+              >
+                <Globe className="w-3.5 h-3.5" />
+                <span>Base Global</span>
+              </button>
+            )}
+
             {!readOnlyEmployee && onOpenListImport && (
               <button
                 type="button"
@@ -1863,7 +1898,7 @@ export default function InventoryView({
                 className="min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white text-[#171412] text-xs font-medium hover:bg-[#F2EEE8] transition-colors inline-flex items-center gap-2 whitespace-nowrap"
               >
                 <FileText className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                <span>Importar PDF / Img</span>
+                <span>Importar Excel / PDF</span>
               </button>
             )}
 
@@ -2161,7 +2196,7 @@ export default function InventoryView({
                       : wine.precio;
                     const subtotal = effectivePrice !== null ? effectivePrice * wine.cantidad : null;
                     const isSelected = selectedWineIds.has(wine.id);
-                    const isOutOfStock = Boolean(wine.outOfStock);
+                    const isOutOfStock = Boolean(wine.outOfStock) || wine.cantidad <= 0;
                     const hasDraftEntry = Object.prototype.hasOwnProperty.call(
                       priceDrafts,
                       wine.id
@@ -2287,6 +2322,9 @@ export default function InventoryView({
                                   wine.bodega || "Bodega sin especificar",
                                   wine.region,
                                   wine.codigoBarra ? `Cód: ${wine.codigoBarra}` : "",
+                                  wine.codigoBarraCaja
+                                    ? `Caja (x${wine.unidadesPorCaja || 6}): ${wine.codigoBarraCaja}`
+                                    : "",
                                 ]
                                   .filter(Boolean)
                                   .join(" · ")}
@@ -2297,6 +2335,26 @@ export default function InventoryView({
                                 return (
                                   <p className="text-[11px] text-[#7A1C2E] truncate mt-0.5">
                                     Prov: {supNames.join(", ")}
+                                  </p>
+                                );
+                              })()}
+                              {(() => {
+                                const matchingPromos = getPromotionsAffectingWine(
+                                  promotions,
+                                  wine,
+                                  "pos"
+                                );
+                                if (matchingPromos.length === 0) return null;
+                                return (
+                                  <p className="text-[11px] text-[#1E6B43] font-medium truncate mt-0.5">
+                                    Promo:{" "}
+                                    {matchingPromos
+                                      .slice(0, 2)
+                                      .map(
+                                        (p) =>
+                                          `${p.name} (${formatPromoRuleShortLabel(p)})`
+                                      )
+                                      .join(" · ")}
                                   </p>
                                 );
                               })()}
@@ -2624,7 +2682,7 @@ export default function InventoryView({
                 : wine.precio;
               const subtotal = effectivePrice !== null ? effectivePrice * wine.cantidad : null;
               const isSelected = selectedWineIds.has(wine.id);
-              const isOutOfStock = Boolean(wine.outOfStock);
+              const isOutOfStock = Boolean(wine.outOfStock) || wine.cantidad <= 0;
               const hasDraftEntry = Object.prototype.hasOwnProperty.call(
                 priceDrafts,
                 wine.id
@@ -2752,6 +2810,12 @@ export default function InventoryView({
                           {wine.codigoBarra ? (
                             <span className="font-mono"> · Cód: {wine.codigoBarra}</span>
                           ) : null}
+                          {wine.codigoBarraCaja ? (
+                            <span className="font-mono">
+                              {" "}
+                              · Caja (x{wine.unidadesPorCaja || 6}): {wine.codigoBarraCaja}
+                            </span>
+                          ) : null}
                         </p>
                         {(() => {
                           const supNames = getWineSupplierNames(wine);
@@ -2759,6 +2823,23 @@ export default function InventoryView({
                           return (
                             <p className="text-[11px] text-[#7A1C2E] mt-0.5 truncate">
                               Prov: {supNames.join(", ")}
+                            </p>
+                          );
+                        })()}
+                        {(() => {
+                          const matchingPromos = getPromotionsAffectingWine(
+                            promotions,
+                            wine,
+                            "pos"
+                          );
+                          if (matchingPromos.length === 0) return null;
+                          return (
+                            <p className="text-[11px] text-[#1E6B43] font-medium mt-0.5 truncate">
+                              Promo:{" "}
+                              {matchingPromos
+                                .slice(0, 2)
+                                .map((p) => `${p.name} (${formatPromoRuleShortLabel(p)})`)
+                                .join(" · ")}
                             </p>
                           );
                         })()}
@@ -3011,7 +3092,7 @@ export default function InventoryView({
             const img = getDisplayImage(wine);
             const pendingUpdate = pendingQuickUpdatesById.get(wine.id);
             const isSelected = selectedWineIds.has(wine.id);
-            const isOutOfStock = Boolean(wine.outOfStock);
+            const isOutOfStock = Boolean(wine.outOfStock) || wine.cantidad <= 0;
             const hasDraftEntry = Object.prototype.hasOwnProperty.call(
               priceDrafts,
               wine.id
@@ -3136,6 +3217,9 @@ export default function InventoryView({
                           wine.varietal,
                           wine.cosecha,
                           wine.codigoBarra ? `Cód: ${wine.codigoBarra}` : "",
+                          wine.codigoBarraCaja
+                            ? `Caja (x${wine.unidadesPorCaja || 6}): ${wine.codigoBarraCaja}`
+                            : "",
                         ]
                           .filter(Boolean)
                           .join(" · ")}
@@ -3146,6 +3230,23 @@ export default function InventoryView({
                         return (
                           <p className="text-[11px] text-[#7A1C2E] mt-0.5 truncate">
                             Prov: {supNames.join(", ")}
+                          </p>
+                        );
+                      })()}
+                      {(() => {
+                        const matchingPromos = getPromotionsAffectingWine(
+                          promotions,
+                          wine,
+                          "pos"
+                        );
+                        if (matchingPromos.length === 0) return null;
+                        return (
+                          <p className="text-[11px] text-[#1E6B43] font-medium mt-0.5 truncate">
+                            Promo:{" "}
+                            {matchingPromos
+                              .slice(0, 2)
+                              .map((p) => `${p.name} (${formatPromoRuleShortLabel(p)})`)
+                              .join(" · ")}
                           </p>
                         );
                       })()}

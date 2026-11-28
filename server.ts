@@ -7,6 +7,14 @@ import { fileURLToPath } from "url";
 import { GoogleGenAI, MediaResolution, ThinkingLevel, Type } from "@google/genai";
 import * as cheerio from "cheerio";
 import firebaseAppletConfig from "./firebase-applet-config.json" with { type: "json" };
+import {
+  assertSafePublicUrl,
+  createRateLimiter,
+  createRequireFirebaseAuth,
+  readResponseBufferWithLimit,
+  safePublicFetch,
+  securityHeadersMiddleware,
+} from "./server/security.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -131,8 +139,7 @@ async function fetchHtmlWithStatus(url: string, timeoutMs = 5500): Promise<Fetch
   }
 
   try {
-    const res = await fetch(url, {
-      redirect: "follow",
+    const res = await safePublicFetch(url, {
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
@@ -157,7 +164,8 @@ async function fetchHtmlWithStatus(url: string, timeoutMs = 5500): Promise<Fetch
       };
     }
 
-    const html = await res.text();
+    const buf = await readResponseBufferWithLimit(res, 5 * 1024 * 1024);
+    const html = buf.toString("utf8");
     return { ok: true, html, finalUrl: res.url || url, statusCode: res.status };
   } catch (err) {
     const info = formatFetchFailureReason(err);
@@ -1491,6 +1499,21 @@ const VALID_BEVERAGE_TYPES = [
   "Cognac",
   "Licor",
   "Destilado",
+  "Gaseosas",
+  "Aguas",
+  "Snacks",
+  "Quesos",
+  "Salames",
+  "Galletitas",
+  "Alfajores",
+  "Chocolates",
+  "Conservas",
+  "Hielo",
+  "Congelados",
+  "Tabacos",
+  "Filtros",
+  "Papelillos",
+  "Habanos",
   "Otro",
 ] as const;
 
@@ -1540,14 +1563,29 @@ function normalizeBeverageCategory(rawTipo: string, contextText = ""): string {
   if (/\b(cerveza|cervezas|beer|ipa|apa|lager|stout|pilsner|porter|weisse|weissbier)\b/.test(combined)) return "Cerveza";
   if (/\b(licor|liqueur|baileys|amarula|jagermeister|limoncello|cointreau|sambuca|triple sec)\b/.test(combined)) return "Licor";
   if (/\b(destilado|destilados|grappa|pisco|spirit|spirits)\b/.test(combined)) return "Destilado";
+  if (/\b(gaseosa|gaseosas|coca|pepsi|sprite|fanta|seven up|7up|pomelo|tonica)\b/.test(combined)) return "Gaseosas";
+  if (/\b(agua|aguas|mineral|soda|villavicencio|eco de los andes)\b/.test(combined)) return "Aguas";
+  if (/\b(galletita|galletitas|galleta|galletas|cracker|crackers|biscotti|cantuccini|grissini|grisines|cremoso|oreo|pepitos|tostadas|bizcocho)\b/.test(combined)) return "Galletitas";
+  if (/\b(alfajor|alfajores)\b/.test(combined)) return "Alfajores";
+  if (/\b(chocolate|chocolates|bombon|bombones|tableta)\b/.test(combined)) return "Chocolates";
+  if (/\b(snack|snacks|papas|lays|doritos|cheetos|mani|nachos|palitos|chizitos)\b/.test(combined)) return "Snacks";
+  if (/\b(queso|quesos|provoleta|parmesano|reggianito|rodambo|roquefort|brie|camembert)\b/.test(combined)) return "Quesos";
+  if (/\b(salame|salames|salamin|salamines|longaniza|fuet|bondiola|jamon|fiambre)\b/.test(combined)) return "Salames";
+  if (/\b(conserva|conservas|aceitunas|escabeche|pickles|berberechos|atun|pate|pasta|pastas|spaghetti|penne|fusilli|paccheri|fideo|fideos|salsa|salsas|pesto|passata|pomodoro|bolognesa|napoletana|aceite|oliva|aceto|vinagre)\b/.test(combined)) return "Conservas";
+  if (/\b(hielo|rolito)\b/.test(combined)) return "Hielo";
+  if (/\b(congelado|congelados|freezer|hamburguesa|nuggets|empanada)\b/.test(combined)) return "Congelados";
+  if (/\b(tabaco|tabacos|cerrito|pueblo|sasso)\b/.test(combined)) return "Tabacos";
+  if (/\b(filtro|filtros|boquilla)\b/.test(combined)) return "Filtros";
+  if (/\b(papelillo|papelillos|seda|sedas|ocb|raw)\b/.test(combined)) return "Papelillos";
+  if (/\b(habano|habanos|puro|puros|cigarro|cigarros)\b/.test(combined)) return "Habanos";
   if (exact) return exact;
-  if (/\b(espumante|champagne|champana|brut nature|extra brut|demi sec|prosecco|cava|sparkling)\b/.test(combined)) return "Espumante";
-  if (/\b(rose|rosado|rosada)\b/.test(combined)) return "Rosado";
-  if (/\b(tardio|dulce|sweet|cosecha tardia|oporto|port|jerez|sherry)\b/.test(combined)) return "Dulce";
-  if (/\b(blanco|chardonnay|sauvignon blanc|torrontes|viognier|semillon|pinot grigio|chenin|riesling|gewurztraminer|moscatel)\b/.test(combined)) return "Blanco";
-  if (/\b(tinto|malbec|cabernet|merlot|syrah|pinot noir|bonarda|tempranillo|tannat|petit verdot|sangiovese|carmenere|criolla)\b/.test(combined)) return "Tinto";
+  if (/\b(espumante|champagne|champana|brut nature|extra brut|demi sec|prosecco|spumante|spritz|cava|sparkling)\b/.test(combined)) return "Espumante";
+  if (/\b(rose|rosado|rosada|rosato)\b/.test(combined)) return "Rosado";
+  if (/\b(tardio|dulce|sweet|cosecha tardia|oporto|port|jerez|sherry|moscato)\b/.test(combined)) return "Dulce";
+  if (/\b(blanco|chardonnay|sauvignon blanc|torrontes|viognier|semillon|pinot grigio|chenin|riesling|gewurztraminer|moscatel|trebbiano|pecorino)\b/.test(combined)) return "Blanco";
+  if (/\b(tinto|malbec|cabernet|merlot|syrah|pinot noir|bonarda|tempranillo|tannat|petit verdot|sangiovese|montepulciano|carmenere|criolla)\b/.test(combined)) return "Tinto";
 
-  return "Tinto";
+  return /\b(vino|wine|bodega|cosecha|doc|igt|750 ml|375 ml)\b/.test(combined) ? "Tinto" : "Otro";
 }
 
 function filterAndRankImageCandidates(
@@ -1920,7 +1958,23 @@ function safeParseImportedListJson(rawText: string): {
 
 async function createAppServer() {
   const app = express();
+  app.disable("x-powered-by");
+  app.use(securityHeadersMiddleware);
   app.use(express.json({ limit: "30mb" }));
+
+  const requireAuth = createRequireFirebaseAuth(firebaseAppletConfig.projectId);
+  const aiRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxPerUid: 45,
+    maxPerIp: 90,
+    bucketName: "ia",
+  });
+  const standardRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxPerUid: 90,
+    maxPerIp: 160,
+    bucketName: "api",
+  });
 
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -1964,19 +2018,23 @@ async function createAppServer() {
     cache.set(key, { expiresAt: Date.now() + RESPONSE_CACHE_TTL_MS, payload });
   }
 
-  app.post("/api/wine/scan", async (req: Request, res: Response) => {
+  app.post("/api/wine/scan", requireAuth, aiRateLimiter, async (req: Request, res: Response) => {
     try {
       const { imageBase64, mimeType } = req.body as {
         imageBase64?: string;
         mimeType?: string;
       };
 
-      if (!imageBase64) {
+      if (!imageBase64 || typeof imageBase64 !== "string") {
         res.status(400).json({ error: "Falta la imagen de la etiqueta para escanear." });
         return;
       }
 
       const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/, "");
+      if (cleanBase64.length > 16 * 1024 * 1024) {
+        res.status(413).json({ error: "La imagen excede el tamaño máximo permitido (12 MB)." });
+        return;
+      }
       const ai = getAiClient();
 
       const promptParts = [
@@ -2162,7 +2220,7 @@ Campos:
     }
   });
 
-  app.post("/api/wine/enrich", async (req: Request, res: Response) => {
+  app.post("/api/wine/enrich", requireAuth, standardRateLimiter, async (req: Request, res: Response) => {
     try {
       const {
         query,
@@ -2265,15 +2323,17 @@ Campos:
     }
   });
 
-  app.post("/api/wine/import-list", async (req: Request, res: Response) => {
+  app.post("/api/wine/import-list", requireAuth, aiRateLimiter, async (req: Request, res: Response) => {
     try {
-      const { fileBase64, mimeType, fileName } = req.body as {
+      const { fileBase64, mimeType, fileName, pageNumber, totalPages } = req.body as {
         fileBase64?: string;
         mimeType?: string;
         fileName?: string;
+        pageNumber?: number;
+        totalPages?: number;
       };
 
-      if (!fileBase64 || !mimeType) {
+      if (!fileBase64 || typeof fileBase64 !== "string" || !mimeType || typeof mimeType !== "string") {
         res.status(400).json({
           error: "Falta el archivo PDF o imagen para leer la lista.",
         });
@@ -2293,7 +2353,93 @@ Campos:
       }
 
       const cleanBase64 = fileBase64.replace(/^data:[^;]+;base64,/, "");
+      if (cleanBase64.length > 34 * 1024 * 1024) {
+        res.status(413).json({
+          error: "El archivo supera el límite máximo permitido (25 MB).",
+        });
+        return;
+      }
       const ai = getAiClient();
+
+      const parseArgentineNumberLoose = (val: unknown): number | null => {
+        if (typeof val === "number") {
+          return Number.isFinite(val) && val > 0 ? Math.round(val * 100) / 100 : null;
+        }
+        const str = String(val ?? "")
+          .replace(/ars|\$/gi, "")
+          .replace(/\s+/g, "")
+          .trim();
+        if (!str) return null;
+        let normalized = str;
+        if (/^\d{1,3}(\.\d{3})+(,\d{1,2})?$/.test(str)) {
+          normalized = str.replace(/\./g, "").replace(",", ".");
+        } else if (/^\d{1,3}(,\d{3})+(\.\d{1,2})?$/.test(str)) {
+          normalized = str.replace(/,/g, "");
+        } else if (str.includes(",") && !str.includes(".")) {
+          normalized = str.replace(",", ".");
+        }
+        const num = Number(normalized);
+        if (!Number.isFinite(num) || num <= 0) return null;
+        return Math.round(num * 100) / 100;
+      };
+
+      const parsePackAndVolume = (
+        rawVol: unknown,
+        rawUnits: unknown,
+        rawNotas: unknown,
+        tipo?: string
+      ): { volumen: string; unidadesPorCaja?: number } => {
+        let units =
+          typeof rawUnits === "number" && Number.isFinite(rawUnits) && rawUnits >= 1
+            ? Math.min(1000, Math.round(rawUnits))
+            : undefined;
+        let volStr = String(rawVol || "").trim();
+        const combined = `${volStr} ${String(rawNotas || "")}`;
+
+        const packMatch = volStr.match(/^\s*(\d{1,3})\s*[x*×]\s*(.+)$/i);
+        if (packMatch) {
+          const parsedUnits = Number(packMatch[1]);
+          if (!units && Number.isFinite(parsedUnits) && parsedUnits >= 1) {
+            units = Math.min(1000, Math.round(parsedUnits));
+          }
+          volStr = packMatch[2].trim();
+        } else if (!units) {
+          const notesPack = combined.match(
+            /\b(?:pack\s*[x*×]\s*(\d{1,3})|(\d{1,3})\s*(?:x\s*\d+\s*(?:cc|ml|l|g|gr)|unidades?|botellas?))\b/i
+          );
+          if (notesPack) {
+            const parsedUnits = Number(notesPack[1] || notesPack[2]);
+            if (Number.isFinite(parsedUnits) && parsedUnits >= 2 && parsedUnits <= 100) {
+              units = Math.round(parsedUnits);
+            }
+          }
+        }
+
+        const ccMatch = volStr.match(/^(\d+(?:[.,]\d+)?)\s*cc$/i);
+        if (ccMatch) {
+          volStr = `${ccMatch[1].replace(",", ".")} ml`;
+        } else if (/^0[.,]75\s*l$/i.test(volStr)) {
+          volStr = "750 ml";
+        } else if (/^1[.,]5\s*l$/i.test(volStr)) {
+          volStr = "1500 ml";
+        }
+
+        const isFoodOrNonWine =
+          tipo &&
+          !["Tinto", "Blanco", "Rosado", "Espumante", "Dulce", "Vermut"].includes(tipo);
+
+        return {
+          volumen: volStr || (isFoodOrNonWine ? "Unidad" : "750 ml"),
+          ...(units ? { unidadesPorCaja: units } : {}),
+        };
+      };
+
+      const pageHint =
+        typeof pageNumber === "number" && typeof totalPages === "number"
+          ? ` (página ${pageNumber} de ${totalPages})`
+          : typeof pageNumber === "number"
+            ? ` (página ${pageNumber})`
+            : "";
 
       const promptParts = [
         {
@@ -2303,14 +2449,27 @@ Campos:
           },
         },
         {
-          text: `Extraé cada vino/espumante/cerveza/destilado de esta lista${
-            fileName ? ` ("${fileName}")` : ""
-          } ignorando encabezados y subtotales.
-Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tinto"|"Blanco"|"Rosado"|"Espumante"|"Dulce"|"Vermut"|"Aperitivo"|"Cerveza"|"Whisky"|"Gin"|"Vodka"|"Ron"|"Tequila"|"Cognac"|"Licor"|"Destilado"|"Otro"), cosecha, region, volumen (solo si ≠750 ml), precio (entero ARS), cantidad (solo si >1), notas (≤5 palabras)${
+          text: `Extraé TODOS los productos (vinos, espumantes, cervezas, destilados, alimentos, pastas, salsas, galletitas, snacks, conservas, estuches/accesorios) de esta lista o página de catálogo${
+            fileName ? ` ("${fileName}"${pageHint})` : pageHint
+          } ignorando encabezados decorativos, teléfonos, sellos de certificación o subtotales.
+Si esta imagen es únicamente una PORTADA o TAPA decorativa sin tarjetas individuales de producto ni precios propios (por ejemplo una foto grupal de portada), devolvé {"items": []}.
+
+REGLAS CRÍTICAS PARA CATÁLOGOS Y LISTAS DE PRECIOS ARGENTINAS:
+1. Formato de números argentinos: el punto seguido de 3 dígitos es separador de MILES (ej: "$ 4.800" = 4800, "$ 26.000" = 26000, "$ 156.000" = 156000, "$ 11.160" = 11160) y la coma es decimal (ej: "$ 27.307,50" = 27307.5). Devolvé siempre números puros sin símbolo "$".
+2. Bloques compartidos: si un bloque de precios (ej: "PRESENTACIÓN 6 x 750 cc / BOTELLA CON IVA $ 11.160 / CAJA $ 66.960 / PRECIO SUGERIDO $ 16.740") está junto a varios productos en la misma fila/grupo, aplicá esos mismos valores a CADA producto del grupo.
+3. Mapeo exacto de precios y presentación (NO omitas ningún precio visible):
+   - "costo": precio unitario del producto ("UNIDAD", "UNITARIO", "BOTELLA CON IVA", "BOTELLA", "COSTO", "CADA UNO", "C/U", "NETO"). Si una tarjeta dice "UNIDAD $4.800" y "PACK × 6 $28.800", poné 4800 en "costo".
+   - "costoCaja": precio por pack o caja cerrada ("PACK × 6", "PACK x 12", "CAJA", "BULTO", "PRECIO CAJA"). Ej: si dice "PACK × 6 $28.800", poné 28800 en "costoCaja".
+   - "unidadesPorCaja": entero con la cantidad por pack/caja si dice "PACK × 6", "PACK × 12", "6 x 750 cc", "12 UNIDADES", etc. (ej: 6 o 12).
+   - "precioSugeridoBodega": precio sugerido al público ("PRECIO SUGERIDO", "PVP", "SUGERIDO BODEGA").
+   - "precio": precio de venta minorista solo si figura explícitamente aparte del costo/unidad (ej. "VENTA", "MINORISTA", "PÚBLICO"). Si el catálogo solo muestra "UNIDAD" + "PACK × N", ponelo en "costo" y "costoCaja".
+4. Marca/Bodega y peso/volumen: identificá la marca, productor o bodega (en el encabezado de sección, logo o subtítulo de tarjeta, ej: "Liguori", "Casa Rinaldi", "Baglietti", "Casal Thaulero", "Rivani") sin confundir con la distribuidora/importadora (ej: "Vinecol"). En "volumen" poné el peso o capacidad unitaria exacta (ej: "500 g", "130 g", "375 ml", "750 ml").
+
+Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volumen, ej: "Spaghetti", "Prosecco DOC 375ml"), bodega, varietal, tipo ("Tinto"|"Blanco"|"Rosado"|"Espumante"|"Dulce"|"Vermut"|"Aperitivo"|"Cerveza"|"Whisky"|"Gin"|"Vodka"|"Ron"|"Tequila"|"Cognac"|"Licor"|"Destilado"|"Galletitas"|"Snacks"|"Conservas"|"Chocolates"|"Alfajores"|"Quesos"|"Salames"|"Gaseosas"|"Aguas"|"Otro"), cosecha, region, volumen, codigoBarra (EAN/SKU si aparece), costo, costoCaja, unidadesPorCaja, precio, precioSugeridoBodega, cantidad (stock inicial si figura, sino 1), notas (≤6 palabras)${
             isImage
-              ? ', imageBox ("ymin,xmin,ymax,xmax" 0-1000 SOLO si hay miniatura de botella junto a esa fila)'
+              ? ', imageBox ("ymin,xmin,ymax,xmax" 0-1000 SOLO alrededor de la foto individual del producto/botella/paquete/frasco de ese ítem, sin incluir texto de nombre ni precios ni el borde completo de la tarjeta; omitir o dejar vacío si no hay foto propia)'
               : ""
-          }. Omití campos vacíos o por defecto.`,
+          }.`,
         },
       ];
 
@@ -2322,7 +2481,12 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
         cosecha: { type: Type.STRING },
         region: { type: Type.STRING },
         volumen: { type: Type.STRING },
+        codigoBarra: { type: Type.STRING },
+        costo: { type: Type.NUMBER, nullable: true },
+        costoCaja: { type: Type.NUMBER, nullable: true },
+        unidadesPorCaja: { type: Type.INTEGER, nullable: true },
         precio: { type: Type.NUMBER, nullable: true },
+        precioSugeridoBodega: { type: Type.NUMBER, nullable: true },
         cantidad: { type: Type.INTEGER },
         notas: { type: Type.STRING },
       };
@@ -2346,10 +2510,9 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
         required: ["items"],
       };
 
-      const candidateModels = [
-        "gemini-3.1-flash-lite",
-        "gemini-4-hydrogen",
-      ] as const;
+      const candidateModels = isImage
+        ? (["gemini-4-hydrogen", "gemini-3.1-flash-lite"] as const)
+        : (["gemini-3.1-flash-lite", "gemini-4-hydrogen"] as const);
       let responseText = "";
       let lastErr: unknown = null;
 
@@ -2361,20 +2524,24 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
             contents: { parts: promptParts },
             config: {
               systemInstruction:
-                "Extraé listas de bebidas en JSON compacto sin repetir valores por defecto (volumen=750 ml, cantidad=1) ni campos vacíos.",
+                "Extraé listas y catálogos de bebidas y alimentos en JSON exacto. Respetá miles con punto y decimales con coma de Argentina, leé siempre UNIDAD y PACK × N hacia costo/costoCaja/unidadesPorCaja, y cuando recibas imagen devolvé imageBox ajustado únicamente a la foto de cada producto.",
               responseMimeType: "application/json",
               responseSchema,
-              abortSignal: AbortSignal.timeout(20000),
+              abortSignal: AbortSignal.timeout(50000),
               thinkingConfig: {
                 thinkingLevel:
                   model === "gemini-3.1-flash-lite"
                     ? ThinkingLevel.MINIMAL
-                    : ThinkingLevel.LOW,
+                    : isImage
+                      ? ThinkingLevel.MEDIUM
+                      : ThinkingLevel.LOW,
               },
             },
           });
           responseText = (response.text ?? "{}").trim();
-          console.log(`[import-list] ${model} (${normalizedMime}) succeeded in ${Date.now() - tStart}ms`);
+          console.log(
+            `[import-list] ${model} (${normalizedMime}${pageHint}) succeeded in ${Date.now() - tStart}ms`
+          );
           lastErr = null;
           break;
         } catch (err) {
@@ -2411,7 +2578,12 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
           cosecha?: string;
           region?: string;
           volumen?: string;
-          precio?: number | null;
+          codigoBarra?: string;
+          costo?: number | string | null;
+          costoCaja?: number | string | null;
+          unidadesPorCaja?: number | string | null;
+          precio?: number | string | null;
+          precioSugeridoBodega?: number | string | null;
           cantidad?: number;
           notas?: string;
           imageBox?:
@@ -2434,15 +2606,41 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
           const bodega = String(raw.bodega || "").trim();
           const varietal = String(raw.varietal || "").trim();
           const rawTipo = String(raw.tipo || "").trim();
+          const notas = String(raw.notas || "").trim();
           const tipo = normalizeBeverageCategory(
             rawTipo,
-            `${nombre} ${varietal} ${bodega} ${String(raw.notas || "")}`
+            `${nombre} ${varietal} ${bodega} ${notas}`
           );
 
-          const rawPrecio =
-            typeof raw.precio === "number" && Number.isFinite(raw.precio) && raw.precio > 0
-              ? Math.round(raw.precio)
-              : null;
+          const { volumen, unidadesPorCaja } = parsePackAndVolume(
+            raw.volumen,
+            typeof raw.unidadesPorCaja === "string"
+              ? Number(raw.unidadesPorCaja)
+              : raw.unidadesPorCaja,
+            notas,
+            tipo
+          );
+
+          const parsedPrecio = parseArgentineNumberLoose(raw.precio);
+          const rawPrecio = parsedPrecio !== null ? Math.round(parsedPrecio) : null;
+
+          let rawCosto = parseArgentineNumberLoose(raw.costo);
+          let rawCostoCaja = parseArgentineNumberLoose(raw.costoCaja);
+
+          if (rawCosto === null && rawCostoCaja !== null && unidadesPorCaja && unidadesPorCaja >= 1) {
+            rawCosto = Math.round((rawCostoCaja / unidadesPorCaja) * 100) / 100;
+          } else if (rawCosto !== null && rawCostoCaja === null && unidadesPorCaja && unidadesPorCaja >= 1) {
+            rawCostoCaja = Math.round(rawCosto * unidadesPorCaja * 100) / 100;
+          }
+
+          const parsedSugerido = parseArgentineNumberLoose(raw.precioSugeridoBodega);
+          const rawSugerido =
+            parsedSugerido !== null ? Math.round(parsedSugerido * 100) / 100 : null;
+
+          const codigoBarra = String(raw.codigoBarra || "")
+            .trim()
+            .replace(/\s+/g, "")
+            .slice(0, 64);
 
           const rawCantidad =
             typeof raw.cantidad === "number" && Number.isFinite(raw.cantidad) && raw.cantidad >= 1
@@ -2480,8 +2678,8 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
               xmin >= 0 &&
               ymax <= 1000 &&
               xmax <= 1000 &&
-              h >= 35 &&
-              w >= 20 &&
+              h >= 24 &&
+              w >= 16 &&
               h * w < 650000
             ) {
               imageBox = { ymin, xmin, ymax, xmax };
@@ -2495,10 +2693,15 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
             tipo,
             cosecha: String(raw.cosecha || "").trim(),
             region: String(raw.region || "").trim(),
-            volumen: String(raw.volumen || "750 ml").trim() || "750 ml",
+            volumen,
+            costo: rawCosto,
+            costoCaja: rawCostoCaja,
+            ...(unidadesPorCaja ? { unidadesPorCaja } : {}),
             precio: rawPrecio,
+            precioSugeridoBodega: rawSugerido,
+            codigoBarra,
             cantidad: rawCantidad,
-            notas: String(raw.notas || "").trim(),
+            notas,
             imageBox,
           };
         })
@@ -2533,7 +2736,7 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
     }
   });
 
-  app.post("/api/wine/images", async (req: Request, res: Response) => {
+  app.post("/api/wine/images", requireAuth, standardRateLimiter, async (req: Request, res: Response) => {
     try {
       const {
         query = "",
@@ -2618,7 +2821,7 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
     }
   });
 
-  app.get("/api/image-proxy", async (req: Request, res: Response) => {
+  app.get("/api/image-proxy", requireAuth, standardRateLimiter, async (req: Request, res: Response) => {
     const rawUrl = String(req.query.url || "");
     if (!rawUrl || !rawUrl.startsWith("http")) {
       res.status(400).json({ error: "URL de imagen inválida." });
@@ -2626,28 +2829,9 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
     }
 
     try {
-      const parsedUrl = new URL(rawUrl);
-      const host = parsedUrl.hostname.toLowerCase();
-      // Block loopback, local domains, and private network IP ranges for SSRF safety
-      const isPrivateOrLocal =
-        host === "localhost" ||
-        host.endsWith(".local") ||
-        host.startsWith("127.") ||
-        host.startsWith("10.") ||
-        host.startsWith("192.168.") ||
-        host.startsWith("169.254.") ||
-        /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-        host === "::1" ||
-        host.startsWith("[::1]") ||
-        host.startsWith("fc") ||
-        host.startsWith("fd");
+      await assertSafePublicUrl(rawUrl);
 
-      if (isPrivateOrLocal) {
-        res.status(403).json({ error: "Dominio de imagen no permitido." });
-        return;
-      }
-
-      const imgRes = await fetch(rawUrl, {
+      const imgRes = await safePublicFetch(rawUrl, {
         headers: {
           "User-Agent":
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
@@ -2661,17 +2845,22 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
         return;
       }
 
-      const contentType = imgRes.headers.get("content-type") || "image/jpeg";
-      if (!contentType.startsWith("image/")) {
-        res.status(400).json({ error: "El recurso no es una imagen válida." });
+      const contentType = (imgRes.headers.get("content-type") || "image/jpeg").toLowerCase();
+      if (!contentType.startsWith("image/") || contentType.includes("svg")) {
+        res.status(400).json({ error: "El recurso no es una imagen raster válida." });
         return;
       }
 
-      const arrayBuffer = await imgRes.arrayBuffer();
-      const base64 = Buffer.from(arrayBuffer).toString("base64");
-      const dataUrl = `data:${contentType};base64,${base64}`;
+      const buffer = await readResponseBufferWithLimit(imgRes, 5 * 1024 * 1024);
+      const base64 = buffer.toString("base64");
+      const dataUrl = `data:${contentType.split(";")[0]};base64,${base64}`;
       res.json({ dataUrl });
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("permitid") || msg.includes("Privad") || msg.includes("límite")) {
+        res.status(403).json({ error: msg });
+        return;
+      }
       res.status(500).json({ error: "No se pudo obtener la imagen remota." });
     }
   });
@@ -2747,7 +2936,7 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
     try {
       const body = new URLSearchParams({ url: targetUrl });
       if (alias) body.set("alias", alias);
-      const res = await fetch("https://spoo.me/", {
+      const res = await safePublicFetch("https://spoo.me/", {
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
@@ -2804,7 +2993,7 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
         qs.set("shorturl", alias);
       }
       const endpoint = `https://${providerHost}/create.php?${qs.toString()}`;
-      const res = await fetch(endpoint, {
+      const res = await safePublicFetch(endpoint, {
         headers: {
           Accept: "application/json",
           "User-Agent": "Mozilla/5.0 (compatible; CavaScan/1.0)",
@@ -2857,7 +3046,7 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
     try {
       const qs = new URLSearchParams({ url: targetUrl });
       if (alias) qs.set("shorturl", alias);
-      const res = await fetch(`https://da.gd/s?${qs.toString()}`, {
+      const res = await safePublicFetch(`https://da.gd/s?${qs.toString()}`, {
         headers: { "User-Agent": "CavaScan-Catalog/1.0" },
         signal: AbortSignal.timeout(6500),
       });
@@ -2883,7 +3072,7 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
 
   async function tryShortenWithTinyUrl(targetUrl: string): Promise<ShortenAttemptResult> {
     try {
-      const tinyRes = await fetch(
+      const tinyRes = await safePublicFetch(
         `https://tinyurl.com/api-create.php?url=${encodeURIComponent(targetUrl)}`,
         {
           headers: { "User-Agent": "CavaScan-Catalog/1.0" },
@@ -2908,7 +3097,7 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
     }
   }
 
-  app.post("/api/catalog/short-url", async (req: Request, res: Response) => {
+  app.post("/api/catalog/short-url", requireAuth, standardRateLimiter, async (req: Request, res: Response) => {
     try {
       const {
         targetUrl = "",
@@ -2930,6 +3119,7 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
         });
         return;
       }
+      await assertSafePublicUrl(cleanTarget);
 
       const rawAlias = String(customAlias || "").trim();
       const alias = sanitizeAliasParam(rawAlias);
@@ -3121,11 +3311,11 @@ Campos por ítem: nombre (sin precio ni cantidad), bodega, varietal, tipo ("Tint
     html: string,
     meta: { storeName: string; itemCount: number }
   ): string {
-    const title = `${meta.storeName} — Catálogo de vinos`;
+    const title = `${meta.storeName} — Catálogo online`;
     const description =
       meta.itemCount > 0
-        ? `Explorá ${meta.itemCount} vinos disponibles en ${meta.storeName} y hacé tu pedido online por WhatsApp.`
-        : `Explorá la selección de vinos de ${meta.storeName} y hacé tu pedido online por WhatsApp.`;
+        ? `Explorá ${meta.itemCount} productos disponibles en ${meta.storeName} y hacé tu pedido online por WhatsApp.`
+        : `Explorá el catálogo de productos de ${meta.storeName} y hacé tu pedido online por WhatsApp.`;
 
     const safeTitle = escapeHtmlAttr(title);
     const safeDesc = escapeHtmlAttr(description);

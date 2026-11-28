@@ -59,6 +59,8 @@ export default function ExportView({
   const [subproductTagMode, setSubproductTagMode] =
     useState<SubproductTagMode>("include_in_tag");
   const [excludeOutOfStockVariants, setExcludeOutOfStockVariants] = useState(true);
+  const [onlyOutOfStock, setOnlyOutOfStock] = useState(false);
+  const [exportingExcel, setExportingExcel] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [exportingTagsPdf, setExportingTagsPdf] = useState(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
@@ -66,18 +68,46 @@ export default function ExportView({
   useEffect(() => {
     const nextScope = initialListId || "all";
     setActiveListId(nextScope);
-    setSelectedIds(getIdsForScope(nextScope, wines, customLists));
+    const baseIds = getIdsForScope(nextScope, wines, customLists);
+    if (onlyOutOfStock) {
+      setSelectedIds(
+        new Set(
+          wines
+            .filter(
+              (w) =>
+                baseIds.has(w.id) && (w.cantidad <= 0 || Boolean(w.outOfStock))
+            )
+            .map((w) => w.id)
+        )
+      );
+    } else {
+      setSelectedIds(baseIds);
+    }
     // Only re-scope automatically when initialListId changes from navigation
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialListId]);
 
-  const scopedWines = useMemo(() => {
+  const listScopedWines = useMemo(() => {
     if (activeListId === "all") return wines;
     const list = customLists.find((l) => l.id === activeListId);
     if (!list) return wines;
     const idSet = new Set(list.wineIds);
     return wines.filter((w) => idSet.has(w.id));
   }, [activeListId, customLists, wines]);
+
+  const outOfStockInListCount = useMemo(
+    () =>
+      listScopedWines.filter((w) => w.cantidad <= 0 || Boolean(w.outOfStock))
+        .length,
+    [listScopedWines]
+  );
+
+  const scopedWines = useMemo(() => {
+    if (!onlyOutOfStock) return listScopedWines;
+    return listScopedWines.filter(
+      (w) => w.cantidad <= 0 || Boolean(w.outOfStock)
+    );
+  }, [listScopedWines, onlyOutOfStock]);
 
   const selectedWines = useMemo(
     () => scopedWines.filter((w) => selectedIds.has(w.id)),
@@ -92,7 +122,8 @@ export default function ExportView({
         w.nombre.toLowerCase().includes(q) ||
         w.bodega.toLowerCase().includes(q) ||
         w.varietal.toLowerCase().includes(q) ||
-        (w.codigoBarra ?? "").toLowerCase().includes(q)
+        (w.codigoBarra ?? "").toLowerCase().includes(q) ||
+        (w.codigoBarraCaja ?? "").toLowerCase().includes(q)
     );
   }, [scopedWines, filterText]);
 
@@ -130,7 +161,30 @@ export default function ExportView({
 
   const handleChangeScope = (nextListId: string) => {
     setActiveListId(nextListId);
-    setSelectedIds(getIdsForScope(nextListId, wines, customLists));
+    const baseIds = getIdsForScope(nextListId, wines, customLists);
+    if (onlyOutOfStock) {
+      setSelectedIds(
+        new Set(
+          wines
+            .filter(
+              (w) =>
+                baseIds.has(w.id) && (w.cantidad <= 0 || Boolean(w.outOfStock))
+            )
+            .map((w) => w.id)
+        )
+      );
+    } else {
+      setSelectedIds(baseIds);
+    }
+    setExportNotice(null);
+  };
+
+  const handleToggleOnlyOutOfStock = (checked: boolean) => {
+    setOnlyOutOfStock(checked);
+    const nextScoped = checked
+      ? listScopedWines.filter((w) => w.cantidad <= 0 || Boolean(w.outOfStock))
+      : listScopedWines;
+    setSelectedIds(new Set(nextScoped.map((w) => w.id)));
     setExportNotice(null);
   };
 
@@ -154,12 +208,20 @@ export default function ExportView({
     setSelectedIds(new Set());
   };
 
-  const handleExcel = () => {
-    if (noneSelected) return;
-    exportToExcel(selectedWines);
-    setExportNotice(
-      `Excel (.xlsx) descargado con ${selectedWines.length} artículo(s).`
-    );
+  const handleExcel = async () => {
+    if (noneSelected || exportingExcel) return;
+    setExportingExcel(true);
+    setExportNotice(null);
+    try {
+      await exportToExcel(selectedWines, { onlyOutOfStock });
+      setExportNotice(
+        `Excel (.xlsx) descargado con ${selectedWines.length} artículo(s)${
+          onlyOutOfStock ? " sin stock" : ""
+        }.`
+      );
+    } finally {
+      setExportingExcel(false);
+    }
   };
 
   const handlePdf = async () => {
@@ -167,9 +229,14 @@ export default function ExportView({
     setExportingPdf(true);
     setExportNotice(null);
     try {
-      await exportToPDF(selectedWines, { includePhotos: includePhotosInPdf });
+      await exportToPDF(selectedWines, {
+        includePhotos: includePhotosInPdf,
+        onlyOutOfStock,
+      });
       setExportNotice(
-        `Catálogo PDF descargado con ${selectedWines.length} artículo(s).`
+        `Catálogo PDF descargado con ${selectedWines.length} artículo(s)${
+          onlyOutOfStock ? " sin stock" : ""
+        }.`
       );
     } finally {
       setExportingPdf(false);
@@ -301,6 +368,21 @@ export default function ExportView({
                 </div>
               </div>
 
+              <div className="px-4 py-2.5 border-b border-[#F2EEE8] bg-white flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-[#171412] cursor-pointer min-h-[30px]">
+                  <input
+                    type="checkbox"
+                    checked={onlyOutOfStock}
+                    onChange={(e) => handleToggleOnlyOutOfStock(e.target.checked)}
+                    className="w-4 h-4 accent-[#7A1C2E]"
+                  />
+                  <span>Solo productos sin stock</span>
+                </label>
+                <span className="text-[11px] font-mono tabular-nums text-[#6E655F]">
+                  {outOfStockInListCount} sin stock
+                </span>
+              </div>
+
               {scopedWines.length > 5 && (
                 <div className="px-4 py-2.5 border-b border-[#F2EEE8] flex items-center gap-2">
                   <Search className="w-4 h-4 text-[#6E655F] shrink-0" />
@@ -317,7 +399,9 @@ export default function ExportView({
               <div className="max-h-[520px] overflow-y-auto divide-y divide-[#F2EEE8]">
                 {filteredWines.length === 0 ? (
                   <p className="p-4 text-xs text-[#6E655F] text-center">
-                    No hay productos que coincidan con "{filterText}".
+                    {onlyOutOfStock && scopedWines.length === 0
+                      ? "Todos los productos de esta lista tienen stock disponible."
+                      : `No hay productos que coincidan con "${filterText}".`}
                   </p>
                 ) : (
                   filteredWines.map((wine) => {
@@ -373,16 +457,20 @@ export default function ExportView({
 
             <button
               type="button"
-              disabled={noneSelected}
-              onClick={handleExcel}
+              disabled={exportingExcel || noneSelected}
+              onClick={() => void handleExcel()}
               className="w-full min-h-[64px] p-4 rounded-2xl bg-white border border-[#E6DFD5] hover:border-[#1E6B43] text-left flex items-center gap-3.5 transition-colors disabled:opacity-50 disabled:pointer-events-none"
             >
               <div className="w-11 h-11 rounded-xl bg-[#1E6B43]/10 text-[#1E6B43] flex items-center justify-center shrink-0">
-                <FileSpreadsheet className="w-5 h-5" />
+                {exportingExcel ? (
+                  <RefreshCw className="w-5 h-5 animate-spin" />
+                ) : (
+                  <FileSpreadsheet className="w-5 h-5" />
+                )}
               </div>
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-semibold text-[#171412]">
-                  Descargar Excel (.xlsx)
+                  {exportingExcel ? "Generando Excel..." : "Descargar Excel (.xlsx)"}
                 </p>
                 <p className="text-xs text-[#6E655F]">
                   Listado detallado con precios unitarios, subtotales y resumen por bodega.

@@ -17,6 +17,7 @@ import {
   removeTenantEmployee,
   toggleTenantEmployeeActive,
 } from "../lib/saasStore";
+import { logTenantAuditEvent } from "../lib/auditLogStore";
 import { formatFirestoreUserError } from "../lib/firebase";
 import {
   validateCanAddEmployee,
@@ -31,6 +32,9 @@ interface EmployeesViewProps {
   tenant: SaasTenant | null;
   employees: EmployeeLink[];
   isSuperAdmin: boolean;
+  actorUid?: string;
+  actorEmail?: string;
+  actorRole?: "owner" | "employee" | "superadmin";
 }
 
 export default function EmployeesView({
@@ -40,6 +44,9 @@ export default function EmployeesView({
   tenant,
   employees,
   isSuperAdmin,
+  actorUid,
+  actorEmail,
+  actorRole,
 }: EmployeesViewProps) {
   const [employeeEmail, setEmployeeEmail] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -76,6 +83,16 @@ export default function EmployeesView({
         employeeEmail,
         displayName,
       });
+      void logTenantAuditEvent({
+        ownerId: ownerUid,
+        actorUid: actorUid || ownerUid,
+        actorEmail: actorEmail || ownerEmail,
+        actorRole: actorRole || (isSuperAdmin ? "superadmin" : "owner"),
+        action: "employee_add",
+        targetType: "employee",
+        targetId: created.id,
+        summary: `Empleado vinculado: ${created.displayName} (${created.email})`,
+      });
       setEmployeeEmail("");
       setDisplayName("");
       setOkMsg(
@@ -99,7 +116,20 @@ export default function EmployeesView({
     setErrorMsg(null);
     setOkMsg(null);
     try {
-      await toggleTenantEmployeeActive(emp.id, !emp.active);
+      const nextActive = !emp.active;
+      await toggleTenantEmployeeActive(emp.id, nextActive);
+      void logTenantAuditEvent({
+        ownerId: ownerUid,
+        actorUid: actorUid || ownerUid,
+        actorEmail: actorEmail || ownerEmail,
+        actorRole: actorRole || (isSuperAdmin ? "superadmin" : "owner"),
+        action: "employee_toggle",
+        targetType: "employee",
+        targetId: emp.id,
+        summary: nextActive
+          ? `Acceso reactivado para empleado ${emp.displayName} (${emp.email})`
+          : `Acceso pausado para empleado ${emp.displayName} (${emp.email})`,
+      });
       setOkMsg(
         emp.active
           ? `Acceso pausado para ${emp.displayName}.`
@@ -121,6 +151,16 @@ export default function EmployeesView({
     setOkMsg(null);
     try {
       await removeTenantEmployee(emp.id);
+      void logTenantAuditEvent({
+        ownerId: ownerUid,
+        actorUid: actorUid || ownerUid,
+        actorEmail: actorEmail || ownerEmail,
+        actorRole: actorRole || (isSuperAdmin ? "superadmin" : "owner"),
+        action: "employee_remove",
+        targetType: "employee",
+        targetId: emp.id,
+        summary: `Empleado desvinculado: ${emp.displayName} (${emp.email})`,
+      });
       setConfirmDeleteId(null);
       setOkMsg(`Se desvinculó a ${emp.displayName} (${emp.email}).`);
     } catch (err) {

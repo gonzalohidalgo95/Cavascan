@@ -36,7 +36,7 @@ export function generateInternalSku(
 export function findWineByBarcode(
   wines: WineItem[],
   rawCode: string
-): { wine: WineItem; variant?: WineVariant } | null {
+): { wine: WineItem; variant?: WineVariant; isBox?: boolean; unidadesPorCaja?: number } | null {
   const code = normalizeBarcode(rawCode).toLowerCase();
   if (!code) return null;
 
@@ -61,6 +61,16 @@ export function findWineByBarcode(
       normalizeBarcode(wine.codigoBarra).toLowerCase() === code
     ) {
       return { wine };
+    }
+  }
+
+  // 3. Exact match on box barcode (codigoBarraCaja)
+  for (const wine of wines) {
+    if (
+      wine.codigoBarraCaja &&
+      normalizeBarcode(wine.codigoBarraCaja).toLowerCase() === code
+    ) {
+      return { wine, isBox: true, unidadesPorCaja: wine.unidadesPorCaja || 6 };
     }
   }
 

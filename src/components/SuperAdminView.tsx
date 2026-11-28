@@ -71,6 +71,31 @@ const MODULE_LABELS: Array<{
     title: "Módulo de Reportes Avanzados",
     desc: "Habilita analíticas completas, historial de ventas, compras y exportaciones.",
   },
+  {
+    key: "inventory",
+    title: "Módulo de Inventario / Artículos",
+    desc: "Habilita gestión de artículos, precios y stock.",
+  },
+  {
+    key: "suppliers",
+    title: "Módulo de Proveedores",
+    desc: "Habilita directorio y cuentas corrientes de proveedores.",
+  },
+  {
+    key: "customers",
+    title: "Módulo de Clientes / Cta. Cte.",
+    desc: "Habilita gestión de clientes y cuentas corrientes.",
+  },
+  {
+    key: "purchases",
+    title: "Módulo de Compras",
+    desc: "Habilita registro y control de órdenes de compra.",
+  },
+  {
+    key: "employees",
+    title: "Módulo de Empleados",
+    desc: "Habilita vinculación y gestión de personal.",
+  },
 ];
 
 export default function SuperAdminView({
@@ -79,9 +104,40 @@ export default function SuperAdminView({
   const isAuthorized =
     currentUserEmail.trim().toLowerCase() === SUPER_ADMIN_EMAIL;
 
-  const [subTab, setSubTab] = useState<"tenants" | "requests">("tenants");
+  const [subTab, setSubTab] = useState<"tenants" | "requests" | "visitors">("tenants");
   const [tenants, setTenants] = useState<SaasTenant[]>([]);
   const [requests, setRequests] = useState<PlanRequest[]>([]);
+  const [visitors, setVisitors] = useState<Array<{
+    id: string;
+    ipOrId: string;
+    userAgent: string;
+    firstSeenAt: string;
+    lastSeenAt: string;
+    path: string;
+    blocked: boolean;
+  }>>(() => {
+    if (typeof localStorage === "undefined") return [];
+    try {
+      const raw = localStorage.getItem("cavascan_visitor_registry_v1");
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const handleToggleVisitorBlock = (visitorId: string) => {
+    const next = visitors.map((v) => (v.id === visitorId ? { ...v, blocked: !v.blocked } : v));
+    setVisitors(next);
+    try {
+      localStorage.setItem("cavascan_visitor_registry_v1", JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+    setFeedbackMsg("Estado de bloqueo del visitante actualizado.");
+  };
+
   const [loadingTenants, setLoadingTenants] = useState(true);
   const [loadingRequests, setLoadingRequests] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -89,7 +145,7 @@ export default function SuperAdminView({
 
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<
-    "all" | "active" | "suspended" | "expired"
+    "all" | "pending" | "active" | "suspended" | "expired"
   >("all");
 
   const [selectedTenantUid, setSelectedTenantUid] = useState<string | null>(null);
@@ -150,6 +206,7 @@ export default function SuperAdminView({
     const q = search.trim().toLowerCase();
     return tenants.filter((t) => {
       const expired = isTenantExpired(t);
+      if (statusFilter === "pending" && t.status !== "pending") return false;
       if (statusFilter === "active" && (t.status !== "active" || expired))
         return false;
       if (statusFilter === "suspended" && t.status !== "suspended") return false;
@@ -165,6 +222,7 @@ export default function SuperAdminView({
   }, [search, statusFilter, tenants]);
 
   const stats = useMemo(() => {
+    const pendingTenantsCount = tenants.filter((t) => t.status === "pending").length;
     const activeCount = tenants.filter(
       (t) => t.status === "active" && !isTenantExpired(t)
     ).length;
@@ -172,6 +230,7 @@ export default function SuperAdminView({
     const pendingReqCount = requests.filter((r) => r.status === "pending").length;
     return {
       total: tenants.length,
+      pendingTenantsCount,
       activeCount,
       suspendedCount,
       pendingReqCount,
@@ -203,6 +262,40 @@ export default function SuperAdminView({
       limite_ventas_mes: preset.limite_ventas_mes,
       limite_empleados: preset.limite_empleados,
     });
+  };
+
+  const handleApprovePendingTenant = async (presetPlanId: SaasPlanId = "trial") => {
+    if (!draft || savingDraft) return;
+    setSavingDraft(true);
+    setErrorMsg(null);
+    setFeedbackMsg(null);
+    try {
+      const preset = getPlanPresetConfig(presetPlanId);
+      const nextExpDate = new Date();
+      nextExpDate.setDate(nextExpDate.getDate() + (presetPlanId === "trial" ? 14 : 30));
+      const nextExpIso = nextExpDate.toISOString().slice(0, 10);
+      const approved: SaasTenant = {
+        ...draft,
+        status: "active",
+        planId: preset.planId,
+        expiresAt: nextExpIso,
+        modules: { ...preset.modules },
+        limite_productos: preset.limite_productos,
+        limite_ventas_mes: preset.limite_ventas_mes,
+        limite_empleados: preset.limite_empleados,
+      };
+      setDraft(approved);
+      await updateSaasTenantBySuperAdmin(approved);
+      setFeedbackMsg(
+        `Cuenta de «${approved.storeName || approved.ownerEmail}» aprobada y activada (${PLAN_LABELS[preset.planId]} hasta ${nextExpIso}).`
+      );
+    } catch (err) {
+      setErrorMsg(
+        formatFirestoreUserError(err, "No se pudo aprobar la cuenta en la nube.")
+      );
+    } finally {
+      setSavingDraft(false);
+    }
   };
 
   const handleSaveDraft = async () => {
@@ -335,15 +428,37 @@ export default function SuperAdminView({
               </span>
             )}
           </button>
+          <button
+            type="button"
+            onClick={() => setSubTab("visitors")}
+            className={`min-h-[40px] px-3.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
+              subTab === "visitors"
+                ? "bg-white text-[#171412] shadow-sm"
+                : "text-[#6E655F] hover:text-[#171412]"
+            }`}
+          >
+            <span>Visitantes ({visitors.length})</span>
+            {visitors.filter((v) => v.blocked).length > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-[#B91C1C] text-white text-[10px] font-mono">
+                {visitors.filter((v) => v.blocked).length}
+              </span>
+            )}
+          </button>
         </div>
       </div>
 
       {/* Metrics */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <div className="bg-white border border-[#E6DFD5] rounded-xl p-4">
           <p className="text-xs text-[#6E655F]">Comercios registrados</p>
           <p className="text-2xl font-mono font-semibold tabular-nums text-[#171412] mt-1">
             {stats.total}
+          </p>
+        </div>
+        <div className="bg-white border border-[#E6DFD5] rounded-xl p-4">
+          <p className="text-xs text-[#6E655F]">Pendientes de aprobar</p>
+          <p className="text-2xl font-mono font-semibold tabular-nums text-[#B45309] mt-1">
+            {stats.pendingTenantsCount}
           </p>
         </div>
         <div className="bg-white border border-[#E6DFD5] rounded-xl p-4">
@@ -408,6 +523,13 @@ export default function SuperAdminView({
               <div className="flex items-center gap-1.5 overflow-x-auto">
                 {[
                   { id: "all" as const, label: "Todos" },
+                  {
+                    id: "pending" as const,
+                    label:
+                      stats.pendingTenantsCount > 0
+                        ? `Pendientes (${stats.pendingTenantsCount})`
+                        : "Pendientes",
+                  },
                   { id: "active" as const, label: "Activos" },
                   { id: "suspended" as const, label: "Suspendidos" },
                   { id: "expired" as const, label: "Vencidos" },
@@ -469,18 +591,22 @@ export default function SuperAdminView({
                       </div>
                       <span
                         className={`text-[11px] font-semibold px-2 py-0.5 rounded-md shrink-0 ${
-                          t.status === "suspended"
-                            ? "bg-[#FEF2F2] text-[#B91C1C]"
-                            : expired
-                              ? "bg-[#FFFBEB] text-[#B45309]"
-                              : "bg-[#ECFDF5] text-[#065F46]"
+                          t.status === "pending"
+                            ? "bg-[#FEF3C7] text-[#92400E]"
+                            : t.status === "suspended"
+                              ? "bg-[#FEF2F2] text-[#B91C1C]"
+                              : expired
+                                ? "bg-[#FFFBEB] text-[#B45309]"
+                                : "bg-[#ECFDF5] text-[#065F46]"
                         }`}
                       >
-                        {t.status === "suspended"
-                          ? "Suspendido"
-                          : expired
-                            ? "Vencido"
-                            : "Activo"}
+                        {t.status === "pending"
+                          ? "Pendiente"
+                          : t.status === "suspended"
+                            ? "Suspendido"
+                            : expired
+                              ? "Vencido"
+                              : "Activo"}
                       </span>
                     </button>
                   );
@@ -511,29 +637,46 @@ export default function SuperAdminView({
                     </p>
                   </div>
 
-                  {/* Active / Suspended Switch */}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setDraft({
-                        ...draft,
-                        status:
-                          draft.status === "active" ? "suspended" : "active",
-                      })
-                    }
-                    className={`min-h-[42px] px-4 rounded-xl text-xs font-semibold inline-flex items-center gap-2 transition-colors ${
-                      draft.status === "active"
-                        ? "bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] hover:bg-[#D1FAE5]"
-                        : "bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] hover:bg-[#FEE2E2]"
-                    }`}
-                  >
-                    <Power className="w-4 h-4" />
-                    <span>
-                      {draft.status === "active"
-                        ? "Estado: ACTIVO (clic para suspender)"
-                        : "Estado: SUSPENDIDO (clic para activar)"}
-                    </span>
-                  </button>
+                  {/* Pending Approval CTA or Active/Suspended Switch */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {draft.status === "pending" && (
+                      <button
+                        type="button"
+                        disabled={savingDraft}
+                        onClick={() => void handleApprovePendingTenant("trial")}
+                        className="min-h-[42px] px-4 rounded-xl bg-[#1E6B43] hover:bg-[#165434] text-white text-xs font-semibold inline-flex items-center gap-2 transition-colors disabled:opacity-55"
+                      >
+                        <UserCheck className="w-4 h-4" />
+                        <span>Aprobar cuenta (Activar Trial 14 días)</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          status:
+                            draft.status === "active" ? "suspended" : "active",
+                        })
+                      }
+                      className={`min-h-[42px] px-4 rounded-xl text-xs font-semibold inline-flex items-center gap-2 transition-colors ${
+                        draft.status === "active"
+                          ? "bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] hover:bg-[#D1FAE5]"
+                          : draft.status === "pending"
+                            ? "bg-[#FEF3C7] border border-[#FCD34D] text-[#92400E] hover:bg-[#FDE68A]"
+                            : "bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] hover:bg-[#FEE2E2]"
+                      }`}
+                    >
+                      <Power className="w-4 h-4" />
+                      <span>
+                        {draft.status === "active"
+                          ? "Estado: ACTIVO (clic para suspender)"
+                          : draft.status === "pending"
+                            ? "Estado: PENDIENTE (clic para activar)"
+                            : "Estado: SUSPENDIDO (clic para activar)"}
+                      </span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* Quick Plan Presets */}
@@ -768,7 +911,7 @@ export default function SuperAdminView({
             )}
           </div>
         </div>
-      ) : (
+      ) : subTab === "requests" ? (
         /* Plan Requests Tab */
         <div className="bg-white border border-[#E6DFD5] rounded-2xl overflow-hidden">
           {loadingRequests ? (
@@ -837,6 +980,67 @@ export default function SuperAdminView({
                       <span>Activar plan (30 días)</span>
                     </button>
                   </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        /* Visitors Real-Time Tracking & Blocking Tab */
+        <div className="bg-white border border-[#E6DFD5] rounded-2xl overflow-hidden p-5 flex flex-col gap-4">
+          <div className="flex items-center justify-between gap-2 border-b border-[#E6DFD5] pb-3">
+            <div>
+              <h2 className="font-serif text-xl font-semibold text-[#171412]">
+                Visitantes en tiempo real y Control de Bloqueo
+              </h2>
+              <p className="text-xs text-[#6E655F]">
+                Registro en tiempo real de visitantes y visitantes en modo solo lectura. Podés bloquear cualquier acceso instantáneamente.
+              </p>
+            </div>
+            <span className="px-2.5 py-1 rounded-lg bg-[#FAF8F5] border border-[#E6DFD5] text-xs font-mono font-bold text-[#171412]">
+              {visitors.length} {visitors.length === 1 ? "visitante" : "visitantes"}
+            </span>
+          </div>
+
+          {visitors.length === 0 ? (
+            <p className="text-xs text-[#6E655F] py-6 text-center">
+              No hay visitantes activos registrados en este momento.
+            </p>
+          ) : (
+            <div className="divide-y divide-[#F2EEE8]">
+              {visitors.map((vis) => (
+                <div key={vis.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-col gap-0.5 min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-mono font-bold text-[#171412]">
+                        {vis.ipOrId}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                          vis.blocked
+                            ? "bg-[#FEF2F2] text-[#B91C1C]"
+                            : "bg-[#ECFDF5] text-[#1E6B43]"
+                        }`}
+                      >
+                        {vis.blocked ? "BLOQUEADO" : "ACTIVO / SOLO LECTURA"}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#6E655F] font-mono truncate">
+                      {vis.userAgent} · Ruta: {vis.path}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleToggleVisitorBlock(vis.id)}
+                    className={`min-h-[36px] px-3.5 rounded-xl border text-xs font-semibold transition-colors ${
+                      vis.blocked
+                        ? "border-[#1E6B43] bg-[#1E6B43] text-white hover:bg-[#165434]"
+                        : "border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C] hover:bg-[#FEE2E2]"
+                    }`}
+                  >
+                    {vis.blocked ? "Desbloquear acceso" : "Bloquear acceso"}
+                  </button>
                 </div>
               ))}
             </div>

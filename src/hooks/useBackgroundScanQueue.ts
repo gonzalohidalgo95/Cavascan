@@ -5,6 +5,7 @@ import type {
   WineCategory,
   WineItem,
 } from "../types/wine";
+import { authFetch } from "../lib/authFetch";
 import { fetchProxiedImageAsDataUrl, findDuplicateCandidate } from "../lib/storage";
 import {
   attachCachedImageToEnrichCache,
@@ -224,7 +225,7 @@ export function useBackgroundScanQueue({
             | null;
 
           if (!payload) {
-            const res = await fetch("/api/wine/scan", {
+            const res = await authFetch("/api/wine/scan", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({

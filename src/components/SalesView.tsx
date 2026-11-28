@@ -197,8 +197,15 @@ export default function SalesView({
     const winesMap = new Map(wines.map((w) => [w.id, w]));
     const qtyByWine = new Map<string, number>();
     for (const it of sale.items) {
-      if (!it.wineId || !winesMap.has(it.wineId)) continue;
-      qtyByWine.set(it.wineId, (qtyByWine.get(it.wineId) ?? 0) + it.qty);
+      if (Array.isArray(it.comboComponents) && it.comboComponents.length > 0) {
+        for (const comp of it.comboComponents) {
+          if (!comp.wineId || !winesMap.has(comp.wineId)) continue;
+          const addQty = Math.max(1, Math.round(comp.qty || 1)) * it.qty;
+          qtyByWine.set(comp.wineId, (qtyByWine.get(comp.wineId) ?? 0) + addQty);
+        }
+      } else if (it.wineId && winesMap.has(it.wineId)) {
+        qtyByWine.set(it.wineId, (qtyByWine.get(it.wineId) ?? 0) + it.qty);
+      }
     }
     const res: PosStockDecrementUpdate[] = [];
     for (const [wineId, qty] of qtyByWine.entries()) {
@@ -429,7 +436,19 @@ export default function SalesView({
                     </div>
                     <p className="text-xs text-[#6E655F] truncate">
                       {sale.items
-                        .map((it) => `${it.qty}x ${it.nombre}`)
+                        .map((it) => {
+                          const base = `${it.qty}x ${it.nombre}`;
+                          if (it.comboComponents && it.comboComponents.length > 0) {
+                            const comps = it.comboComponents
+                              .map((c) => `${c.qty * it.qty}x ${c.nombre}`)
+                              .join(" + ");
+                            return `${base} [Combo: ${comps}]`;
+                          }
+                          if (it.promoName) {
+                            return `${base} (${it.promoName})`;
+                          }
+                          return base;
+                        })
                         .join(" · ")}
                     </p>
                   </div>

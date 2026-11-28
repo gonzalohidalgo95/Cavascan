@@ -23,6 +23,7 @@ import {
   QrCode,
   Receipt,
   RefreshCw,
+  Repeat,
   ScanBarcode,
   Search,
   Share2,
@@ -30,6 +31,7 @@ import {
   Smartphone,
   Split,
   Star,
+  Tag,
   Trash2,
   TrendingUp,
   Usb,
@@ -37,7 +39,9 @@ import {
   Wine,
   X,
 } from "lucide-react";
+import type { PromotionRule } from "../types/promotions";
 import type {
+  OrderComboComponent,
   PosItemDiscountType,
   PosPaymentMethod,
   PosPaymentSplit,
@@ -71,6 +75,19 @@ import {
   type PosStockDecrementUpdate,
 } from "../lib/firestoreStore";
 import {
+  computeCartComponentConsumption,
+  evaluateCartPromotions,
+  formatPromoRuleShortLabel,
+  getComboStockAvailability,
+  getPromotionsAffectingWine,
+  getRemainingMaxCombosForCart,
+  isPromotionActiveNow,
+  normalizeWineryKey,
+  type EvaluatedPromoCartLine,
+  type PromoInputCartLine,
+  type PromoStockEntry,
+} from "../lib/promotionsEngine";
+import {
   formatTicketNumber,
   loadLocalPosPrinterPrefs,
   printEscPosReceiptToSerial,
@@ -86,7 +103,7 @@ import {
   normalizeWhatsAppPhone,
   triggerBlobDownload,
 } from "../lib/receiptShare";
-import { formatARS, getDisplayImage, matchesWineSearch } from "../lib/storage";
+import { formatARS, getDisplayImage, matchesWineSearch, normalizeSearchText } from "../lib/storage";
 import BarcodeCameraModal from "./BarcodeCameraModal";
 import PosHardwareModal, { type PosHardwareTab } from "./PosHardwareModal";
 import ThermalReceiptPreview from "./ThermalReceiptPreview";
@@ -97,15 +114,20 @@ interface PosCartLine {
   variantId: string;
   nombre: string;
   variantLabel: string;
+  bodega?: string;
   codigoBarra: string;
   qty: number;
   unitPrice: number;
   discountType?: PosItemDiscountType;
   discountValue?: number;
   discountOpen?: boolean;
+  manualDiscountLocked?: boolean;
   stockAvailable: number | null;
   imageUrl: string;
   skipStockDecrement?: boolean;
+  isBonus?: boolean;
+  explicitComboId?: string;
+  comboComponents?: OrderComboComponent[];
 }
 
 interface HeldPosOrder {
@@ -183,6 +205,7 @@ interface PosViewProps {
   wines: WineItem[];
   sales: PosSale[];
   customers?: Customer[];
+  promotions?: PromotionRule[];
   ticketTemplate: PosTicketTemplate;
   savingTemplate?: boolean;
   onSaveTicketTemplate: (next: PosTicketTemplate) => Promise<void>;
@@ -209,6 +232,7 @@ export default function PosView({
   wines,
   sales,
   customers = [],
+  promotions = [],
   ticketTemplate,
   savingTemplate = false,
   onSaveTicketTemplate,
@@ -222,13 +246,16 @@ export default function PosView({
 }: PosViewProps) {
   // Catalog filters, price tier & best-selling sort
   const [search, setSearch] = useState("");
-  const [categoryFilter, setCategoryFilter] = useState<"Todos" | WineCategory>("Todos");
+  const [categoryFilter, setCategoryFilter] = useState<"Todos" | "Combos" | WineCategory>("Todos");
   const [catalogSort, setCatalogSort] = useState<"best_sellers" | "catalog">("best_sellers");
   const [priceTier, setPriceTier] = useState<"retail" | "wholesale">("retail");
+  const [isBonusMode, setIsBonusMode] = useState<boolean>(false);
   const [variantPickerWine, setVariantPickerWine] = useState<WineItem | null>(null);
 
   // Cart & held carts
   const [cart, setCart] = useState<PosCartLine[]>([]);
+  const cartRef = useRef<PosCartLine[]>(cart);
+  cartRef.current = cart;
   const [heldOrders, setHeldOrders] = useState<HeldPosOrder[]>(() => loadHeldOrders());
   const [showHeldDrawer, setShowHeldDrawer] = useState(false);
 
@@ -414,11 +441,73 @@ export default function PosView({
     [wines]
   );
 
+  const activePosPromos = useMemo(
+    () => promotions.filter((p) => isPromotionActiveNow(p, "pos")),
+    [promotions]
+  );
+
+  const activePosCombos = useMemo(
+    () => activePosPromos.filter((p) => p.type === "combo"),
+    [activePosPromos]
+  );
+
+  const stockMap = useMemo(() => {
+    const map = new Map<string, PromoStockEntry>();
+    for (const w of wines) {
+      map.set(w.id, {
+        nombre: w.nombre,
+        stock: w.cantidad,
+        outOfStock: w.outOfStock,
+        variants: w.variants,
+      });
+    }
+    return map;
+  }, [wines]);
+
+  const unitPriceLookup = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const w of wines) {
+      map.set(w.id, getEffectivePosPrice(w, undefined, priceTier));
+      for (const v of w.variants ?? []) {
+        map.set(`${w.id}::${v.id}`, getEffectivePosPrice(w, v, priceTier));
+      }
+    }
+    return map;
+  }, [priceTier, wines]);
+
+  const cartConsumption = useMemo(
+    () =>
+      computeCartComponentConsumption(
+        cart.filter((c) => !c.skipStockDecrement && !c.wineId.startsWith("custom_"))
+      ),
+    [cart]
+  );
+
   // Load incoming Web Order into POS cart when cashier clicks "Facturar / Pasar a Caja"
   useEffect(() => {
     if (!pendingWebOrder) return;
     const stockAlreadyDeducted = Boolean(pendingWebOrder.stockDeducted);
     const nextCart: PosCartLine[] = pendingWebOrder.items.map((item, idx) => {
+      const isComboItem =
+        Array.isArray(item.comboComponents) && item.comboComponents.length > 0;
+      if (isComboItem) {
+        return {
+          key: `combo::${item.promoId || item.wineId}__wo_${idx}`,
+          wineId: item.promoId || item.wineId,
+          variantId: "",
+          nombre: item.nombre,
+          variantLabel: item.variantLabel,
+          bodega: "",
+          codigoBarra: "",
+          qty: item.qty,
+          unitPrice: item.unitPrice,
+          stockAvailable: null,
+          imageUrl: "",
+          skipStockDecrement: stockAlreadyDeducted,
+          explicitComboId: item.promoId || item.wineId,
+          comboComponents: item.comboComponents,
+        };
+      }
       const matchedWine =
         winesById.get(item.wineId) ??
         wines.find((w) => sanitizeFirestoreId(w.id, "item") === item.wineId);
@@ -442,6 +531,7 @@ export default function PosView({
         variantId: variant?.id || item.variantId || "",
         nombre: item.nombre,
         variantLabel: item.variantLabel,
+        bodega: matchedWine?.bodega || "",
         codigoBarra: variant?.codigoBarra || matchedWine?.codigoBarra || "",
         qty: item.qty,
         unitPrice: item.unitPrice,
@@ -472,8 +562,16 @@ export default function PosView({
         ? `Envío · ${pendingWebOrder.shippingZoneName || "Domicilio"}`
         : "Retiro en local";
 
+    const posPaymentMethod: PosPaymentMethod =
+      pendingWebOrder.paymentMethod === "Transferencia / QR" || pendingWebOrder.paymentMethod === "Transferencia" || pendingWebOrder.paymentMethod === "QR"
+        ? "Transferencia"
+        : pendingWebOrder.paymentMethod === "Tarjeta" || pendingWebOrder.paymentMethod === "Posnet Credito" || pendingWebOrder.paymentMethod === "Posnet Debito"
+          ? "Posnet Credito"
+          : "Efectivo";
+
     const noteParts = [
       `Pedido Web #${pendingWebOrder.id.slice(-6).toUpperCase()}`,
+      `Pago: ${pendingWebOrder.paymentMethod || "Efectivo"}`,
       pendingWebOrder.customerPhone ? `Tel: ${pendingWebOrder.customerPhone}` : "",
       pendingWebOrder.deliveryMode === "delivery"
         ? `Envío (${pendingWebOrder.shippingZoneName || "Zona"}): ${pendingWebOrder.streetAddress}${
@@ -485,6 +583,7 @@ export default function PosView({
     setCart(nextCart);
     setCustomerId("");
     setCustomerName(pendingWebOrder.customerName);
+    setPaymentMethod(posPaymentMethod);
     setSaleNotes(noteParts.join(" · ").slice(0, 300));
     setAdjMode("none");
     setAdjValue("");
@@ -510,7 +609,7 @@ export default function PosView({
       setPriceTier(nextTier);
       setCart((prev) =>
         prev.map((line) => {
-          if (line.wineId.startsWith("custom_")) return line;
+          if (line.wineId.startsWith("custom_") || line.explicitComboId || line.isBonus) return line;
           const wine = winesById.get(line.wineId);
           if (!wine) return line;
           const variant = line.variantId
@@ -534,15 +633,44 @@ export default function PosView({
 
   // Add item to cart
   const addItemToCart = useCallback(
-    (wine: WineItem, variant?: WineVariant) => {
-      const unitPrice = getEffectivePosPrice(wine, variant, priceTier);
-      const key = variant ? `${wine.id}__${variant.id}` : wine.id;
+    (wine: WineItem, variant?: WineVariant, initialQty = 1): boolean => {
+      const baseUnitPrice = getEffectivePosPrice(wine, variant, priceTier);
+      const unitPrice = isBonusMode ? 0 : baseUnitPrice;
+      const baseKey = variant ? `${wine.id}__${variant.id}` : wine.id;
+      const key = isBonusMode ? `${baseKey}__bonus` : baseKey;
+      const addQty = Math.max(1, Math.round(initialQty || 1));
       const isOut = Boolean(wine.outOfStock) || Boolean(variant?.outOfStock) || wine.cantidad <= 0;
 
       if (isOut) {
+        playPosBeep("err");
+        showTimedNotice(
+          "err",
+          `«${wine.nombre}${variant ? ` (${variant.label})` : ""}» figura Sin stock y su venta está bloqueada.`
+        );
+        return false;
+      }
+
+      const availableStock = Math.max(0, Math.round(wine.cantidad));
+      const currentConsumption = computeCartComponentConsumption(
+        cartRef.current.filter((c) => !c.skipStockDecrement && !c.wineId.startsWith("custom_"))
+      );
+      const currentParentQty = currentConsumption.get(wine.id) ?? 0;
+      if (currentParentQty + addQty > availableStock) {
+        const remaining = Math.max(0, availableStock - currentParentQty);
+        playPosBeep("err");
         showTimedNotice(
           "warn",
-          `«${wine.nombre}${variant ? ` (${variant.label})` : ""}» figura Sin stock — se agregó igual al ticket.`
+          remaining === 0
+            ? `Stock máximo alcanzado para «${wine.nombre}» (${availableStock} disp.).`
+            : `Stock insuficiente para agregar ${addQty} u. de «${wine.nombre}» (quedan ${remaining} disp.).`
+        );
+        return false;
+      }
+
+      if (isBonusMode) {
+        showTimedNotice(
+          "ok",
+          `Agregado [Bonificado] (x${addQty}): ${wine.nombre}${variant ? ` (${variant.label})` : ""}`
         );
       } else if (unitPrice === 0) {
         showTimedNotice(
@@ -552,15 +680,23 @@ export default function PosView({
       } else {
         showTimedNotice(
           "ok",
-          `Agregado (${priceTier === "wholesale" ? "Mayorista" : "Minorista"}): ${wine.nombre}${variant ? ` (${variant.label})` : ""}`
+          `Agregado (${priceTier === "wholesale" ? "Mayorista" : "Minorista"}, x${addQty}): ${wine.nombre}${variant ? ` (${variant.label})` : ""}`
         );
       }
 
-      setCart((prev) => {
-        const idx = prev.findIndex((c) => c.key === key);
-        if (idx >= 0) {
-          return prev.map((c, i) => (i === idx ? { ...c, qty: c.qty + 1 } : c));
-        }
+      const baseVariantLabel = variant
+        ? [variant.label, variant.cosecha].filter(Boolean).join(" · ")
+        : [wine.varietal, wine.cosecha].filter(Boolean).join(" · ");
+      const finalVariantLabel = isBonusMode
+        ? [baseVariantLabel, "Bonificado"].filter(Boolean).join(" · ")
+        : baseVariantLabel;
+
+      const prevCart = cartRef.current;
+      const idx = prevCart.findIndex((c) => c.key === key);
+      let nextCart: PosCartLine[];
+      if (idx >= 0) {
+        nextCart = prevCart.map((c, i) => (i === idx ? { ...c, qty: c.qty + addQty } : c));
+      } else {
         const imageUrl = variant
           ? getWineVariantImage(variant, getDisplayImage(wine))
           : getDisplayImage(wine);
@@ -569,19 +705,103 @@ export default function PosView({
           wineId: wine.id,
           variantId: variant?.id || "",
           nombre: wine.nombre,
-          variantLabel: variant
-            ? [variant.label, variant.cosecha].filter(Boolean).join(" · ")
-            : [wine.varietal, wine.cosecha].filter(Boolean).join(" · "),
+          variantLabel: finalVariantLabel,
+          bodega: wine.bodega || "",
           codigoBarra: variant?.codigoBarra || wine.codigoBarra || "",
-          qty: 1,
+          qty: addQty,
           unitPrice,
           stockAvailable: wine.cantidad,
           imageUrl,
+          ...(isBonusMode ? { isBonus: true, manualDiscountLocked: true } : {}),
         };
-        return [...prev, nextLine];
-      });
+        nextCart = [...prevCart, nextLine];
+      }
+      cartRef.current = nextCart;
+      setCart(nextCart);
+      return true;
     },
-    [priceTier, showTimedNotice]
+    [isBonusMode, priceTier, showTimedNotice]
+  );
+
+  // Add explicit combo to cart (checking combined stock across loose units & combos)
+  const addComboToCart = useCallback(
+    (promo: PromotionRule): boolean => {
+      if (!isPromotionActiveNow(promo, "pos") || promo.type !== "combo") {
+        showTimedNotice("warn", `El combo «${promo.name}» no está activo para Caja POS.`);
+        return false;
+      }
+      const currentConsumption = computeCartComponentConsumption(
+        cartRef.current.filter((c) => !c.skipStockDecrement && !c.wineId.startsWith("custom_"))
+      );
+      const { maxAddable, limitingName } = getRemainingMaxCombosForCart(
+        promo.comboComponents,
+        stockMap,
+        currentConsumption
+      );
+      if (maxAddable <= 0) {
+        playPosBeep("err");
+        showTimedNotice(
+          "err",
+          limitingName
+            ? `Combo «${promo.name}» bloqueado: sin stock suficiente de «${limitingName}».`
+            : `Combo «${promo.name}» sin stock disponible.`
+        );
+        return false;
+      }
+
+      const key = isBonusMode ? `combo::${promo.id}__bonus` : `combo::${promo.id}`;
+      const comps: OrderComboComponent[] = promo.comboComponents.map((c) => ({
+        wineId: c.wineId,
+        variantId: c.variantId,
+        nombre: c.nombre,
+        variantLabel: c.variantLabel,
+        qty: c.qty,
+      }));
+      const compLabel = comps
+        .map((c) => `${c.qty > 1 ? `${c.qty}x ` : ""}${c.nombre}`)
+        .join(" + ");
+      const finalVariantLabel = isBonusMode
+        ? [compLabel, "Bonificado"].filter(Boolean).join(" · ")
+        : compLabel;
+      const unitPrice = isBonusMode ? 0 : Math.max(0, Math.round(promo.comboPrice || 0));
+
+      const prevCart = cartRef.current;
+      const idx = prevCart.findIndex((c) => c.key === key);
+      let nextCart: PosCartLine[];
+      if (idx >= 0) {
+        nextCart = prevCart.map((c, i) => (i === idx ? { ...c, qty: c.qty + 1 } : c));
+      } else {
+        nextCart = [
+          ...prevCart,
+          {
+            key,
+            wineId: promo.id,
+            variantId: "",
+            nombre: promo.name,
+            variantLabel: finalVariantLabel,
+            bodega: "",
+            codigoBarra: promo.comboBarcode || "",
+            qty: 1,
+            unitPrice,
+            stockAvailable: null,
+            imageUrl: promo.imageDataUrl || promo.imageUrl || "",
+            explicitComboId: promo.id,
+            comboComponents: comps,
+            ...(isBonusMode ? { isBonus: true, manualDiscountLocked: true } : {}),
+          },
+        ];
+      }
+      cartRef.current = nextCart;
+      setCart(nextCart);
+      showTimedNotice(
+        "ok",
+        isBonusMode
+          ? `Combo [Bonificado]: ${promo.name}`
+          : `Combo agregado: ${promo.name} (${formatARS(promo.comboPrice)})`
+      );
+      return true;
+    },
+    [isBonusMode, showTimedNotice, stockMap]
   );
 
   // Barcode scan handler (used by HID global listener, search input Enter, camera modal, and Web Serial scanner)
@@ -594,17 +814,36 @@ export default function PosView({
         minute: "2-digit",
         second: "2-digit",
       });
-      const match = findWineByBarcode(wines, clean);
-      if (match) {
-        playPosBeep("ok");
-        addItemToCart(match.wine, match.variant);
+      const comboMatch = activePosCombos.find(
+        (p) => p.comboBarcode && normalizeBarcode(p.comboBarcode) === clean
+      );
+      if (comboMatch) {
+        const added = addComboToCart(comboMatch);
+        if (added) {
+          playPosBeep("ok");
+        }
         setLastScannedLog({
           code: clean,
-          label: `${match.wine.nombre}${match.variant ? ` (${match.variant.label})` : ""}`,
-          found: true,
+          label: `Combo: ${comboMatch.name}${added ? "" : " — Sin stock / límite"}`,
+          found: added,
           at: nowTime,
         });
-        return true;
+        return added;
+      }
+      const match = findWineByBarcode(wines, clean);
+      if (match) {
+        const qtyToAdd = match.isBox ? match.unidadesPorCaja || 6 : 1;
+        const added = addItemToCart(match.wine, match.variant, qtyToAdd);
+        if (added) {
+          playPosBeep("ok");
+        }
+        setLastScannedLog({
+          code: clean,
+          label: `${match.wine.nombre}${match.variant ? ` (${match.variant.label})` : ""}${match.isBox ? ` [Caja x${qtyToAdd}]` : ""}${added ? "" : " — Sin stock / límite"}`,
+          found: added,
+          at: nowTime,
+        });
+        return added;
       }
       playPosBeep("err");
       setLastScannedLog({
@@ -619,7 +858,7 @@ export default function PosView({
       );
       return false;
     },
-    [addItemToCart, showTimedNotice, wines]
+    [activePosCombos, addComboToCart, addItemToCart, showTimedNotice, wines]
   );
 
   // Global USB / Bluetooth HID keyboard-wedge scanner listener
@@ -817,9 +1056,11 @@ export default function PosView({
     };
   }, [sales]);
 
-  const posCategoryTabs = useMemo<Array<"Todos" | WineCategory>>(() => {
+  const posCategoryTabs = useMemo<Array<"Todos" | "Combos" | WineCategory>>(() => {
     const allCats = getAvailableArticleCategories(wines);
-    if (wines.length === 0) return ["Todos", ...allCats];
+    const comboTab: Array<"Combos"> =
+      activePosCombos.length > 0 || categoryFilter === "Combos" ? ["Combos"] : [];
+    if (wines.length === 0) return ["Todos", ...comboTab, ...allCats];
     const usedCats = new Set<string>();
     for (const w of wines) {
       if (w.tipo) usedCats.add(w.tipo);
@@ -828,11 +1069,26 @@ export default function PosView({
       }
     }
     const activeCats = allCats.filter((c) => usedCats.has(c) || c === categoryFilter);
-    return ["Todos", ...(activeCats.length > 0 ? activeCats : allCats)];
-  }, [categoryFilter, wines]);
+    return ["Todos", ...comboTab, ...(activeCats.length > 0 ? activeCats : allCats)];
+  }, [activePosCombos.length, categoryFilter, wines]);
+
+  const filteredCombos = useMemo(() => {
+    if (activePosCombos.length === 0) return [];
+    const norm = normalizeSearchText(search);
+    if (!norm) return activePosCombos;
+    const tokens = norm.split(" ").filter(Boolean);
+    return activePosCombos.filter((combo) => {
+      const compsText = combo.comboComponents.map((c) => c.nombre).join(" ");
+      const haystack = normalizeSearchText(
+        `${combo.name} ${combo.description} ${combo.comboBarcode} ${compsText}`
+      );
+      return tokens.every((tok) => haystack.includes(tok));
+    });
+  }, [activePosCombos, search]);
 
   // Catalog filtering & sorting (best-selling products first by default)
   const filteredCatalog = useMemo(() => {
+    if (categoryFilter === "Combos") return [];
     const filtered = wines.filter((w) => {
       if (
         categoryFilter !== "Todos" &&
@@ -879,28 +1135,68 @@ export default function PosView({
       .map((entry) => entry.wine);
   }, [filteredCatalog, hasSearchQuery, salesCountByWineId]);
 
-  // Cart totals (accounting for per-item % or $ discounts)
-  const { grossSubtotal, itemsDiscountTotal, subtotal } = useMemo(() => {
-    let gross = 0;
-    let itemDto = 0;
-    let net = 0;
-    for (const line of cart) {
-      const calc = computePosItemLineTotals(
-        line.qty,
-        line.unitPrice,
-        line.discountType,
-        line.discountValue
-      );
-      gross += calc.grossTotal;
-      itemDto += calc.discountAmount;
-      net += calc.netTotal;
-    }
-    return {
-      grossSubtotal: gross,
-      itemsDiscountTotal: itemDto,
-      subtotal: net,
-    };
-  }, [cart]);
+  const promoInputLines = useMemo<PromoInputCartLine[]>(
+    () =>
+      cart.map((line) => {
+        const wine = winesById.get(line.wineId);
+        const variant = line.variantId
+          ? wine?.variants?.find((v) => v.id === line.variantId)
+          : undefined;
+        return {
+          key: line.key,
+          wineId: line.wineId,
+          variantId: line.variantId,
+          nombre: line.nombre,
+          variantLabel: line.variantLabel,
+          bodega: line.bodega ?? wine?.bodega ?? "",
+          tipo: variant?.tipo || wine?.tipo || "",
+          codigoBarra: line.codigoBarra,
+          unitPrice: line.unitPrice,
+          qty: line.qty,
+          imageUrl: line.imageUrl,
+          stockAvailable: line.stockAvailable,
+          skipStockDecrement: line.skipStockDecrement,
+          isBonus: line.isBonus,
+          manualDiscountLocked: line.manualDiscountLocked,
+          discountType: line.discountType,
+          discountValue: line.discountValue,
+          discountOpen: line.discountOpen,
+          explicitComboId: line.explicitComboId,
+          comboComponents: line.comboComponents,
+        };
+      }),
+    [cart, winesById]
+  );
+
+  const evalResult = useMemo(
+    () =>
+      evaluateCartPromotions({
+        lines: promoInputLines,
+        promotions,
+        channel: "pos",
+        unitPriceLookup,
+      }),
+    [promoInputLines, promotions, unitPriceLookup]
+  );
+
+  // Cart totals (accounting for auto-combos, product/winery qty promos, and manual discounts)
+  const { grossSubtotal, promoSavingsTotal, manualDiscountTotal, itemsDiscountTotal, subtotal } =
+    useMemo(() => {
+      let manualDto = 0;
+      for (const ev of evalResult.lines) {
+        if (!ev.isCombo && ev.manualDiscountLocked && ev.discountAmount > 0) {
+          manualDto += ev.discountAmount;
+        }
+      }
+      const promoSav = evalResult.totalPromoSavings;
+      return {
+        grossSubtotal: evalResult.totalGross,
+        promoSavingsTotal: promoSav,
+        manualDiscountTotal: manualDto,
+        itemsDiscountTotal: promoSav + manualDto,
+        subtotal: evalResult.totalNet,
+      };
+    }, [evalResult]);
 
   const adjustmentAmount = useMemo(() => {
     if (adjMode === "none" || subtotal <= 0) return 0;
@@ -966,20 +1262,26 @@ export default function PosView({
       minute: "2-digit",
       second: "2-digit",
     });
-    const barcodeMatch = findWineByBarcode(wines, clean);
-    if (barcodeMatch) {
-      playPosBeep("ok");
-      addItemToCart(barcodeMatch.wine, barcodeMatch.variant);
-      setLastScannedLog({
-        code: clean,
-        label: `${barcodeMatch.wine.nombre}${barcodeMatch.variant ? ` (${barcodeMatch.variant.label})` : ""}`,
-        found: true,
-        at: nowTime,
-      });
+    const comboBarcodeMatch = activePosCombos.find(
+      (p) => p.comboBarcode && normalizeBarcode(p.comboBarcode) === clean
+    );
+    if (comboBarcodeMatch) {
+      handleBarcodeDetected(clean);
       setSearch("");
       return;
     }
-    if (filteredCatalog.length === 1) {
+    const barcodeMatch = findWineByBarcode(wines, clean);
+    if (barcodeMatch) {
+      handleBarcodeDetected(clean);
+      setSearch("");
+      return;
+    }
+    if (categoryFilter === "Combos" && filteredCombos.length === 1) {
+      addComboToCart(filteredCombos[0]);
+      setSearch("");
+      return;
+    }
+    if (filteredCatalog.length === 1 && filteredCombos.length === 0) {
       const single = filteredCatalog[0];
       if (single.variants && single.variants.length > 0) {
         setVariantPickerWine(single);
@@ -990,7 +1292,11 @@ export default function PosView({
       return;
     }
     // If input looks like a scanner barcode (no spaces, digits or SKU dashes >= 6)
-    if (/^[A-Za-z0-9_-]{6,}$/.test(clean) && filteredCatalog.length === 0) {
+    if (
+      /^[A-Za-z0-9_-]{6,}$/.test(clean) &&
+      filteredCatalog.length === 0 &&
+      filteredCombos.length === 0
+    ) {
       playPosBeep("err");
       setLastScannedLog({
         code: clean,
@@ -1006,13 +1312,146 @@ export default function PosView({
     }
   };
 
-  // Cart manipulation
+  // Cart manipulation (checking shared component stock across loose items and combos)
   const updateCartQty = (key: string, delta: number) => {
-    setCart((prev) =>
-      prev
-        .map((c) => (c.key === key ? { ...c, qty: c.qty + delta } : c))
-        .filter((c) => c.qty > 0)
-    );
+    const target = cartRef.current.find((c) => c.key === key);
+    if (!target) return;
+    if (delta > 0 && !target.skipStockDecrement && !target.wineId.startsWith("custom_")) {
+      const currentConsumption = computeCartComponentConsumption(
+        cartRef.current.filter((c) => !c.skipStockDecrement && !c.wineId.startsWith("custom_"))
+      );
+      if (target.comboComponents && target.comboComponents.length > 0) {
+        const { maxAddable, limitingName } = getRemainingMaxCombosForCart(
+          target.comboComponents,
+          stockMap,
+          currentConsumption
+        );
+        if (maxAddable < delta) {
+          showTimedNotice(
+            "warn",
+            limitingName
+              ? `Stock máximo alcanzado en componente «${limitingName}» para este combo.`
+              : "Stock máximo alcanzado para este combo."
+          );
+          return;
+        }
+      } else {
+        const wine = winesById.get(target.wineId);
+        if (wine) {
+          if (Boolean(wine.outOfStock) || wine.cantidad <= 0) {
+            showTimedNotice(
+              "err",
+              `«${wine.nombre}» pasó a Sin stock y no admite más unidades.`
+            );
+            return;
+          }
+          const available = Math.max(0, Math.round(wine.cantidad));
+          const totalInCart = currentConsumption.get(target.wineId) ?? 0;
+          if (totalInCart + delta > available) {
+            showTimedNotice(
+              "warn",
+              `Stock máximo alcanzado para «${wine.nombre}» (${available} disp.).`
+            );
+            return;
+          }
+        }
+      }
+    }
+    const nextCart = cartRef.current
+      .map((c) => (c.key === key ? { ...c, qty: c.qty + delta } : c))
+      .filter((c) => c.qty > 0);
+    cartRef.current = nextCart;
+    setCart(nextCart);
+  };
+
+  const adjustAutoComboQty = (ev: EvaluatedPromoCartLine, delta: number) => {
+    const comps = ev.comboComponents ?? [];
+    if (comps.length === 0 || delta === 0) return;
+
+    if (delta > 0) {
+      const currentConsumption = computeCartComponentConsumption(
+        cartRef.current.filter((c) => !c.skipStockDecrement && !c.wineId.startsWith("custom_"))
+      );
+      const { maxAddable, limitingName } = getRemainingMaxCombosForCart(
+        comps,
+        stockMap,
+        currentConsumption
+      );
+      if (maxAddable < delta) {
+        playPosBeep("err");
+        showTimedNotice(
+          "warn",
+          limitingName
+            ? `Stock máximo alcanzado en «${limitingName}» para sumar otro combo.`
+            : "Stock máximo alcanzado para sumar otro combo."
+        );
+        return;
+      }
+      let nextCart = [...cartRef.current];
+      for (const comp of comps) {
+        const addCount = Math.max(1, Math.round(comp.qty)) * delta;
+        const idx = nextCart.findIndex(
+          (c) =>
+            !c.explicitComboId &&
+            !c.isBonus &&
+            c.wineId === comp.wineId &&
+            (comp.variantId ? c.variantId === comp.variantId : true) &&
+            (ev.sourceKeys.includes(c.key) || !c.manualDiscountLocked)
+        );
+        if (idx >= 0) {
+          nextCart = nextCart.map((c, i) =>
+            i === idx ? { ...c, qty: c.qty + addCount } : c
+          );
+        } else {
+          const wine = winesById.get(comp.wineId);
+          if (wine) {
+            const variant = comp.variantId
+              ? wine.variants?.find((v) => v.id === comp.variantId)
+              : undefined;
+            nextCart.push({
+              key: variant ? `${wine.id}__${variant.id}` : wine.id,
+              wineId: wine.id,
+              variantId: variant?.id || "",
+              nombre: wine.nombre,
+              variantLabel: variant
+                ? [variant.label, variant.cosecha].filter(Boolean).join(" · ")
+                : [wine.varietal, wine.cosecha].filter(Boolean).join(" · "),
+              bodega: wine.bodega || "",
+              codigoBarra: variant?.codigoBarra || wine.codigoBarra || "",
+              qty: addCount,
+              unitPrice: getEffectivePosPrice(wine, variant, priceTier),
+              stockAvailable: wine.cantidad,
+              imageUrl: variant
+                ? getWineVariantImage(variant, getDisplayImage(wine))
+                : getDisplayImage(wine),
+            });
+          }
+        }
+      }
+      cartRef.current = nextCart;
+      setCart(nextCart);
+      return;
+    }
+
+    // Remove |delta| combo sets from matching loose lines
+    const removeSets = Math.abs(delta);
+    const nextCart = cartRef.current.map((c) => ({ ...c }));
+    for (const comp of comps) {
+      let toRemove = Math.max(1, Math.round(comp.qty)) * removeSets;
+      for (const line of nextCart) {
+        if (toRemove <= 0) break;
+        if (line.explicitComboId || line.isBonus || line.manualDiscountLocked) continue;
+        if (line.wineId !== comp.wineId) continue;
+        if (comp.variantId && line.variantId !== comp.variantId) continue;
+        if (line.qty <= 0) continue;
+        const take = Math.min(line.qty, toRemove);
+        line.qty -= take;
+        toRemove -= take;
+      }
+    }
+    const filtered = nextCart.filter((c) => c.qty > 0);
+    cartRef.current = filtered;
+    setCart(filtered);
   };
 
   const updateCartUnitPrice = (key: string, nextPrice: number) => {
@@ -1055,6 +1494,7 @@ export default function PosView({
           ...c,
           discountType,
           discountValue: nextVal,
+          manualDiscountLocked: nextVal > 0,
         };
       })
     );
@@ -1069,6 +1509,7 @@ export default function PosView({
               discountType: undefined,
               discountValue: undefined,
               discountOpen: false,
+              manualDiscountLocked: false,
             }
           : c
       )
@@ -1197,33 +1638,66 @@ export default function PosView({
   // Commit sale
   const handleFinalizeSale = async (shouldPrintAfter: boolean) => {
     if (!canSubmitSale) return;
+
+    // Validate live stock for non-pre-deducted inventory lines (including combo components) before committing sale
+    const winesMap = new Map(wines.map((w) => [w.id, w]));
+    const soldQtyByWine = computeCartComponentConsumption(
+      evalResult.lines.filter(
+        (l) => !l.skipStockDecrement && !l.wineId.startsWith("custom_")
+      )
+    );
+
+    const stockProblems: string[] = [];
+    for (const [wineId, soldQty] of soldQtyByWine.entries()) {
+      const targetWine = winesMap.get(wineId);
+      if (!targetWine) continue;
+      const avail = Math.max(0, Math.round(targetWine.cantidad));
+      if (Boolean(targetWine.outOfStock) || avail <= 0) {
+        stockProblems.push(`${targetWine.nombre} (Sin stock)`);
+      } else if (soldQty > avail) {
+        stockProblems.push(`${targetWine.nombre} (disp: ${avail}, ticket: ${soldQty})`);
+      }
+    }
+    if (stockProblems.length > 0) {
+      playPosBeep("err");
+      showTimedNotice(
+        "err",
+        `Venta bloqueada por stock insuficiente: ${stockProblems.join(" · ")}`
+      );
+      return;
+    }
+
     setProcessingSale(true);
 
     const nowIso = new Date().toISOString();
-    const saleItems: PosSaleItem[] = cart.map((line) => {
-      const calc = computePosItemLineTotals(
-        line.qty,
-        line.unitPrice,
-        line.discountType,
-        line.discountValue
-      );
-      const hasDiscount = Boolean(line.discountType) && calc.discountAmount > 0;
+    const saleItems: PosSaleItem[] = evalResult.lines.map((ev) => {
+      const attachDiscount = !ev.isCombo
+        ? Boolean(ev.discountType) && ev.discountAmount > 0
+        : Boolean(ev.manualDiscountLocked) &&
+          Boolean(ev.discountType) &&
+          ev.discountAmount > 0;
       return {
-        wineId: line.wineId,
-        variantId: line.variantId,
-        nombre: line.nombre,
-        variantLabel: line.variantLabel,
-        codigoBarra: line.codigoBarra,
-        qty: line.qty,
-        unitPrice: line.unitPrice,
-        ...(hasDiscount
+        wineId: ev.wineId,
+        variantId: ev.variantId,
+        nombre: ev.nombre,
+        variantLabel: ev.variantLabel,
+        codigoBarra: ev.codigoBarra,
+        qty: ev.qty,
+        unitPrice: ev.unitPrice,
+        ...(attachDiscount
           ? {
-              discountType: line.discountType,
-              discountValue: calc.normalizedValue,
-              discountAmount: calc.discountAmount,
+              discountType: ev.discountType,
+              discountValue: ev.discountValue,
+              discountAmount: ev.discountAmount,
             }
           : {}),
-        lineTotal: calc.netTotal,
+        ...(ev.promoId ? { promoId: ev.promoId } : {}),
+        ...(ev.promoName ? { promoName: ev.promoName } : {}),
+        ...(ev.promoType ? { promoType: ev.promoType } : {}),
+        ...(ev.comboComponents && ev.comboComponents.length > 0
+          ? { comboComponents: ev.comboComponents }
+          : {}),
+        lineTotal: ev.lineTotal,
       };
     });
 
@@ -1244,19 +1718,6 @@ export default function PosView({
               reference: paymentRef.trim(),
             },
           ];
-
-    // Aggregate stock decrements by wineId (skip lines already deducted on Confirmado web orders)
-    const winesMap = new Map(wines.map((w) => [w.id, w]));
-    const soldQtyByWine = new Map<string, number>();
-    for (const line of cart) {
-      if (line.skipStockDecrement) continue;
-      if (!line.wineId || line.wineId.startsWith("custom_")) continue;
-      if (!winesMap.has(line.wineId)) continue;
-      soldQtyByWine.set(
-        line.wineId,
-        (soldQtyByWine.get(line.wineId) ?? 0) + line.qty
-      );
-    }
 
     const stockUpdates: PosStockDecrementUpdate[] = [];
     for (const [wineId, soldQty] of soldQtyByWine.entries()) {
@@ -1336,6 +1797,7 @@ export default function PosView({
 
       // Reset cart & form
       setCart([]);
+      setIsBonusMode(false);
       setCustomerId("");
       setCustomerName("");
       setSaleNotes("");
@@ -1740,6 +2202,61 @@ export default function PosView({
 
           <button
             type="button"
+            onClick={() => setIsBonusMode((prev) => !prev)}
+            aria-pressed={isBonusMode}
+            className={`min-h-[38px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-all ${
+              isBonusMode
+                ? "bg-[#1E6B43] border-[#1E6B43] text-white shadow-xs"
+                : "border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white text-[#171412] hover:bg-[#F2EEE8]"
+            }`}
+          >
+            {isBonusMode && <Check className="w-3.5 h-3.5" />}
+            <span>{isBonusMode ? "Bonificación Activa" : "Bonificar"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const lastSale = sales.find((s) => s.status !== "voided");
+              if (!lastSale || lastSale.items.length === 0) {
+                showTimedNotice("warn", "No hay ventas previas registradas para repetir.");
+                return;
+              }
+              const nextCart: PosCartLine[] = lastSale.items.map((item, idx) => {
+                const itemIsBonus =
+                  item.unitPrice === 0 &&
+                  item.variantLabel.toLowerCase().includes("bonificad");
+                return {
+                  key: `${item.wineId}${item.variantId ? `__${item.variantId}` : ""}${itemIsBonus ? "__bonus" : ""}__repeat_${idx}`,
+                  wineId: item.wineId,
+                  variantId: item.variantId || "",
+                  nombre: item.nombre,
+                  variantLabel: item.variantLabel,
+                  codigoBarra: item.codigoBarra || "",
+                  qty: item.qty,
+                  unitPrice: item.unitPrice,
+                  discountType: item.discountType,
+                  discountValue: item.discountValue,
+                  stockAvailable: null,
+                  imageUrl: "",
+                  explicitComboId: item.promoId,
+                  comboComponents: item.comboComponents,
+                  ...(itemIsBonus ? { isBonus: true, manualDiscountLocked: true } : {}),
+                };
+              });
+              setCart(nextCart);
+              setCustomerName(lastSale.customerName || "Cliente");
+              showTimedNotice("ok", `Último pedido cargado en caja (Venta #${lastSale.ticketNumber}) con ${nextCart.length} ítems.`);
+            }}
+            title="Cargar rápidamente los ítems de la última venta realizada"
+            className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+          >
+            <Repeat className="w-3.5 h-3.5 text-[#1E6B43]" />
+            <span>Último pedido</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => onGoToSales?.()}
             title="Ver registro completo en Ventas"
             className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
@@ -2013,8 +2530,9 @@ export default function PosView({
             </div>
           </div>
 
-          {/* Product Grid */}
-          {filteredCatalog.length === 0 ? (
+          {/* Product & Combos Grid */}
+          {filteredCatalog.length === 0 &&
+          (categoryFilter !== "Combos" ? !(hasSearchQuery && filteredCombos.length > 0) : filteredCombos.length === 0) ? (
             <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 text-center flex flex-col items-center gap-2.5">
               <Wine className="w-7 h-7 text-[#C8B9AA]" />
               <p className="text-sm font-semibold text-[#171412]">
@@ -2046,177 +2564,353 @@ export default function PosView({
               </div>
             </div>
           ) : (
-            <div className="flex flex-col gap-2.5">
-              {/* Section Header */}
-              <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-                <div className="flex items-center gap-2">
-                  <Star className="w-4 h-4 text-[#7A1C2E] shrink-0" />
-                  <h2 className="font-editorial text-xl lg:text-2xl font-bold text-[#171412] tracking-tight">
-                    {hasSearchQuery
-                      ? `Resultados para «${search.trim()}»`
-                      : "Más consumidos en mostrador"}
-                  </h2>
-                </div>
-                <span className="font-mono text-[11px] text-[#6E655F]">
-                  {!hasSearchQuery
-                    ? `Sugerencias en reposo · ${displayedCatalog.length} producto(s)`
-                    : `${filteredCatalog.length} resultado(s)`}
-                </span>
-              </div>
+            <div className="flex flex-col gap-3">
+              {/* Combos section when "Combos" tab is active or search matches combos */}
+              {filteredCombos.length > 0 &&
+                (categoryFilter === "Combos" || hasSearchQuery) && (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                      <div className="flex items-center gap-2">
+                        <Tag className="w-4 h-4 text-[#7A1C2E] shrink-0" />
+                        <h2 className="font-editorial text-xl lg:text-2xl font-bold text-[#171412] tracking-tight">
+                          Combos promocionales
+                        </h2>
+                      </div>
+                      <span className="font-mono text-[11px] text-[#6E655F] tabular-nums">
+                        {filteredCombos.length} combo(s)
+                      </span>
+                    </div>
 
-              {/* Responsive Cards: Compact row on mobile, 3-col PC bottle cards on lg+ */}
-              <div
-                className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 lg:gap-3 ${
-                  hasSearchQuery ? "max-h-[64vh] overflow-y-auto pr-0.5" : ""
-                }`}
-              >
-                {displayedCatalog.map((wine) => {
-                  const img = getDisplayImage(wine);
-                  const hasVariants = Boolean(wine.variants && wine.variants.length > 0);
-                  const isOut = Boolean(wine.outOfStock) || wine.cantidad <= 0;
-                  const soldCount = salesCountByWineId.get(wine.id) ?? 0;
-                  const isLowStock = !isOut && wine.cantidad <= 4;
-                  const hasActivePrice =
-                    priceTier === "wholesale"
-                      ? wine.precioMayorista != null || wine.precio !== null
-                      : wine.precio !== null;
-                  const displayPrice = getEffectivePosPrice(wine, undefined, priceTier);
-                  const usesWholesalePrice =
-                    priceTier === "wholesale" && wine.precioMayorista != null;
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {filteredCombos.map((combo) => {
+                        const baseAvail = getComboStockAvailability(
+                          combo.comboComponents,
+                          stockMap
+                        );
+                        const remAvail = getRemainingMaxCombosForCart(
+                          combo.comboComponents,
+                          stockMap,
+                          cartConsumption
+                        );
+                        const isComboOut = baseAvail.outOfStock || baseAvail.availableCombos <= 0;
+                        const isComboCap = !isComboOut && remAvail.maxAddable <= 0;
+                        const regularSum = combo.comboComponents.reduce((acc, c) => {
+                          const p =
+                            (c.variantId
+                              ? unitPriceLookup.get(`${c.wineId}::${c.variantId}`)
+                              : undefined) ??
+                            unitPriceLookup.get(c.wineId) ??
+                            0;
+                          return acc + p * Math.max(1, c.qty);
+                        }, 0);
+                        const comboSavings = Math.max(0, regularSum - combo.comboPrice);
+                        const comboImg = combo.imageDataUrl || combo.imageUrl || "";
 
-                  return (
-                    <div
-                      key={wine.id}
-                      className={`group rounded-2xl lg:rounded-xl border p-3 flex items-center lg:flex-col lg:items-stretch lg:justify-between gap-3 transition-all ${
-                        isOut
-                          ? "border-[#F59E0B]/45 bg-[#FFFBEB]/60"
-                          : "border-[#E6DFD5] bg-white hover:border-[#7A1C2E]/60 hover:shadow-md"
-                      }`}
-                    >
-                      {/* Top / Main clickable block */}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          hasVariants
-                            ? setVariantPickerWine(wine)
-                            : addItemToCart(wine)
-                        }
-                        className="flex-1 min-w-0 flex items-center lg:items-start gap-3 text-left"
-                      >
+                        return (
+                          <div
+                            key={combo.id}
+                            className={`rounded-xl border p-3 flex flex-col justify-between gap-2.5 transition-all ${
+                              isComboOut
+                                ? "border-[#F59E0B]/45 bg-[#FFFBEB]/60 opacity-85"
+                                : "border-[#E6DFD5] bg-white hover:border-[#7A1C2E]/60 hover:shadow-md"
+                            }`}
+                          >
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <div className="w-12 h-14 rounded-lg border border-[#E6DFD5] bg-[#f5f3f0] overflow-hidden shrink-0 flex items-center justify-center">
+                                {comboImg ? (
+                                  <img
+                                    src={comboImg}
+                                    alt={combo.name}
+                                    referrerPolicy="no-referrer"
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <Tag className="w-5 h-5 text-[#7A1C2E]" />
+                                )}
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <p className="text-sm font-semibold text-[#171412] leading-tight line-clamp-2">
+                                  {combo.name}
+                                </p>
+                                <p className="text-[11px] text-[#6E655F] mt-1 leading-snug line-clamp-2">
+                                  {combo.comboComponents
+                                    .map((c) => `${c.qty}x ${c.nombre}`)
+                                    .join(" + ")}
+                                </p>
+                                <p
+                                  className={`text-[11px] font-medium mt-1 tabular-nums ${
+                                    isComboOut
+                                      ? "text-[#92400E]"
+                                      : isComboCap
+                                        ? "text-[#B45309]"
+                                        : "text-[#1E6B43]"
+                                  }`}
+                                >
+                                  {isComboOut
+                                    ? `Sin stock${baseAvail.limitingComponentName ? ` (${baseAvail.limitingComponentName})` : ""}`
+                                    : `${remAvail.maxAddable} combos disp.`}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between pt-2 border-t border-[#F2EEE8] gap-2">
+                              <div className="flex flex-col min-w-0 font-mono tabular-nums">
+                                {comboSavings > 0 && (
+                                  <span className="text-[10px] text-[#6E655F] line-through leading-none">
+                                    {formatARS(regularSum)}
+                                  </span>
+                                )}
+                                <span className="text-base font-bold text-[#7A1C2E] leading-tight">
+                                  {formatARS(combo.comboPrice)}
+                                </span>
+                                {comboSavings > 0 && (
+                                  <span className="text-[10px] font-sans font-semibold text-[#1E6B43]">
+                                    Ahorro {formatARS(comboSavings)}
+                                  </span>
+                                )}
+                              </div>
+
+                              <button
+                                type="button"
+                                disabled={isComboOut || isComboCap}
+                                onClick={() => addComboToCart(combo)}
+                                className={`h-9 px-3 rounded-lg flex items-center justify-center gap-1 text-xs font-semibold transition-all shrink-0 whitespace-nowrap ${
+                                  isComboOut || isComboCap
+                                    ? "bg-[#E6DFD5] text-[#6E655F] cursor-not-allowed"
+                                    : "bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white shadow-sm active:scale-95"
+                                }`}
+                              >
+                                {isComboOut ? (
+                                  <span>Sin stock</span>
+                                ) : isComboCap ? (
+                                  <span>Tope</span>
+                                ) : (
+                                  <>
+                                    <Plus className="w-3.5 h-3.5" />
+                                    <span>Combo</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+              {categoryFilter !== "Combos" && filteredCatalog.length > 0 && (
+                <>
+                  {/* Section Header */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                    <div className="flex items-center gap-2">
+                      <Star className="w-4 h-4 text-[#7A1C2E] shrink-0" />
+                      <h2 className="font-editorial text-xl lg:text-2xl font-bold text-[#171412] tracking-tight">
+                        {hasSearchQuery
+                          ? `Resultados para «${search.trim()}»`
+                          : "Más consumidos en mostrador"}
+                      </h2>
+                    </div>
+                    <span className="font-mono text-[11px] text-[#6E655F]">
+                      {!hasSearchQuery
+                        ? `Sugerencias en reposo · ${displayedCatalog.length} producto(s)`
+                        : `${filteredCatalog.length} resultado(s)`}
+                    </span>
+                  </div>
+
+                  {/* Responsive Cards: Compact row on mobile, 3-col PC bottle cards on lg+ */}
+                  <div
+                    className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 lg:gap-3 ${
+                      hasSearchQuery ? "max-h-[64vh] overflow-y-auto pr-0.5" : ""
+                    }`}
+                  >
+                    {displayedCatalog.map((wine) => {
+                      const img = getDisplayImage(wine);
+                      const hasVariants = Boolean(wine.variants && wine.variants.length > 0);
+                      const isOut = Boolean(wine.outOfStock) || wine.cantidad <= 0;
+                      const inCartForWine = cartConsumption.get(wine.id) ?? 0;
+                      const remainingForCard = Math.max(0, Math.round(wine.cantidad) - inCartForWine);
+                      const isAtCardStockLimit = !isOut && remainingForCard <= 0;
+                      const soldCount = salesCountByWineId.get(wine.id) ?? 0;
+                      const isLowStock = !isOut && wine.cantidad <= 4;
+                      const hasActivePrice =
+                        priceTier === "wholesale"
+                          ? wine.precioMayorista != null || wine.precio !== null
+                          : wine.precio !== null;
+                      const displayPrice = getEffectivePosPrice(wine, undefined, priceTier);
+                      const usesWholesalePrice =
+                        priceTier === "wholesale" && wine.precioMayorista != null;
+                      const winePromos = getPromotionsAffectingWine(
+                        activePosPromos,
+                        wine,
+                        "pos"
+                      );
+
+                      return (
                         <div
-                          className={`w-12 h-14 lg:w-14 lg:h-20 rounded-lg border border-[#E6DFD5] bg-[#f5f3f0] overflow-hidden shrink-0 flex items-center justify-center ${
-                            isOut ? "opacity-60 grayscale-[25%]" : ""
+                          key={wine.id}
+                          className={`group rounded-2xl lg:rounded-xl border p-3 flex items-center lg:flex-col lg:items-stretch lg:justify-between gap-3 transition-all ${
+                            isOut
+                              ? "border-[#F59E0B]/45 bg-[#FFFBEB]/60 opacity-85"
+                              : "border-[#E6DFD5] bg-white hover:border-[#7A1C2E]/60 hover:shadow-md"
                           }`}
                         >
-                          {img ? (
-                            <img
-                              src={img}
-                              alt={wine.nombre}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover lg:group-hover:scale-105 transition-transform duration-300"
-                            />
-                          ) : (
-                            <Wine className="w-5 h-5 text-[#C8B9AA]" />
-                          )}
-                        </div>
-
-                        <div className="min-w-0 flex-1 flex flex-col">
-                          {wine.bodega && (
-                            <span className="hidden lg:block text-[11px] text-[#6E655F] truncate">
-                              {wine.bodega}
-                            </span>
-                          )}
-                          <p className="text-sm font-semibold text-[#171412] leading-tight line-clamp-1 lg:line-clamp-2">
-                            {wine.nombre}
-                          </p>
-                          <p className="lg:hidden text-[11px] text-[#6E655F] truncate">
-                            {[wine.bodega, wine.varietal, wine.cosecha]
-                              .filter(Boolean)
-                              .join(" · ")}
-                          </p>
-                          {/* Desktop Zero-Pill Metadata */}
-                          <div className="hidden lg:flex flex-wrap items-center gap-x-1 text-[11px] text-[#6E655F] mt-1 truncate">
-                            {wine.varietal && <span>{wine.varietal}</span>}
-                            {wine.varietal && wine.cosecha && <span>·</span>}
-                            {wine.cosecha && <span>{wine.cosecha}</span>}
-                            {(wine.varietal || wine.cosecha) && <span>·</span>}
-                            <span
-                              className={`font-medium ${
-                                isOut
-                                  ? "text-[#92400E]"
-                                  : isLowStock
-                                    ? "text-[#B45309]"
-                                    : "text-[#1E6B43]"
+                          {/* Top / Main clickable block */}
+                          <button
+                            type="button"
+                            disabled={isOut || isAtCardStockLimit}
+                            onClick={() =>
+                              hasVariants
+                                ? setVariantPickerWine(wine)
+                                : addItemToCart(wine)
+                            }
+                            className={`flex-1 min-w-0 flex items-center lg:items-start gap-3 text-left ${
+                              isOut || isAtCardStockLimit ? "cursor-not-allowed" : ""
+                            }`}
+                          >
+                            <div
+                              className={`w-12 h-14 lg:w-14 lg:h-20 rounded-lg border border-[#E6DFD5] bg-[#f5f3f0] overflow-hidden shrink-0 flex items-center justify-center ${
+                                isOut ? "opacity-60 grayscale-[25%]" : ""
                               }`}
                             >
-                              {isOut ? "Sin stock" : `${wine.cantidad} disp.`}
-                            </span>
-                          </div>
-                          {/* Mobile Price/Stock Row */}
-                          <div className="flex lg:hidden flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] font-mono tabular-nums">
-                            <span className="font-semibold text-[#7A1C2E]">
-                              {hasActivePrice ? formatARS(displayPrice) : "Sin precio"}
-                            </span>
-                            {usesWholesalePrice && (
-                              <span className="text-[10px] font-sans font-semibold text-[#171412]">
-                                · May.
-                              </span>
-                            )}
-                            <span className={isOut ? "text-[#92400E] font-semibold" : "text-[#6E655F]"}>
-                              · {isOut ? "Sin stock" : `${wine.cantidad} bot.`}
-                            </span>
-                            {soldCount > 0 && (
-                              <span className="text-[#1E6B43] font-semibold">
-                                · {soldCount} vend.
-                              </span>
-                            )}
-                            {hasVariants && (
-                              <span className="text-[#7A1C2E] font-sans font-medium">
-                                · {wine.variants!.length} cepas
-                              </span>
-                            )}
-                          </div>
-                          {/* Desktop extra metadata: sold count / barcode / variants */}
-                          {(soldCount > 0 || hasVariants || wine.codigoBarra) && (
-                            <div className="hidden lg:flex flex-wrap items-center gap-x-1.5 mt-1 text-[10px] font-mono text-[#6E655F] truncate">
-                              {soldCount > 0 && (
-                                <span className="text-[#1E6B43] font-semibold">
-                                  {soldCount} vend.
-                                </span>
-                              )}
-                              {hasVariants && (
-                                <span className="text-[#7A1C2E] font-sans font-semibold">
-                                  {soldCount > 0 ? "· " : ""}
-                                  {wine.variants!.length} cepas
-                                </span>
-                              )}
-                              {wine.codigoBarra && (
-                                <span className="truncate">
-                                  {soldCount > 0 || hasVariants ? "· " : ""}
-                                  {wine.codigoBarra}
-                                </span>
+                              {img ? (
+                                <img
+                                  src={img}
+                                  alt={wine.nombre}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-cover lg:group-hover:scale-105 transition-transform duration-300"
+                                />
+                              ) : (
+                                <Wine className="w-5 h-5 text-[#C8B9AA]" />
                               )}
                             </div>
-                          )}
-                        </div>
-                      </button>
+
+                            <div className="min-w-0 flex-1 flex flex-col">
+                              {wine.bodega && (
+                                <span className="hidden lg:block text-[11px] text-[#6E655F] truncate">
+                                  {wine.bodega}
+                                </span>
+                              )}
+                              <p className="text-sm font-semibold text-[#171412] leading-tight line-clamp-1 lg:line-clamp-2">
+                                {wine.nombre}
+                              </p>
+                              <p className="lg:hidden text-[11px] text-[#6E655F] truncate">
+                                {[wine.bodega, wine.varietal, wine.cosecha]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </p>
+                              {/* Desktop Zero-Pill Metadata */}
+                              <div className="hidden lg:flex flex-wrap items-center gap-x-1 text-[11px] text-[#6E655F] mt-1 truncate">
+                                {wine.varietal && <span>{wine.varietal}</span>}
+                                {wine.varietal && wine.cosecha && <span>·</span>}
+                                {wine.cosecha && <span>{wine.cosecha}</span>}
+                                {(wine.varietal || wine.cosecha) && <span>·</span>}
+                                <span
+                                  className={`font-medium ${
+                                    isOut
+                                      ? "text-[#92400E]"
+                                      : isLowStock
+                                        ? "text-[#B45309]"
+                                        : "text-[#1E6B43]"
+                                  }`}
+                                >
+                                  {isOut ? "Sin stock" : `${wine.cantidad} disp.`}
+                                </span>
+                              </div>
+                              {winePromos.length > 0 && (
+                                <p className="text-[11px] font-medium text-[#1E6B43] truncate mt-0.5">
+                                  Promo: {formatPromoRuleShortLabel(winePromos[0])}
+                                  {winePromos.length > 1 ? ` (+${winePromos.length - 1})` : ""}
+                                </p>
+                              )}
+                              {/* Mobile Price/Stock Row */}
+                              <div className="flex lg:hidden flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] font-mono tabular-nums">
+                                <span className="font-semibold text-[#7A1C2E]">
+                                  {hasActivePrice ? formatARS(displayPrice) : "Sin precio"}
+                                </span>
+                                {usesWholesalePrice && (
+                                  <span className="text-[10px] font-sans font-semibold text-[#171412]">
+                                    · May.
+                                  </span>
+                                )}
+                                <span className={isOut ? "text-[#92400E] font-semibold" : "text-[#6E655F]"}>
+                                  · {isOut ? "Sin stock" : `${wine.cantidad} bot.`}
+                                </span>
+                                {soldCount > 0 && (
+                                  <span className="text-[#1E6B43] font-semibold">
+                                    · {soldCount} vend.
+                                  </span>
+                                )}
+                                {hasVariants && (
+                                  <span className="text-[#7A1C2E] font-sans font-medium">
+                                    · {wine.variants!.length} cepas
+                                  </span>
+                                )}
+                              </div>
+                              {/* Desktop extra metadata: sold count / barcode / variants */}
+                              {(soldCount > 0 || hasVariants || wine.codigoBarra || wine.codigoBarraCaja) && (
+                                <div className="hidden lg:flex flex-wrap items-center gap-x-1.5 mt-1 text-[10px] font-mono text-[#6E655F] truncate">
+                                  {soldCount > 0 && (
+                                    <span className="text-[#1E6B43] font-semibold">
+                                      {soldCount} vend.
+                                    </span>
+                                  )}
+                                  {hasVariants && (
+                                    <span className="text-[#7A1C2E] font-sans font-semibold">
+                                      {soldCount > 0 ? "· " : ""}
+                                      {wine.variants!.length} cepas
+                                    </span>
+                                  )}
+                                  {wine.codigoBarra && (
+                                    <span className="truncate">
+                                      {soldCount > 0 || hasVariants ? "· " : ""}
+                                      {wine.codigoBarra}
+                                    </span>
+                                  )}
+                                  {wine.codigoBarraCaja && (
+                                    <span className="truncate text-[#7A1C2E]">
+                                      {soldCount > 0 || hasVariants || wine.codigoBarra ? "· " : ""}
+                                      Caja x{wine.unidadesPorCaja || 6}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </button>
 
                       {/* Mobile Action Stack */}
                       <div className="flex lg:hidden flex-col gap-1 shrink-0">
                         <button
                           type="button"
+                          disabled={isOut || isAtCardStockLimit}
                           onClick={() =>
                             hasVariants
                               ? setVariantPickerWine(wine)
                               : addItemToCart(wine)
                           }
-                          aria-label={`Agregar ${wine.nombre} al ticket`}
-                          className="min-h-[38px] min-w-[38px] px-2.5 rounded-xl bg-[#7A1C2E] text-white hover:bg-[#9E2A3F] flex items-center justify-center gap-1 text-xs font-semibold"
+                          aria-label={
+                            isOut
+                              ? `${wine.nombre} sin stock`
+                              : `Agregar ${wine.nombre} al ticket`
+                          }
+                          className={`min-h-[38px] min-w-[38px] px-2.5 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold ${
+                            isOut || isAtCardStockLimit
+                              ? "bg-[#E6DFD5] text-[#6E655F] cursor-not-allowed"
+                              : "bg-[#7A1C2E] text-white hover:bg-[#9E2A3F]"
+                          }`}
                         >
-                          <Plus className="w-4 h-4" />
-                          {hasVariants && <span className="hidden sm:inline">Elegir</span>}
+                          {isOut ? (
+                            <span>Sin stock</span>
+                          ) : isAtCardStockLimit ? (
+                            <span>Máx.</span>
+                          ) : (
+                            <>
+                              <Plus className="w-4 h-4" />
+                              {hasVariants && <span className="hidden sm:inline">Elegir</span>}
+                            </>
+                          )}
                         </button>
-                        {onOpenWineDetail && !wine.codigoBarra && (
+                        {onOpenWineDetail && !wine.codigoBarra && !wine.codigoBarraCaja && (
                           <button
                             type="button"
                             onClick={() => onOpenWineDetail(wine)}
@@ -2239,7 +2933,7 @@ export default function PosView({
                               Precio mayorista
                             </span>
                           )}
-                          {onOpenWineDetail && !wine.codigoBarra && (
+                          {onOpenWineDetail && !wine.codigoBarra && !wine.codigoBarraCaja && (
                             <button
                               type="button"
                               onClick={() => onOpenWineDetail(wine)}
@@ -2251,23 +2945,50 @@ export default function PosView({
                         </div>
                         <button
                           type="button"
+                          disabled={isOut || isAtCardStockLimit}
                           onClick={() =>
                             hasVariants
                               ? setVariantPickerWine(wine)
                               : addItemToCart(wine)
                           }
-                          title={hasVariants ? "Elegir cepa / subproducto" : "Sumar al ticket"}
-                          aria-label={`Agregar ${wine.nombre} al ticket`}
-                          className="h-9 min-w-[36px] px-2.5 rounded-lg bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white flex items-center justify-center gap-1 text-xs font-semibold shadow-sm active:scale-95 transition-all shrink-0"
+                          title={
+                            isOut
+                              ? "Producto sin stock (venta bloqueada)"
+                              : isAtCardStockLimit
+                                ? "Stock máximo en ticket"
+                                : hasVariants
+                                  ? "Elegir cepa / subproducto"
+                                  : "Sumar al ticket"
+                          }
+                          aria-label={
+                            isOut
+                              ? `${wine.nombre} sin stock`
+                              : `Agregar ${wine.nombre} al ticket`
+                          }
+                          className={`h-9 min-w-[36px] px-2.5 rounded-lg flex items-center justify-center gap-1 text-xs font-semibold transition-all shrink-0 ${
+                            isOut || isAtCardStockLimit
+                              ? "bg-[#E6DFD5] text-[#6E655F] cursor-not-allowed"
+                              : "bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white shadow-sm active:scale-95"
+                          }`}
                         >
-                          <Plus className="w-4 h-4" />
-                          {hasVariants && <span>Elegir</span>}
+                          {isOut ? (
+                            <span>Sin stock</span>
+                          ) : isAtCardStockLimit ? (
+                            <span>Tope</span>
+                          ) : (
+                            <>
+                              <Plus className="w-4 h-4" />
+                              {hasVariants && <span>Elegir</span>}
+                            </>
+                          )}
                         </button>
                       </div>
                     </div>
                   );
                 })}
               </div>
+              </>
+              )}
             </div>
           )}
 
@@ -2358,6 +3079,7 @@ export default function PosView({
                     onClick={() => {
                       setCart([]);
                       setActiveWebOrder(null);
+                      setIsBonusMode(false);
                     }}
                     title="Vaciar ticket actual"
                     aria-label="Vaciar ticket actual"
@@ -2457,9 +3179,9 @@ export default function PosView({
                         {customerName.trim() || "Cliente Mostrador"}
                       </span>
                       <span className="text-[11px] text-[#6E655F] truncate">
-                        {cart.length === 0
+                        {evalResult.lines.length === 0
                           ? "Consumidor Final · Ticket no fiscal"
-                          : `${cart.reduce((a, c) => a + c.qty, 0)} unidad(es) en ${cart.length} línea(s)`}
+                          : `${evalResult.lines.reduce((a, c) => a + c.qty, 0)} unidad(es) en ${evalResult.lines.length} línea(s)`}
                       </span>
                     </div>
                   </div>
@@ -2483,7 +3205,7 @@ export default function PosView({
           </div>
 
           {/* Cart Items */}
-          {cart.length === 0 ? (
+          {evalResult.lines.length === 0 ? (
             <div className="p-8 text-center flex flex-col items-center gap-2 text-[#6E655F]">
               <ScanBarcode className="w-8 h-8 text-[#C8B9AA]" />
               <p className="text-xs font-medium text-[#171412]">
@@ -2495,61 +3217,159 @@ export default function PosView({
             </div>
           ) : (
             <div className="p-4 flex flex-col gap-2.5 max-h-[360px] overflow-y-auto">
-              {cart.map((line) => {
-                const lineCalc = computePosItemLineTotals(
-                  line.qty,
-                  line.unitPrice,
-                  line.discountType,
-                  line.discountValue
-                );
-                const hasLineDiscount = lineCalc.discountAmount > 0;
+              {evalResult.lines.map((ev) => {
+                const primaryKey = ev.sourceKeys[0];
+                const rawLine = !ev.isAutoCombo
+                  ? cart.find((c) => c.key === primaryKey)
+                  : undefined;
+
+                const hasLineDiscount = ev.discountAmount > 0;
                 const activeDiscountType: PosItemDiscountType =
-                  line.discountType ?? "percent";
-                const discountChipText = hasLineDiscount
+                  ev.discountType ?? "percent";
+                const discountChipText = ev.manualDiscountLocked && hasLineDiscount
                   ? activeDiscountType === "percent"
-                    ? `${lineCalc.normalizedValue}% desc`
-                    : `-${formatARS(lineCalc.discountAmount)}`
-                  : "+ Desc.";
+                    ? `${ev.discountValue ?? 0}% desc`
+                    : `-${formatARS(ev.discountAmount)}`
+                  : ev.promoName && hasLineDiscount
+                    ? "Cambiar"
+                    : "+ Desc.";
+
+                const liveWine =
+                  !ev.isCombo &&
+                  !ev.skipStockDecrement &&
+                  !ev.wineId.startsWith("custom_")
+                    ? winesById.get(ev.wineId)
+                    : undefined;
+                const totalParentQtyInCart = liveWine
+                  ? cartConsumption.get(ev.wineId) ?? 0
+                  : 0;
+                const comboMaxAddable =
+                  ev.isCombo && !ev.skipStockDecrement && ev.comboComponents
+                    ? getRemainingMaxCombosForCart(
+                        ev.comboComponents,
+                        stockMap,
+                        cartConsumption
+                      ).maxAddable
+                    : 9999;
+
+                const isLineAtStockCap = ev.isCombo
+                  ? !ev.skipStockDecrement && comboMaxAddable <= 0
+                  : Boolean(
+                      liveWine &&
+                        (Boolean(liveWine.outOfStock) ||
+                          liveWine.cantidad <= 0 ||
+                          totalParentQtyInCart >= Math.max(0, Math.round(liveWine.cantidad)))
+                    );
+
+                const isBonusLine = Boolean(ev.isBonus || rawLine?.isBonus);
+                const displayVariantLabel = isBonusLine
+                  ? ev.variantLabel
+                      .replace(/\s*·?\s*(?:🎁\s*)?Bonificaci[oó]n(?:\s*\(Sin cargo\))?/gi, "")
+                      .replace(/\s*·?\s*Bonificado$/i, "")
+                      .trim()
+                  : ev.variantLabel;
+                const grossCompare = ev.isCombo
+                  ? ev.regularUnitPrice * ev.qty
+                  : ev.unitPrice * ev.qty;
+                const showStrikethrough = grossCompare > ev.lineTotal;
 
                 return (
                   <div
-                    key={line.key}
-                    className="p-3 bg-[#fbf9f6] border border-[#E6DFD5]/80 rounded-lg flex flex-col gap-2 shadow-2xs"
+                    key={ev.key}
+                    className={`p-3 border rounded-lg flex flex-col gap-2 shadow-2xs ${
+                      isBonusLine
+                        ? "bg-[#F2FBF6] border-[#A7F3D0]"
+                        : ev.isCombo
+                          ? "bg-[#FAF6F0] border-[#7A1C2E]/30"
+                          : "bg-[#fbf9f6] border-[#E6DFD5]/80"
+                    }`}
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
-                        <h4 className="text-xs sm:text-sm font-semibold text-[#171412] leading-snug truncate">
-                          {line.nombre}
-                        </h4>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <h4 className="text-xs sm:text-sm font-semibold text-[#171412] leading-snug truncate">
+                            {ev.nombre}
+                          </h4>
+                          {isBonusLine && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#1E6B43]/15 text-[#1E6B43] text-[10px] font-bold uppercase tracking-wide shrink-0">
+                              Bonificado
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[11px] text-[#6E655F] truncate mt-0.5">
-                          <span>Cant: {line.qty}</span>
+                          <span>Cant: {ev.qty}</span>
                           <span className="mx-1">·</span>
-                          <span>Unit: {formatARS(line.unitPrice)}</span>
-                          {line.variantLabel && (
+                          <span>
+                            {isBonusLine ? "Bonificado ($0)" : `Unit: ${formatARS(ev.unitPrice)}`}
+                          </span>
+                          {ev.isCombo && (
                             <>
                               <span className="mx-1">·</span>
-                              <span>{line.variantLabel}</span>
+                              <span className="text-[#7A1C2E] font-semibold">
+                                {ev.isAutoCombo ? "Combo automático" : "Combo"}
+                              </span>
+                            </>
+                          )}
+                          {liveWine && (
+                            <>
+                              <span className="mx-1">·</span>
+                              <span
+                                className={
+                                  Boolean(liveWine.outOfStock) || liveWine.cantidad <= 0
+                                    ? "text-[#B91C1C] font-semibold"
+                                    : totalParentQtyInCart > liveWine.cantidad
+                                      ? "text-[#B91C1C] font-semibold"
+                                      : ""
+                                }
+                              >
+                                {Boolean(liveWine.outOfStock) || liveWine.cantidad <= 0
+                                  ? "Sin stock"
+                                  : `Stock: ${liveWine.cantidad}`}
+                              </span>
+                            </>
+                          )}
+                          {!ev.isCombo && displayVariantLabel && (
+                            <>
+                              <span className="mx-1">·</span>
+                              <span>{displayVariantLabel}</span>
                             </>
                           )}
                           {hasLineDiscount && (
                             <>
                               <span className="mx-1">·</span>
                               <span className="text-[#1E6B43] font-medium">
-                                Desc. (-{formatARS(lineCalc.discountAmount)})
+                                {!ev.manualDiscountLocked && ev.promoName
+                                  ? `Promo ${ev.promoName} (-${formatARS(ev.discountAmount)})`
+                                  : `Desc. (-${formatARS(ev.discountAmount)})`}
                               </span>
                             </>
                           )}
                         </div>
+
+                        {ev.isCombo && ev.comboComponents && ev.comboComponents.length > 0 && (
+                          <div className="mt-1 flex flex-col gap-0.5 text-[11px] text-[#564243]">
+                            {ev.comboComponents.map((comp, cIdx) => (
+                              <span key={`${ev.key}_c_${cIdx}`} className="truncate">
+                                - {comp.qty * ev.qty}x {comp.nombre}
+                                {comp.variantLabel ? ` (${comp.variantLabel})` : ""}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
 
                       <div className="text-right font-mono tabular-nums flex flex-col items-end shrink-0">
-                        {hasLineDiscount && (
+                        {showStrikethrough && (
                           <span className="text-[10px] text-[#6E655F] line-through leading-none mb-0.5">
-                            {formatARS(lineCalc.grossTotal)}
+                            {formatARS(grossCompare)}
                           </span>
                         )}
-                        <span className="text-xs sm:text-sm font-bold text-[#171412]">
-                          {formatARS(lineCalc.netTotal)}
+                        <span
+                          className={`text-xs sm:text-sm font-bold ${
+                            isBonusLine ? "text-[#1E6B43]" : "text-[#171412]"
+                          }`}
+                        >
+                          {formatARS(ev.lineTotal)}
                         </span>
                       </div>
                     </div>
@@ -2558,60 +3378,85 @@ export default function PosView({
                       <div className="flex items-center gap-1 bg-[#efeeeb] rounded-md p-0.5">
                         <button
                           type="button"
-                          onClick={() => updateCartQty(line.key, -1)}
+                          onClick={() =>
+                            ev.isAutoCombo
+                              ? adjustAutoComboQty(ev, -1)
+                              : updateCartQty(primaryKey, -1)
+                          }
                           aria-label="Restar unidad"
                           className="w-7 h-7 rounded bg-transparent hover:bg-white text-[#171412] flex items-center justify-center transition-colors"
                         >
                           <Minus className="w-3.5 h-3.5" />
                         </button>
                         <span className="w-7 text-center font-mono tabular-nums text-xs font-semibold">
-                          {line.qty}
+                          {ev.qty}
                         </span>
                         <button
                           type="button"
-                          onClick={() => updateCartQty(line.key, 1)}
+                          disabled={isLineAtStockCap}
+                          onClick={() =>
+                            ev.isAutoCombo
+                              ? adjustAutoComboQty(ev, 1)
+                              : updateCartQty(primaryKey, 1)
+                          }
                           aria-label="Sumar unidad"
-                          className="w-7 h-7 rounded bg-transparent hover:bg-white text-[#171412] flex items-center justify-center transition-colors"
+                          className="w-7 h-7 rounded bg-transparent hover:bg-white text-[#171412] disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center transition-colors"
                         >
                           <Plus className="w-3.5 h-3.5" />
                         </button>
                       </div>
 
-                      <div className="flex items-center gap-1">
-                        <span className="text-[11px] text-[#6E655F] font-mono">$</span>
-                        <input
-                          type="number"
-                          min={0}
-                          step={1}
-                          value={line.unitPrice}
-                          aria-label={`Precio unitario de ${line.nombre}`}
-                          onChange={(e) =>
-                            updateCartUnitPrice(line.key, Number(e.target.value))
-                          }
-                          className="w-20 min-h-[30px] px-2 rounded-md border border-[#E6DFD5] bg-white text-right font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                        />
-                      </div>
+                      {isBonusLine ? (
+                        <span className="text-[11px] font-semibold text-[#1E6B43]">
+                          Bonificado · $0
+                        </span>
+                      ) : !ev.isAutoCombo && rawLine ? (
+                        <div className="flex items-center gap-1">
+                          <span className="text-[11px] text-[#6E655F] font-mono">$</span>
+                          <input
+                            type="number"
+                            min={0}
+                            step={1}
+                            value={rawLine.unitPrice}
+                            aria-label={`Precio unitario de ${ev.nombre}`}
+                            onChange={(e) =>
+                              updateCartUnitPrice(primaryKey, Number(e.target.value))
+                            }
+                            className="w-20 min-h-[30px] px-2 rounded-md border border-[#E6DFD5] bg-white text-right font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                          />
+                        </div>
+                      ) : (
+                        <span className="text-[11px] font-medium text-[#1E6B43]">
+                          Ahorro aplicado
+                        </span>
+                      )}
 
                       <div className="flex items-center gap-1.5 shrink-0">
+                        {!isBonusLine && !ev.isAutoCombo && rawLine && (
+                          <button
+                            type="button"
+                            onClick={() => toggleCartLineDiscount(primaryKey)}
+                            aria-label={`Descuento individual para ${ev.nombre}`}
+                            aria-expanded={Boolean(rawLine.discountOpen)}
+                            className={`min-h-[28px] px-2 rounded text-[11px] font-mono tabular-nums font-semibold transition-colors whitespace-nowrap ${
+                              rawLine.manualDiscountLocked && hasLineDiscount
+                                ? "bg-[#ECFDF5] text-[#1E6B43] border border-[#A7F3D0]"
+                                : rawLine.discountOpen
+                                  ? "bg-[#7A1C2E]/10 text-[#7A1C2E] border border-[#7A1C2E]/40"
+                                  : "bg-[#efeeeb] text-[#6E655F] hover:text-[#7A1C2E] hover:bg-[#F2EEE8]"
+                            }`}
+                          >
+                            {discountChipText}
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => toggleCartLineDiscount(line.key)}
-                          aria-label={`Descuento individual para ${line.nombre}`}
-                          aria-expanded={Boolean(line.discountOpen)}
-                          className={`min-h-[28px] px-2 rounded text-[11px] font-mono tabular-nums font-semibold transition-colors whitespace-nowrap ${
-                            hasLineDiscount
-                              ? "bg-[#ECFDF5] text-[#1E6B43] border border-[#A7F3D0]"
-                              : line.discountOpen
-                                ? "bg-[#7A1C2E]/10 text-[#7A1C2E] border border-[#7A1C2E]/40"
-                                : "bg-[#efeeeb] text-[#6E655F] hover:text-[#7A1C2E] hover:bg-[#F2EEE8]"
-                          }`}
-                        >
-                          {discountChipText}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => removeCartLine(line.key)}
-                          aria-label={`Quitar ${line.nombre}`}
+                          onClick={() =>
+                            ev.isAutoCombo
+                              ? adjustAutoComboQty(ev, -ev.qty)
+                              : removeCartLine(primaryKey)
+                          }
+                          aria-label={`Quitar ${ev.nombre}`}
                           className="min-h-[28px] min-w-[28px] rounded text-[#6E655F] hover:text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center shrink-0"
                         >
                           <X className="w-4 h-4" />
@@ -2619,7 +3464,7 @@ export default function PosView({
                       </div>
                     </div>
 
-                    {line.discountOpen && (
+                    {!ev.isAutoCombo && rawLine?.discountOpen && (
                       <div className="rounded-lg border border-[#E6DFD5] bg-white px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 flex-1 min-w-[175px]">
                           <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#F2EEE8] rounded-md shrink-0">
@@ -2627,9 +3472,9 @@ export default function PosView({
                               type="button"
                               onClick={() =>
                                 updateCartLineDiscount(
-                                  line.key,
+                                  primaryKey,
                                   "percent",
-                                  line.discountValue ? String(line.discountValue) : ""
+                                  rawLine.discountValue ? String(rawLine.discountValue) : ""
                                 )
                               }
                               className={`min-h-[28px] w-7 rounded text-xs font-mono font-semibold ${
@@ -2644,9 +3489,9 @@ export default function PosView({
                               type="button"
                               onClick={() =>
                                 updateCartLineDiscount(
-                                  line.key,
+                                  primaryKey,
                                   "amount",
-                                  line.discountValue ? String(line.discountValue) : ""
+                                  rawLine.discountValue ? String(rawLine.discountValue) : ""
                                 )
                               }
                               className={`min-h-[28px] w-7 rounded text-xs font-mono font-semibold ${
@@ -2664,14 +3509,14 @@ export default function PosView({
                             min={0}
                             max={activeDiscountType === "percent" ? 100 : undefined}
                             step={activeDiscountType === "percent" ? "any" : 1}
-                            value={line.discountValue ? line.discountValue : ""}
-                            aria-label={`Valor de descuento para ${line.nombre}`}
+                            value={rawLine.discountValue ? rawLine.discountValue : ""}
+                            aria-label={`Valor de descuento para ${ev.nombre}`}
                             placeholder={
                               activeDiscountType === "percent" ? "Ej. 10%" : "Dto. $"
                             }
                             onChange={(e) =>
                               updateCartLineDiscount(
-                                line.key,
+                                primaryKey,
                                 activeDiscountType,
                                 e.target.value
                               )
@@ -2681,17 +3526,17 @@ export default function PosView({
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0 ml-auto">
-                          {hasLineDiscount && (
+                          {rawLine.manualDiscountLocked && hasLineDiscount && (
                             <span className="text-[11px] font-mono tabular-nums font-semibold text-[#1E6B43]">
-                              -{formatARS(lineCalc.discountAmount)}
+                              -{formatARS(ev.discountAmount)}
                             </span>
                           )}
                           <button
                             type="button"
-                            onClick={() => clearCartLineDiscount(line.key)}
+                            onClick={() => clearCartLineDiscount(primaryKey)}
                             className="min-h-[28px] px-2 rounded-md border border-[#E6DFD5] bg-[#fbf9f6] text-[11px] font-medium text-[#6E655F] hover:text-[#B91C1C]"
                           >
-                            {hasLineDiscount ? "Quitar" : "Cerrar"}
+                            {rawLine.manualDiscountLocked ? "Usar promo / quitar" : "Cerrar"}
                           </button>
                         </div>
                       </div>
@@ -2781,17 +3626,25 @@ export default function PosView({
                 <div className="flex flex-col gap-1 pt-1">
                   <div className="flex items-center justify-between text-[#6E655F]">
                     <span>
-                      Subtotal Bruto ({cart.reduce((a, c) => a + c.qty, 0)} unid.)
+                      Subtotal Bruto ({evalResult.lines.reduce((a, c) => a + c.qty, 0)} unid.)
                     </span>
                     <span className="font-mono tabular-nums text-[#171412]">
                       {formatARS(grossSubtotal)}
                     </span>
                   </div>
-                  {itemsDiscountTotal > 0 && (
+                  {promoSavingsTotal > 0 && (
                     <div className="flex items-center justify-between text-[#1E6B43]">
-                      <span>Descuentos individuales aplicados</span>
+                      <span>Ahorro en promociones / combos</span>
                       <span className="font-mono tabular-nums font-semibold">
-                        -{formatARS(itemsDiscountTotal)}
+                        -{formatARS(promoSavingsTotal)}
+                      </span>
+                    </div>
+                  )}
+                  {manualDiscountTotal > 0 && (
+                    <div className="flex items-center justify-between text-[#1E6B43]">
+                      <span>Descuentos manuales</span>
+                      <span className="font-mono tabular-nums font-semibold">
+                        -{formatARS(manualDiscountTotal)}
                       </span>
                     </div>
                   )}
@@ -3239,20 +4092,24 @@ export default function PosView({
                         variant.precio ??
                         variantPickerWine.precio
                       : variant.precio ?? variantPickerWine.precio;
-                  const vOut = Boolean(variant.outOfStock);
+                  const isParentOut =
+                    Boolean(variantPickerWine.outOfStock) || variantPickerWine.cantidad <= 0;
+                  const vOut = isParentOut || Boolean(variant.outOfStock);
                   const vSold =
                     salesCountByVariantKey.get(`${variantPickerWine.id}__${variant.id}`) ?? 0;
                   return (
                     <button
                       key={variant.id}
                       type="button"
+                      disabled={vOut}
                       onClick={() => {
-                        addItemToCart(variantPickerWine, variant);
-                        setVariantPickerWine(null);
+                        if (addItemToCart(variantPickerWine, variant)) {
+                          setVariantPickerWine(null);
+                        }
                       }}
                       className={`rounded-xl border p-3 flex items-center justify-between gap-3 text-left transition-colors ${
                         vOut
-                          ? "border-[#F59E0B]/45 bg-[#FFFBEB]/60"
+                          ? "border-[#F59E0B]/45 bg-[#FFFBEB]/60 opacity-65 cursor-not-allowed"
                           : "border-[#E6DFD5] bg-[#FAF8F5] hover:border-[#7A1C2E]"
                       }`}
                     >
@@ -3294,11 +4151,13 @@ export default function PosView({
 
               <button
                 type="button"
+                disabled={Boolean(variantPickerWine.outOfStock) || variantPickerWine.cantidad <= 0}
                 onClick={() => {
-                  addItemToCart(variantPickerWine);
-                  setVariantPickerWine(null);
+                  if (addItemToCart(variantPickerWine)) {
+                    setVariantPickerWine(null);
+                  }
                 }}
-                className="mt-1 min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-medium text-[#6E655F]"
+                className="mt-1 min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] disabled:opacity-50 disabled:cursor-not-allowed text-xs font-medium text-[#6E655F]"
               >
                 Agregar producto base ({variantPickerWine.varietal || variantPickerWine.tipo})
               </button>

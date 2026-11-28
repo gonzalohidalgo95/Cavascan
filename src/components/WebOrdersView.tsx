@@ -1,12 +1,15 @@
 import { useMemo, useState } from "react";
 import {
   AlertCircle,
+  Banknote,
   BellRing,
   CheckCircle2,
   ClipboardList,
+  CreditCard,
   MapPin,
   MessageCircle,
   Phone,
+  QrCode,
   Receipt,
   RefreshCw,
   Store,
@@ -27,10 +30,17 @@ interface WebOrdersViewProps {
   onConfirmOrder: (order: WebOrder) => Promise<void>;
   onSendToPos: (order: WebOrder) => void;
   onCancelOrder: (order: WebOrder) => Promise<void>;
+  onUpdateOrderStatus?: (orderId: string, nextStatus: WebOrderStatus) => Promise<void>;
 }
 
 const STATUS_FILTERS: Array<"Todos" | WebOrderStatus> = [
   "Todos",
+  "recibido",
+  "preparado",
+  "facturado",
+  "cobrado",
+  "entregado",
+  "finalizado",
   "Pendiente",
   "Confirmado",
   "Completado",
@@ -39,14 +49,25 @@ const STATUS_FILTERS: Array<"Todos" | WebOrderStatus> = [
 
 function getStatusBadgeClass(status: WebOrderStatus): string {
   switch (status) {
+    case "recibido":
     case "Pendiente":
       return "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]";
+    case "preparado":
     case "Confirmado":
       return "bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]";
+    case "facturado":
+      return "bg-[#F3E8FF] border-[#E9D5FF] text-[#7E22CE]";
+    case "cobrado":
+      return "bg-[#FEF3C7] border-[#FDE68A] text-[#B45309]";
+    case "entregado":
     case "Completado":
       return "bg-[#ECFDF5] border-[#A7F3D0] text-[#1E6B43]";
+    case "finalizado":
+      return "bg-[#E0F2FE] border-[#BAE6FD] text-[#0369A1]";
     case "Cancelado":
       return "bg-[#F5F3F0] border-[#E6DFD5] text-[#6E655F]";
+    default:
+      return "bg-[#FAF8F5] border-[#E6DFD5] text-[#171412]";
   }
 }
 
@@ -67,6 +88,7 @@ export default function WebOrdersView({
   onConfirmOrder,
   onSendToPos,
   onCancelOrder,
+  onUpdateOrderStatus,
 }: WebOrdersViewProps) {
   const [statusFilter, setStatusFilter] = useState<"Todos" | WebOrderStatus>("Todos");
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
@@ -280,22 +302,36 @@ export default function WebOrdersView({
                     </h2>
                   </div>
 
-                  {/* Visual Modality Distinction */}
-                  <div
-                    className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold tracking-wide inline-flex items-center gap-1.5 shrink-0 ${
-                      isDelivery
-                        ? "bg-[#FEF2F2] border-[#FECACA] text-[#7A1C2E]"
-                        : "bg-[#ECFDF5] border-[#A7F3D0] text-[#1E6B43]"
-                    }`}
-                  >
-                    {isDelivery ? (
-                      <Truck className="w-3.5 h-3.5 shrink-0" />
-                    ) : (
-                      <Store className="w-3.5 h-3.5 shrink-0" />
-                    )}
-                    <span>
-                      {isDelivery ? "ENVÍO A DOMICILIO" : "RETIRO EN LOCAL"}
-                    </span>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {/* Visual Modality Distinction */}
+                    <div
+                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold tracking-wide inline-flex items-center gap-1.5 ${
+                        isDelivery
+                          ? "bg-[#FEF2F2] border-[#FECACA] text-[#7A1C2E]"
+                          : "bg-[#ECFDF5] border-[#A7F3D0] text-[#1E6B43]"
+                      }`}
+                    >
+                      {isDelivery ? (
+                        <Truck className="w-3.5 h-3.5 shrink-0" />
+                      ) : (
+                        <Store className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span>
+                        {isDelivery ? "ENVÍO A DOMICILIO" : "RETIRO EN LOCAL"}
+                      </span>
+                    </div>
+
+                    {/* Payment Method Badge */}
+                    <div className="px-2.5 py-1.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-[#171412] text-[11px] font-bold tracking-wide inline-flex items-center gap-1.5">
+                      {order.paymentMethod?.includes("Tarjeta") ? (
+                        <CreditCard className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
+                      ) : order.paymentMethod?.includes("Transferencia") || order.paymentMethod?.includes("QR") ? (
+                        <QrCode className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
+                      ) : (
+                        <Banknote className="w-3.5 h-3.5 text-[#1E6B43] shrink-0" />
+                      )}
+                      <span>{order.paymentMethod || "Efectivo"}</span>
+                    </div>
                   </div>
                 </div>
 
@@ -355,31 +391,70 @@ export default function WebOrdersView({
                 {/* Line Items & Breakdown */}
                 <div className="flex flex-col gap-1.5 text-xs">
                   {order.items.map((item, idx) => {
-                    const wine = winesById.get(item.wineId);
-                    const stockHint =
-                      wine && order.status === "Pendiente"
-                        ? wine.cantidad < item.qty
-                          ? `Stock: ${wine.cantidad}`
-                          : null
-                        : null;
+                    const isCombo = Boolean(
+                      item.comboComponents && item.comboComponents.length > 0
+                    );
+                    let stockHint: string | null = null;
+                    if (order.status === "Pendiente") {
+                      if (isCombo) {
+                        const lacking: string[] = [];
+                        for (const comp of item.comboComponents!) {
+                          const compWine = winesById.get(comp.wineId);
+                          const needed = Math.max(1, Math.round(comp.qty || 1)) * item.qty;
+                          if (compWine && (compWine.outOfStock || compWine.cantidad < needed)) {
+                            lacking.push(`${compWine.nombre}: ${compWine.cantidad}`);
+                          }
+                        }
+                        if (lacking.length > 0) {
+                          stockHint = `Stock ${lacking.join(", ")}`;
+                        }
+                      } else {
+                        const wine = winesById.get(item.wineId);
+                        if (wine && (wine.outOfStock || wine.cantidad < item.qty)) {
+                          stockHint = `Stock: ${wine.cantidad}`;
+                        }
+                      }
+                    }
                     return (
                       <div
                         key={`${item.wineId}_${item.variantId}_${idx}`}
-                        className="flex items-center justify-between gap-2 py-1 border-b border-[#F2EEE8] last:border-b-0 tabular-nums"
+                        className="flex items-start justify-between gap-2 py-1 border-b border-[#F2EEE8] last:border-b-0 tabular-nums"
                       >
-                        <div className="min-w-0 flex-1">
-                          <span className="font-semibold text-[#171412]">
-                            {item.qty} × {item.nombre}
-                          </span>
-                          {item.variantLabel && (
-                            <span className="text-[#6E655F] ml-1">
-                              ({item.variantLabel})
+                        <div className="min-w-0 flex-1 flex flex-col">
+                          <div className="flex flex-wrap items-center gap-x-1">
+                            <span className="font-semibold text-[#171412]">
+                              {item.qty} × {item.nombre}
                             </span>
-                          )}
-                          {stockHint && (
-                            <span className="ml-1.5 px-1.5 py-0.2 rounded bg-[#FEF3C7] text-[#92400E] text-[10px] font-semibold">
-                              {stockHint}
-                            </span>
+                            {isCombo && (
+                              <span className="text-[10px] font-semibold uppercase tracking-wide text-[#7A1C2E]">
+                                · Combo
+                              </span>
+                            )}
+                            {!isCombo && item.variantLabel && (
+                              <span className="text-[#6E655F]">
+                                ({item.variantLabel})
+                              </span>
+                            )}
+                            {!isCombo && item.promoName && (
+                              <span className="text-[11px] font-medium text-[#1E6B43]">
+                                · {item.promoName}
+                              </span>
+                            )}
+                            {stockHint && (
+                              <span className="px-1.5 py-0.2 rounded bg-[#FEF3C7] text-[#92400E] text-[10px] font-semibold">
+                                {stockHint}
+                              </span>
+                            )}
+                          </div>
+                          {isCombo && (
+                            <div className="pl-3 mt-0.5 flex flex-col gap-0.5 text-[11px] text-[#6E655F]">
+                              {item.comboComponents!.map((comp, cIdx) => (
+                                <span key={`${comp.wineId}_${comp.variantId}_${cIdx}`}>
+                                  - {comp.qty * item.qty} × {comp.nombre}
+                                  {comp.variantLabel ? ` (${comp.variantLabel})` : ""}
+                                </span>
+                              ))}
+                            </div>
                           )}
                         </div>
                         <span className="font-mono font-semibold text-[#171412] shrink-0">
@@ -477,6 +552,32 @@ export default function WebOrdersView({
                     {order.stockDeducted && (
                       <span className="font-mono text-[#6E655F]">Stock descontado</span>
                     )}
+                  </div>
+                )}
+
+                {/* Status Selector & Flow */}
+                {onUpdateOrderStatus && (
+                  <div className="pt-2 border-t border-[#E6DFD5]/70 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-[#6E655F]">
+                      Cambiar estado del pedido:
+                    </span>
+                    <select
+                      value={order.status}
+                      disabled={isBusy}
+                      onChange={(e) => void onUpdateOrderStatus(order.id, e.target.value as WebOrderStatus)}
+                      className="min-h-[38px] px-3 rounded-xl border border-[#7A1C2E]/40 bg-[#FAF8F5] text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                    >
+                      <option value="recibido">Recibido</option>
+                      <option value="preparado">Preparado</option>
+                      <option value="facturado">Facturado</option>
+                      <option value="cobrado">Cobrado</option>
+                      <option value="entregado">Entregado</option>
+                      <option value="finalizado">Finalizado</option>
+                      <option value="Pendiente">Pendiente</option>
+                      <option value="Confirmado">Confirmado</option>
+                      <option value="Completado">Completado</option>
+                      <option value="Cancelado">Cancelado</option>
+                    </select>
                   </div>
                 )}
               </article>

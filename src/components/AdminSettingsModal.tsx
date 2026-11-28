@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Bell,
@@ -7,14 +7,19 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
-  Link2,
+  FileText,
+  Image as ImageIcon,
+  Instagram,
+  MapPin,
   MessageCircle,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Store,
   Trash2,
+  Truck,
+  Upload,
   X,
 } from "lucide-react";
 import type { PublicCatalogSummary } from "../types/wine";
@@ -23,12 +28,20 @@ import {
   DEFAULT_PUBLIC_CATALOG_ID,
   DEFAULT_WHATSAPP_NUMBER,
   PUBLIC_STORE_NAME,
+  compressDataUrlForFirestore,
   getCatalogPublicPath,
   getShareableAppOrigin,
-  sanitizeShortUrlAlias,
-  suggestAliasFromStoreName,
+  normalizeInstagramUrlInput,
 } from "../lib/firestoreStore";
+import {
+  applyPendingPwaUpdate,
+  checkForPwaUpdateNow,
+  hasPendingPwaUpdate,
+  subscribePwaUpdateAvailable,
+  type PwaUpdateCheckStatus,
+} from "../lib/pwaUpdate";
 import { formatFirestoreUserError } from "../lib/firebase";
+import { formatARS } from "../lib/storage";
 
 interface AdminSettingsModalProps {
   publishedCatalog: PublicCatalogSummary | null;
@@ -38,18 +51,19 @@ interface AdminSettingsModalProps {
     whatsappNumber: string;
     shortUrl?: string;
     shortUrlAlias?: string;
+    logoDataUrl?: string;
+    logoUrl?: string;
+    storeAddress?: string;
+    googleMapsUrl?: string;
+    instagramUrl?: string;
+    storeInfoText?: string;
+    defaultShippingCost?: number;
+    freeShippingEnabled?: boolean;
+    freeShippingThreshold?: number;
   }) => Promise<PublicCatalogSummary>;
   onOpenPublishCatalog: () => void;
   onClose: () => void;
 }
-
-type ShortenerProviderOption =
-  | "auto"
-  | "spoo.me"
-  | "v.gd"
-  | "da.gd"
-  | "is.gd"
-  | "tinyurl.com";
 
 export default function AdminSettingsModal({
   publishedCatalog,
@@ -57,33 +71,55 @@ export default function AdminSettingsModal({
   onOpenPublishCatalog,
   onClose,
 }: AdminSettingsModalProps) {
-  const initialStoreName = publishedCatalog?.storeName || PUBLIC_STORE_NAME;
-  const [storeName, setStoreName] = useState(initialStoreName);
-  const [ntfyTopic, setNtfyTopic] = useState(
-    publishedCatalog?.ntfyTopic || DEFAULT_NTFY_TOPIC
+  const logoFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [storeName, setStoreName] = useState(
+    publishedCatalog?.storeName || PUBLIC_STORE_NAME
   );
+  const [logoDataUrl, setLogoDataUrl] = useState(
+    publishedCatalog?.logoDataUrl || ""
+  );
+  const [logoUrl, setLogoUrl] = useState(publishedCatalog?.logoUrl || "");
+  const [logoPreviewError, setLogoPreviewError] = useState(false);
+
   const [whatsappNumber, setWhatsappNumber] = useState(
     publishedCatalog?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER
   );
-  const [shortUrl, setShortUrl] = useState(publishedCatalog?.shortUrl || "");
-  const [customAlias, setCustomAlias] = useState(
-    publishedCatalog?.shortUrlAlias || suggestAliasFromStoreName(initialStoreName)
+  const [storeAddress, setStoreAddress] = useState(
+    publishedCatalog?.storeAddress || ""
   );
-  const [shortenerProvider, setShortenerProvider] =
-    useState<ShortenerProviderOption>("auto");
-  const [aliasManuallyEdited, setAliasManuallyEdited] = useState(
-    Boolean(publishedCatalog?.shortUrlAlias)
+  const [googleMapsUrl, setGoogleMapsUrl] = useState(
+    publishedCatalog?.googleMapsUrl || ""
+  );
+  const [instagramUrl, setInstagramUrl] = useState(
+    publishedCatalog?.instagramUrl || ""
+  );
+  const [storeInfoText, setStoreInfoText] = useState(
+    publishedCatalog?.storeInfoText || ""
   );
 
+  const [defaultShippingCostStr, setDefaultShippingCostStr] = useState(
+    publishedCatalog?.defaultShippingCost !== undefined
+      ? String(publishedCatalog.defaultShippingCost)
+      : "0"
+  );
+  const [freeShippingEnabled, setFreeShippingEnabled] = useState(
+    Boolean(publishedCatalog?.freeShippingEnabled)
+  );
+  const [freeShippingThresholdStr, setFreeShippingThresholdStr] = useState(
+    publishedCatalog?.freeShippingThreshold !== undefined
+      ? String(publishedCatalog.freeShippingThreshold)
+      : "0"
+  );
+
+  const [ntfyTopic, setNtfyTopic] = useState(
+    publishedCatalog?.ntfyTopic || DEFAULT_NTFY_TOPIC
+  );
+
+  const [processingLogo, setProcessingLogo] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [generatingShortUrl, setGeneratingShortUrl] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
-  const [shortUrlNotice, setShortUrlNotice] = useState<{
-    type: "ok" | "err";
-    text: string;
-    suggestedAlias?: string;
-  } | null>(null);
 
   const [testingNtfy, setTestingNtfy] = useState(false);
   const [testNotice, setTestNotice] = useState<{
@@ -91,6 +127,22 @@ export default function AdminSettingsModal({
     text: string;
   } | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [updateCheckStatus, setUpdateCheckStatus] = useState<
+    "idle" | "checking" | PwaUpdateCheckStatus
+  >(() => (hasPendingPwaUpdate() ? "update-available" : "idle"));
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+
+  useEffect(() => {
+    return subscribePwaUpdateAvailable(() => {
+      setUpdateCheckStatus("update-available");
+    });
+  }, []);
+
+  const handleCheckSystemUpdate = async () => {
+    setUpdateCheckStatus("checking");
+    const status = await checkForPwaUpdateNow();
+    setUpdateCheckStatus(status);
+  };
 
   const catalogId = publishedCatalog?.catalogId || DEFAULT_PUBLIC_CATALOG_ID;
   const publicPath = getCatalogPublicPath(
@@ -102,24 +154,95 @@ export default function AdminSettingsModal({
     ? `${shareableOrigin}${publicPath}`
     : publicPath;
 
-  const preferredShareUrl = shortUrl.trim() || shareableFullUrl;
-  const cleanAliasPreview = sanitizeShortUrlAlias(customAlias);
   const cleanTopicPreview = ntfyTopic.trim().replace(/[^a-zA-Z0-9_-]/g, "");
   const cleanWaDigits = whatsappNumber.replace(/\D/g, "");
+  const effectiveLogoPreview = logoDataUrl.trim() || logoUrl.trim();
 
-  const handleRestoreDefaults = () => {
-    setStoreName(PUBLIC_STORE_NAME);
-    setNtfyTopic(DEFAULT_NTFY_TOPIC);
-    setWhatsappNumber(DEFAULT_WHATSAPP_NUMBER);
-    setCustomAlias(suggestAliasFromStoreName(PUBLIC_STORE_NAME));
-    setAliasManuallyEdited(false);
+  const clearFeedback = () => {
+    setError(null);
+    setSavedNotice(null);
+  };
+
+  const handleLogoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setError("Seleccioná un archivo de imagen válido (PNG, JPG o WEBP).");
+      return;
+    }
+
+    clearFeedback();
+    setProcessingLogo(true);
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const raw = typeof reader.result === "string" ? reader.result : "";
+        if (!raw) {
+          setError("No se pudo leer la imagen seleccionada.");
+          return;
+        }
+        const compressed = await compressDataUrlForFirestore(raw, 130_000);
+        if (
+          !compressed ||
+          !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(
+            compressed
+          )
+        ) {
+          setError(
+            "La imagen elegida no pudo procesarse o es muy pesada. Probá con un PNG o JPG más liviano."
+          );
+          return;
+        }
+        setLogoDataUrl(compressed);
+        setLogoUrl("");
+        setLogoPreviewError(false);
+      } finally {
+        setProcessingLogo(false);
+      }
+    };
+    reader.onerror = () => {
+      setProcessingLogo(false);
+      setError("Ocurrió un error al leer el archivo del logo.");
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleRemoveLogo = () => {
+    setLogoDataUrl("");
+    setLogoUrl("");
+    setLogoPreviewError(false);
+    clearFeedback();
+  };
+
+  const handleResetToSaved = () => {
+    setStoreName(publishedCatalog?.storeName || PUBLIC_STORE_NAME);
+    setLogoDataUrl(publishedCatalog?.logoDataUrl || "");
+    setLogoUrl(publishedCatalog?.logoUrl || "");
+    setLogoPreviewError(false);
+    setWhatsappNumber(publishedCatalog?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER);
+    setStoreAddress(publishedCatalog?.storeAddress || "");
+    setGoogleMapsUrl(publishedCatalog?.googleMapsUrl || "");
+    setInstagramUrl(publishedCatalog?.instagramUrl || "");
+    setStoreInfoText(publishedCatalog?.storeInfoText || "");
+    setDefaultShippingCostStr(
+      publishedCatalog?.defaultShippingCost !== undefined
+        ? String(publishedCatalog.defaultShippingCost)
+        : "0"
+    );
+    setFreeShippingEnabled(Boolean(publishedCatalog?.freeShippingEnabled));
+    setFreeShippingThresholdStr(
+      publishedCatalog?.freeShippingThreshold !== undefined
+        ? String(publishedCatalog.freeShippingThreshold)
+        : "0"
+    );
+    setNtfyTopic(publishedCatalog?.ntfyTopic || DEFAULT_NTFY_TOPIC);
     setError(null);
     setSavedNotice(null);
     setTestNotice(null);
-    setShortUrlNotice(null);
   };
 
-  const handleCopyLink = async (textToCopy = preferredShareUrl) => {
+  const handleCopyLink = async (textToCopy = shareableFullUrl) => {
     try {
       await navigator.clipboard.writeText(textToCopy);
       setCopiedLink(true);
@@ -144,9 +267,9 @@ export default function AdminSettingsModal({
       const res = await fetch(`https://ntfy.sh/${cleanTopicPreview}`, {
         method: "POST",
         headers: {
-          Title: "Prueba de pedidos - CavaScan",
+          Title: "Prueba de pedidos",
           Priority: "default",
-          Tags: "wine_glass",
+          Tags: "shopping_bags",
           "Content-Type": "text/plain; charset=utf-8",
         },
         body: `Notificación de prueba desde ${storeName.trim() || PUBLIC_STORE_NAME}. Si recibiste este aviso, tu código "${cleanTopicPreview}" está funcionando bien.`,
@@ -168,157 +291,9 @@ export default function AdminSettingsModal({
     }
   };
 
-  const handleGenerateShortUrl = async (
-    overrideAlias?: string,
-    allowRandomFallback = false
-  ) => {
-    setError(null);
-    setSavedNotice(null);
-    setShortUrlNotice(null);
-
-    const trimmedName = storeName.trim();
-    if (!trimmedName) {
-      setShortUrlNotice({
-        type: "err",
-        text: "Ingresá primero el nombre de la empresa.",
-      });
-      return;
-    }
-
-    if (!cleanTopicPreview) {
-      setShortUrlNotice({
-        type: "err",
-        text: "Ingresá un código de ntfy válido antes de guardar.",
-      });
-      return;
-    }
-
-    const trimmedWa = whatsappNumber.trim();
-    if (!/^[+\d\s().-]+$/.test(trimmedWa) || cleanWaDigits.length < 8) {
-      setShortUrlNotice({
-        type: "err",
-        text: "Ingresá un número de WhatsApp válido antes de guardar.",
-      });
-      return;
-    }
-
-    const useRandomOnly = allowRandomFallback || shortenerProvider === "tinyurl.com";
-    const aliasToUse = useRandomOnly
-      ? ""
-      : sanitizeShortUrlAlias(overrideAlias ?? customAlias);
-
-    if (!useRandomOnly && aliasToUse.length < 5) {
-      setShortUrlNotice({
-        type: "err",
-        text: "El alias personalizado debe tener al menos 5 caracteres (letras, números o _).",
-      });
-      return;
-    }
-
-    setGeneratingShortUrl(true);
-    try {
-      const response = await fetch("/api/catalog/short-url", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          targetUrl: shareableFullUrl,
-          customAlias: aliasToUse,
-          allowRandomFallback,
-          provider: shortenerProvider,
-        }),
-      });
-
-      const rawText = await response.text();
-      let data: {
-        shortUrl?: string;
-        aliasUsed?: string;
-        provider?: string;
-        isCustomAlias?: boolean;
-        aliasTaken?: boolean;
-        suggestedAlias?: string;
-        error?: string;
-      } = {};
-      try {
-        data = rawText ? (JSON.parse(rawText) as typeof data) : {};
-      } catch {
-        data = {};
-      }
-
-      if (!response.ok || !data.shortUrl) {
-        setShortUrlNotice({
-          type: "err",
-          text:
-            data.error ||
-            "No se pudo generar el enlace corto en este momento. Probá cambiar de servicio acortador o usar el enlace directo.",
-          suggestedAlias: data.suggestedAlias,
-        });
-        return;
-      }
-
-      const nextAlias = data.aliasUsed || aliasToUse;
-      setShortUrl(data.shortUrl);
-      if (nextAlias) {
-        setCustomAlias(nextAlias);
-      }
-
-      await onSaveSettings({
-        storeName: trimmedName,
-        ntfyTopic: cleanTopicPreview,
-        whatsappNumber: trimmedWa,
-        shortUrl: data.shortUrl,
-        shortUrlAlias: nextAlias,
-      });
-
-      setShortUrlNotice({
-        type: "ok",
-        text: `Enlace corto creado y guardado: ${data.shortUrl}`,
-      });
-    } catch (err) {
-      setShortUrlNotice({
-        type: "err",
-        text: formatFirestoreUserError(
-          err,
-          "Error de conexión al generar el enlace corto."
-        ),
-      });
-    } finally {
-      setGeneratingShortUrl(false);
-    }
-  };
-
-  const handleClearShortUrl = async () => {
-    setError(null);
-    setSavedNotice(null);
-    setShortUrlNotice(null);
-    const trimmedName = storeName.trim() || PUBLIC_STORE_NAME;
-    const trimmedWa = whatsappNumber.trim() || DEFAULT_WHATSAPP_NUMBER;
-    const topic = cleanTopicPreview || DEFAULT_NTFY_TOPIC;
-
-    setSaving(true);
-    try {
-      await onSaveSettings({
-        storeName: trimmedName,
-        ntfyTopic: topic,
-        whatsappNumber: trimmedWa,
-        shortUrl: "",
-        shortUrlAlias: "",
-      });
-      setShortUrl("");
-      setShortUrlNotice({
-        type: "ok",
-        text: "Se quitó el enlace corto. Se usará el enlace amigable con el nombre de la empresa.",
-      });
-    } catch (err) {
-      setError(formatFirestoreUserError(err, "No se pudo quitar el enlace corto."));
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
-    setSavedNotice(null);
+    clearFeedback();
 
     const trimmedName = storeName.trim();
     if (!trimmedName) {
@@ -336,7 +311,73 @@ export default function AdminSettingsModal({
     const trimmedWa = whatsappNumber.trim();
     if (!/^[+\d\s().-]+$/.test(trimmedWa) || cleanWaDigits.length < 8) {
       setError(
-        "Ingresá un número de WhatsApp válido con código de país o área (ej. +5492235246855)."
+        "Ingresá un número de teléfono / WhatsApp válido con código de país o área (ej. +5492235246855)."
+      );
+      return;
+    }
+
+    const trimmedLogoUrl = logoUrl.trim();
+    if (trimmedLogoUrl) {
+      try {
+        const parsed = new URL(trimmedLogoUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          setError("La URL del logo debe comenzar con https:// o http://.");
+          return;
+        }
+      } catch {
+        setError("La URL del logo no es válida. Debe comenzar con https:// o http://.");
+        return;
+      }
+    }
+
+    const trimmedMapsUrl = googleMapsUrl.trim();
+    if (trimmedMapsUrl) {
+      try {
+        const parsed = new URL(trimmedMapsUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          setError("El enlace de Google Maps debe comenzar con https:// o http://.");
+          return;
+        }
+      } catch {
+        setError(
+          "El enlace de Google Maps no es válido. Pegá una URL completa (ej. https://maps.app.goo.gl/...)."
+        );
+        return;
+      }
+    }
+
+    let normalizedInstagramUrl = "";
+    if (instagramUrl.trim()) {
+      try {
+        normalizedInstagramUrl = normalizeInstagramUrlInput(instagramUrl);
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "El enlace o usuario de Instagram no es válido."
+        );
+        return;
+      }
+    }
+
+    const parsedDefaultShipping = Number(
+      defaultShippingCostStr.trim() === "" ? 0 : defaultShippingCostStr
+    );
+    if (!Number.isFinite(parsedDefaultShipping) || parsedDefaultShipping < 0) {
+      setError("Ingresá un costo de envío estándar válido ($0 o mayor).");
+      return;
+    }
+
+    const parsedFreeThreshold = Number(
+      freeShippingThresholdStr.trim() === "" ? 0 : freeShippingThresholdStr
+    );
+    if (!Number.isFinite(parsedFreeThreshold) || parsedFreeThreshold < 0) {
+      setError("Ingresá un monto mínimo válido para Envío Gratis ($0 o mayor).");
+      return;
+    }
+    if (freeShippingEnabled && parsedFreeThreshold <= 0) {
+      setError(
+        "Si activás el envío gratis por monto mínimo, ingresá un monto mayor a $0."
       );
       return;
     }
@@ -347,12 +388,22 @@ export default function AdminSettingsModal({
         storeName: trimmedName,
         ntfyTopic: cleanTopicPreview,
         whatsappNumber: trimmedWa,
-        shortUrl: shortUrl.trim(),
-        shortUrlAlias: cleanAliasPreview,
+        shortUrl: "",
+        shortUrlAlias: "",
+        logoDataUrl: logoDataUrl.trim(),
+        logoUrl: trimmedLogoUrl,
+        storeAddress: storeAddress.trim(),
+        googleMapsUrl: trimmedMapsUrl,
+        instagramUrl: normalizedInstagramUrl,
+        storeInfoText: storeInfoText.trim(),
+        defaultShippingCost: Math.round(parsedDefaultShipping * 100) / 100,
+        freeShippingEnabled,
+        freeShippingThreshold: Math.round(parsedFreeThreshold * 100) / 100,
       });
+      setInstagramUrl(normalizedInstagramUrl);
       setNtfyTopic(cleanTopicPreview);
       setSavedNotice(
-        "Configuración guardada en la nube. Tu catálogo público ya usa los nuevos datos."
+        "Configuración del comercio guardada. Tu catálogo público ya refleja estos cambios."
       );
     } catch (err) {
       setError(
@@ -373,7 +424,7 @@ export default function AdminSettingsModal({
       aria-modal="true"
       aria-labelledby="admin-settings-title"
     >
-      <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl border border-[#E6DFD5] shadow-xl max-h-[92vh] flex flex-col overflow-hidden">
+      <div className="bg-white w-full sm:max-w-2xl rounded-t-3xl sm:rounded-2xl border border-[#E6DFD5] shadow-xl max-h-[92vh] flex flex-col overflow-hidden">
         <div className="px-5 py-4 border-b border-[#E6DFD5] flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center shrink-0">
@@ -384,10 +435,10 @@ export default function AdminSettingsModal({
                 id="admin-settings-title"
                 className="text-lg font-semibold text-[#171412] leading-tight"
               >
-                Panel de administrador
+                Configuración del Comercio
               </h2>
               <p className="text-xs text-[#6E655F] truncate">
-                Empresa, alertas ntfy, WhatsApp y URL corta personalizada
+                Marca, logo, ubicación, envíos y alertas del catálogo público
               </p>
             </div>
           </div>
@@ -395,7 +446,7 @@ export default function AdminSettingsModal({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Cerrar panel de administrador"
+            aria-label="Cerrar configuración del comercio"
             className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-[#6E655F] hover:bg-[#FAF8F5] hover:text-[#171412]"
           >
             <X className="w-5 h-5" />
@@ -403,358 +454,539 @@ export default function AdminSettingsModal({
         </div>
 
         <form onSubmit={handleSubmit} className="flex flex-col flex-1 overflow-y-auto">
-          <div className="p-5 flex flex-col gap-4">
-            {/* Nombre de la empresa */}
-            <div className="flex flex-col gap-1.5">
-              <label
-                htmlFor="admin-store-name"
-                className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5"
-              >
-                <Building2 className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                <span>Nombre de la empresa</span>
-              </label>
-              <input
-                id="admin-store-name"
-                type="text"
-                maxLength={120}
-                required
-                value={storeName}
-                onChange={(e) => {
-                  const nextName = e.target.value;
-                  setStoreName(nextName);
-                  if (!aliasManuallyEdited && !shortUrl) {
-                    setCustomAlias(suggestAliasFromStoreName(nextName));
-                  }
-                  setError(null);
-                  setSavedNotice(null);
-                }}
-                placeholder={PUBLIC_STORE_NAME}
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-              />
-              <p className="text-[11px] text-[#6E655F]">
-                Aparece como título del catálogo, en la vista previa de WhatsApp y en la ruta del sitio.
-              </p>
-            </div>
-
-            {/* Alias corto personalizado (ShortURL) */}
-            <div className="rounded-xl border border-[#7A1C2E]/25 bg-[#7A1C2E]/[0.03] p-3.5 flex flex-col gap-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="admin-short-alias"
-                  className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5"
-                >
-                  <Link2 className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                  <span>Alias de enlace corto (ShortURL)</span>
-                </label>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCustomAlias(suggestAliasFromStoreName(storeName));
-                    setAliasManuallyEdited(false);
-                    setShortUrlNotice(null);
-                  }}
-                  className="text-[11px] font-semibold text-[#7A1C2E] hover:underline"
-                >
-                  Sugerir con empresa
-                </button>
+          <div className="p-5 flex flex-col gap-5">
+            {/* Sección 1: Identidad y Logo */}
+            <section className="rounded-2xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-3.5">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-[#7A1C2E]">
+                <Building2 className="w-3.5 h-3.5" />
+                <span>Identidad del comercio</span>
               </div>
 
-              <div className="flex flex-col gap-1">
+              <div className="flex flex-col gap-1.5">
                 <label
-                  htmlFor="admin-shortener-provider"
-                  className="text-[11px] font-medium text-[#6E655F]"
+                  htmlFor="admin-store-name"
+                  className="text-xs font-semibold text-[#171412]"
                 >
-                  Servicio acortador
+                  Nombre de la empresa *
                 </label>
-                <select
-                  id="admin-shortener-provider"
-                  value={shortenerProvider}
+                <input
+                  id="admin-store-name"
+                  type="text"
+                  maxLength={120}
+                  required
+                  value={storeName}
                   onChange={(e) => {
-                    setShortenerProvider(e.target.value as ShortenerProviderOption);
-                    setShortUrlNotice(null);
+                    setStoreName(e.target.value);
+                    clearFeedback();
                   }}
-                  className="w-full min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                >
-                  <option value="auto">Automático (spoo.me → v.gd → da.gd → TinyURL)</option>
-                  <option value="spoo.me">spoo.me (recomendado · alias con marca)</option>
-                  <option value="v.gd">v.gd (alias con marca)</option>
-                  <option value="da.gd">da.gd (alias con marca)</option>
-                  <option value="is.gd">is.gd (alias con marca)</option>
-                  <option value="tinyurl.com">TinyURL (enlace corto automático)</option>
-                </select>
+                  placeholder={PUBLIC_STORE_NAME}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                />
+                <p className="text-[11px] text-[#6E655F]">
+                  Se muestra en el encabezado del catálogo, en la vista previa al compartir y en los pedidos.
+                </p>
               </div>
 
-              <div className="flex items-stretch gap-2">
-                {shortenerProvider !== "tinyurl.com" && (
-                  <div className="flex-1 flex items-center rounded-xl border border-[#E6DFD5] bg-white overflow-hidden focus-within:border-[#7A1C2E]">
-                    <span className="pl-3 pr-1 text-xs font-mono text-[#6E655F] select-none shrink-0">
-                      {shortenerProvider === "auto" ? "spoo.me/" : `${shortenerProvider}/`}
-                    </span>
-                    <input
-                      id="admin-short-alias"
-                      type="text"
-                      maxLength={30}
-                      value={customAlias}
-                      onChange={(e) => {
-                        setCustomAlias(e.target.value);
-                        setAliasManuallyEdited(true);
-                        setShortUrlNotice(null);
-                      }}
-                      placeholder="hermelinda_vinos"
-                      className="w-full min-h-[42px] pr-3 bg-transparent font-mono text-xs sm:text-sm text-[#171412] focus:outline-none"
-                    />
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  disabled={generatingShortUrl || saving}
-                  onClick={() => void handleGenerateShortUrl()}
-                  className={`min-h-[42px] px-3.5 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] disabled:opacity-60 inline-flex items-center justify-center gap-1.5 shrink-0 ${
-                    shortenerProvider === "tinyurl.com" ? "w-full" : ""
-                  }`}
-                >
-                  {generatingShortUrl ? (
-                    <>
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                      <span>Creando...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>
-                        {shortenerProvider === "tinyurl.com"
-                          ? "Crear con TinyURL"
-                          : shortUrl
-                            ? "Nuevo alias"
-                            : "Crear enlace corto"}
-                      </span>
-                    </>
-                  )}
-                </button>
-              </div>
-
-              <p className="text-[11px] text-[#6E655F]">
-                {shortenerProvider === "tinyurl.com" ? (
-                  <>TinyURL genera un enlace corto automático y estable sin alias manual.</>
-                ) : (
-                  <>
-                    Mínimo 5 caracteres (letras, números o guion bajo <span className="font-mono">_</span>). Vista previa:{" "}
-                    <span className="font-mono text-[#171412]">
-                      https://{shortenerProvider === "auto" ? "spoo.me" : shortenerProvider}/
-                      {cleanAliasPreview || "..."}
-                    </span>
-                  </>
-                )}
-              </p>
-
-              {shortUrl && (
-                <div className="rounded-lg bg-[#ECFDF5] border border-[#A7F3D0] p-2.5 flex flex-col gap-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold text-[#065F46]">
-                      Enlace corto activo para compartir
-                    </span>
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => void handleClearShortUrl()}
-                      title="Quitar enlace corto"
-                      className="text-[11px] text-[#6E655F] hover:text-[#B91C1C] inline-flex items-center gap-1"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                      <span>Quitar</span>
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-2 bg-white border border-[#A7F3D0] rounded-lg px-2.5 py-1.5">
-                    <input
-                      type="text"
-                      readOnly
-                      value={shortUrl}
-                      aria-label="Enlace corto activo"
-                      onFocus={(e) => e.currentTarget.select()}
-                      className="flex-1 text-xs font-mono font-semibold text-[#065F46] bg-transparent focus:outline-none min-w-0"
-                    />
-                  </div>
-                </div>
-              )}
-
-              {shortUrlNotice && (
-                <div
-                  className={`rounded-xl px-3 py-2 text-xs font-medium border flex flex-col gap-2 ${
-                    shortUrlNotice.type === "ok"
-                      ? "bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]"
-                      : "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
-                  }`}
-                >
-                  <span>{shortUrlNotice.text}</span>
-                  {shortUrlNotice.type === "err" && shortUrlNotice.suggestedAlias && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={generatingShortUrl}
-                        onClick={() => {
-                          const next = shortUrlNotice.suggestedAlias || "";
-                          setCustomAlias(next);
-                          setAliasManuallyEdited(true);
-                          void handleGenerateShortUrl(next, false);
-                        }}
-                        className="min-h-[32px] px-2.5 rounded-lg bg-white border border-[#FECACA] text-[11px] font-semibold text-[#7A1C2E] hover:bg-[#FAF8F5]"
-                      >
-                        Probar con «{shortUrlNotice.suggestedAlias}»
-                      </button>
-                      <button
-                        type="button"
-                        disabled={generatingShortUrl}
-                        onClick={() => void handleGenerateShortUrl("", true)}
-                        className="min-h-[32px] px-2.5 rounded-lg bg-white border border-[#E6DFD5] text-[11px] font-medium text-[#171412] hover:bg-[#FAF8F5]"
-                      >
-                        Generar corto automático
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Código de ntfy */}
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="admin-ntfy-topic"
-                  className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5"
-                >
-                  <Bell className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                  <span>Código / tema de ntfy</span>
-                </label>
-
-                <button
-                  type="button"
-                  disabled={testingNtfy || !cleanTopicPreview}
-                  onClick={() => void handleTestNtfy()}
-                  className="text-[11px] font-semibold text-[#7A1C2E] hover:underline disabled:opacity-40"
-                >
-                  {testingNtfy ? "Enviando prueba..." : "Probar notificación"}
-                </button>
-              </div>
-              <input
-                id="admin-ntfy-topic"
-                type="text"
-                maxLength={80}
-                required
-                value={ntfyTopic}
-                onChange={(e) => {
-                  setNtfyTopic(e.target.value);
-                  setError(null);
-                  setSavedNotice(null);
-                  setTestNotice(null);
-                }}
-                placeholder={DEFAULT_NTFY_TOPIC}
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] font-mono text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-              />
-              <p className="text-[11px] text-[#6E655F] font-mono truncate">
-                Destino: https://ntfy.sh/{cleanTopicPreview || "..."}
-              </p>
-              {testNotice && (
-                <div
-                  className={`rounded-xl px-3 py-2 text-xs font-medium border ${
-                    testNotice.type === "ok"
-                      ? "bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]"
-                      : "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
-                  }`}
-                >
-                  {testNotice.text}
-                </div>
-              )}
-            </div>
-
-            {/* Número de WhatsApp */}
-            <div className="flex flex-col gap-1.5">
-              <label
-                htmlFor="admin-whatsapp-number"
-                className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5"
-              >
-                <MessageCircle className="w-3.5 h-3.5 text-[#1E6B43]" />
-                <span>Número de WhatsApp para pedidos</span>
-              </label>
-              <input
-                id="admin-whatsapp-number"
-                type="tel"
-                inputMode="tel"
-                maxLength={25}
-                required
-                value={whatsappNumber}
-                onChange={(e) => {
-                  setWhatsappNumber(e.target.value);
-                  setError(null);
-                  setSavedNotice(null);
-                }}
-                placeholder={DEFAULT_WHATSAPP_NUMBER}
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] font-mono text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-              />
-              <p className="text-[11px] text-[#6E655F] font-mono truncate">
-                Enlace generado: https://wa.me/{cleanWaDigits || "..."}
-              </p>
-            </div>
-
-            {/* Public catalog link summary */}
-            <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3.5 flex flex-col gap-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[#171412]">
-                  {publishedCatalog?.published
-                    ? `Catálogo publicado: «${publishedCatalog.sourceListName}» (${publishedCatalog.itemCount} productos)`
-                    : "Catálogo público aún sin listado publicado"}
+              {/* Logo de la empresa */}
+              <div className="flex flex-col gap-2">
+                <span className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5">
+                  <ImageIcon className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                  <span>Logo de la empresa (opcional)</span>
                 </span>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenPublishCatalog();
-                  }}
-                  className="text-xs font-semibold text-[#7A1C2E] hover:underline inline-flex items-center gap-1"
-                >
-                  <Store className="w-3.5 h-3.5" />
-                  <span>{publishedCatalog?.published ? "Cambiar listado" : "Publicar ahora"}</span>
-                </button>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                  <div className="w-16 h-16 rounded-xl border border-[#E6DFD5] bg-white flex items-center justify-center overflow-hidden shrink-0">
+                    {effectiveLogoPreview && !logoPreviewError ? (
+                      <img
+                        src={effectiveLogoPreview}
+                        alt="Vista previa del logo"
+                        referrerPolicy="no-referrer"
+                        onError={() => setLogoPreviewError(true)}
+                        className="w-full h-full object-contain p-1"
+                      />
+                    ) : (
+                      <Store className="w-6 h-6 text-[#A39991]" />
+                    )}
+                  </div>
+
+                  <div className="flex-1 min-w-0 flex flex-col gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        ref={logoFileInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        onChange={handleLogoFileChange}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={processingLogo}
+                        onClick={() => logoFileInputRef.current?.click()}
+                        className="min-h-[38px] px-3 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        {processingLogo ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#7A1C2E]" />
+                        ) : (
+                          <Upload className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                        )}
+                        <span>{logoDataUrl ? "Cambiar imagen" : "Subir imagen"}</span>
+                      </button>
+
+                      {effectiveLogoPreview && (
+                        <button
+                          type="button"
+                          onClick={handleRemoveLogo}
+                          className="min-h-[38px] px-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] hover:bg-[#FEE2E2] text-xs font-semibold text-[#B91C1C] inline-flex items-center gap-1.5"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Quitar logo</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <input
+                      id="admin-logo-url"
+                      type="url"
+                      maxLength={1000}
+                      value={logoUrl}
+                      onChange={(e) => {
+                        setLogoUrl(e.target.value);
+                        if (e.target.value.trim()) {
+                          setLogoDataUrl("");
+                        }
+                        setLogoPreviewError(false);
+                        clearFeedback();
+                      }}
+                      placeholder="O pegá la URL directa de tu logo (https://...)"
+                      aria-label="URL del logo"
+                      className="w-full min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                    />
+                    {logoPreviewError && effectiveLogoPreview && (
+                      <p className="text-[11px] text-[#B91C1C]">
+                        No se pudo previsualizar la URL ingresada. Verificá que sea un enlace directo a una imagen.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* Sección 2: Contacto, Ubicación y Texto libre */}
+            <section className="rounded-2xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-3.5">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-[#7A1C2E]">
+                <MapPin className="w-3.5 h-3.5" />
+                <span>Contacto, ubicación e información del local</span>
               </div>
 
-              <p className="text-[11px] text-[#6E655F] font-mono truncate">
-                URL directa: {shareableFullUrl}
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor="admin-whatsapp-number"
+                  className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5"
+                >
+                  <MessageCircle className="w-3.5 h-3.5 text-[#1E6B43]" />
+                  <span>Teléfono / WhatsApp de contacto y pedidos *</span>
+                </label>
+                <input
+                  id="admin-whatsapp-number"
+                  type="tel"
+                  inputMode="tel"
+                  maxLength={25}
+                  required
+                  value={whatsappNumber}
+                  onChange={(e) => {
+                    setWhatsappNumber(e.target.value);
+                    clearFeedback();
+                  }}
+                  placeholder={DEFAULT_WHATSAPP_NUMBER}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white font-mono text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                />
+                <p className="text-[11px] text-[#6E655F] font-mono truncate">
+                  Enlace WhatsApp: https://wa.me/{cleanWaDigits || "..."}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="admin-store-address"
+                    className="text-xs font-semibold text-[#171412]"
+                  >
+                    Dirección física del local
+                  </label>
+                  <input
+                    id="admin-store-address"
+                    type="text"
+                    maxLength={240}
+                    value={storeAddress}
+                    onChange={(e) => {
+                      setStoreAddress(e.target.value);
+                      clearFeedback();
+                    }}
+                    placeholder="Ej. Av. Colón 2450, Mar del Plata"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                  />
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="admin-google-maps-url"
+                    className="text-xs font-semibold text-[#171412]"
+                  >
+                    Enlace de Google Maps
+                  </label>
+                  <input
+                    id="admin-google-maps-url"
+                    type="url"
+                    maxLength={500}
+                    value={googleMapsUrl}
+                    onChange={(e) => {
+                      setGoogleMapsUrl(e.target.value);
+                      clearFeedback();
+                    }}
+                    placeholder="https://maps.app.goo.gl/..."
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor="admin-instagram-url"
+                  className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5"
+                >
+                  <Instagram className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                  <span>Instagram (usuario o enlace)</span>
+                </label>
+                <input
+                  id="admin-instagram-url"
+                  type="text"
+                  maxLength={300}
+                  value={instagramUrl}
+                  onChange={(e) => {
+                    setInstagramUrl(e.target.value);
+                    clearFeedback();
+                  }}
+                  placeholder="@mi_comercio o https://instagram.com/mi_comercio"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                />
+                <p className="text-[11px] text-[#6E655F]">
+                  Podés pegar el enlace completo o escribir directamente @usuario.
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor="admin-store-info-text"
+                  className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5"
+                >
+                  <FileText className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                  <span>Información adicional (horarios, medios de pago, avisos)</span>
+                </label>
+                <textarea
+                  id="admin-store-info-text"
+                  rows={3}
+                  maxLength={1500}
+                  value={storeInfoText}
+                  onChange={(e) => {
+                    setStoreInfoText(e.target.value);
+                    clearFeedback();
+                  }}
+                  placeholder="Ej. Lunes a sábado de 9 a 20 hs. Aceptamos efectivo, transferencia, débito y QR."
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#E6DFD5] bg-white text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E] resize-y"
+                />
+                <p className="text-[11px] text-[#6E655F] text-right tabular-nums">
+                  {storeInfoText.length} / 1500
+                </p>
+              </div>
+            </section>
+
+            {/* Sección 3: Configuración de envíos */}
+            <section className="rounded-2xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-3.5">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-[#7A1C2E]">
+                <Truck className="w-3.5 h-3.5" />
+                <span>Configuración de envíos</span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="admin-default-shipping-cost"
+                    className="text-xs font-semibold text-[#171412]"
+                  >
+                    Costo de envío estándar ($ ARS)
+                  </label>
+                  <input
+                    id="admin-default-shipping-cost"
+                    type="number"
+                    min="0"
+                    step="1"
+                    inputMode="numeric"
+                    value={defaultShippingCostStr}
+                    onChange={(e) => {
+                      setDefaultShippingCostStr(e.target.value);
+                      clearFeedback();
+                    }}
+                    placeholder="0"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white font-mono text-sm tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                  />
+                  <p className="text-[11px] text-[#6E655F]">
+                    Se aplica cuando no definís zonas por barrio o como tarifa base de envío a domicilio.
+                  </p>
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="admin-free-shipping-threshold"
+                      className="text-xs font-semibold text-[#171412]"
+                    >
+                      Monto mínimo para Envío Gratis ($)
+                    </label>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={freeShippingEnabled}
+                      onClick={() => {
+                        setFreeShippingEnabled((prev) => !prev);
+                        clearFeedback();
+                      }}
+                      className={`min-h-[28px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                        freeShippingEnabled
+                          ? "bg-[#1E6B43] border-[#1E6B43] text-white"
+                          : "bg-white border-[#E6DFD5] text-[#6E655F]"
+                      }`}
+                    >
+                      {freeShippingEnabled ? "Activo" : "Desactivado"}
+                    </button>
+                  </div>
+
+                  <input
+                    id="admin-free-shipping-threshold"
+                    type="number"
+                    min="0"
+                    step="1"
+                    inputMode="numeric"
+                    disabled={!freeShippingEnabled}
+                    value={freeShippingThresholdStr}
+                    onChange={(e) => {
+                      setFreeShippingThresholdStr(e.target.value);
+                      clearFeedback();
+                    }}
+                    placeholder="Ej. 45000"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white font-mono text-sm tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E] disabled:bg-[#F2EEE8] disabled:text-[#8C827A]"
+                  />
+                  <p className="text-[11px] text-[#6E655F]">
+                    {freeShippingEnabled
+                      ? Number(freeShippingThresholdStr) > 0
+                        ? `Envío en $0 al superar ${formatARS(Number(freeShippingThresholdStr))}.`
+                        : "Ingresá un monto mínimo mayor a $0."
+                      : "Activá esta regla para bonificar el envío según el subtotal del carrito."}
+                  </p>
+                </div>
+              </div>
+            </section>
+
+            {/* Sección 4: Notificaciones ntfy & Enlace público */}
+            <section className="rounded-2xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-3.5">
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="admin-ntfy-topic"
+                    className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5"
+                  >
+                    <Bell className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                    <span>Código / tema de notificaciones ntfy *</span>
+                  </label>
+
+                  <button
+                    type="button"
+                    disabled={testingNtfy || !cleanTopicPreview}
+                    onClick={() => void handleTestNtfy()}
+                    className="text-[11px] font-semibold text-[#7A1C2E] hover:underline disabled:opacity-40"
+                  >
+                    {testingNtfy ? "Enviando prueba..." : "Probar notificación"}
+                  </button>
+                </div>
+                <input
+                  id="admin-ntfy-topic"
+                  type="text"
+                  maxLength={80}
+                  required
+                  value={ntfyTopic}
+                  onChange={(e) => {
+                    setNtfyTopic(e.target.value);
+                    clearFeedback();
+                    setTestNotice(null);
+                  }}
+                  placeholder={DEFAULT_NTFY_TOPIC}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white font-mono text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                />
+                <p className="text-[11px] text-[#6E655F] font-mono truncate">
+                  Destino: https://ntfy.sh/{cleanTopicPreview || "..."}
+                </p>
+                {testNotice && (
+                  <div
+                    className={`rounded-xl px-3 py-2 text-xs font-medium border ${
+                      testNotice.type === "ok"
+                        ? "bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]"
+                        : "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
+                    }`}
+                  >
+                    {testNotice.text}
+                  </div>
+                )}
+              </div>
+
+              <div className="pt-3 border-t border-[#E6DFD5] flex flex-col gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#171412]">
+                    {publishedCatalog?.published
+                      ? `Catálogo publicado: «${publishedCatalog.sourceListName}» (${publishedCatalog.itemCount} productos)`
+                      : "Catálogo público aún sin listado publicado"}
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenPublishCatalog();
+                    }}
+                    className="text-xs font-semibold text-[#7A1C2E] hover:underline inline-flex items-center gap-1"
+                  >
+                    <Store className="w-3.5 h-3.5" />
+                    <span>
+                      {publishedCatalog?.published ? "Cambiar listado" : "Publicar ahora"}
+                    </span>
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-[#6E655F] font-mono truncate">
+                  URL directa: {shareableFullUrl}
+                </p>
+
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyLink(shareableFullUrl)}
+                    className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8] inline-flex items-center gap-1.5"
+                  >
+                    {copiedLink ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-[#1E6B43]" />
+                        <span className="text-[#065F46]">¡Enlace copiado!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                        <span>Copiar enlace del catálogo</span>
+                      </>
+                    )}
+                  </button>
+
+                  <a
+                    href={publicPath}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8] inline-flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 text-[#6E655F]" />
+                    <span>Vista previa</span>
+                  </a>
+                </div>
+              </div>
+            </section>
+
+            {/* Sección 5: Actualizaciones del sistema */}
+            <section className="rounded-2xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-3">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-[#7A1C2E]">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Versión y actualizaciones del sistema</span>
+              </div>
+
+              <p className="text-xs text-[#6E655F] leading-relaxed">
+                Cuando publiquemos mejoras, las actualizaciones solo renuevan la aplicación en tu dispositivo. Tu base de datos en la nube (artículos, ventas, clientes y proveedores) no se modifica ni se borra.
               </p>
 
-              <div className="flex flex-wrap items-center gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => void handleCopyLink(preferredShareUrl)}
-                  className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8] inline-flex items-center gap-1.5"
+                  disabled={updateCheckStatus === "checking" || applyingUpdate}
+                  onClick={() => void handleCheckSystemUpdate()}
+                  className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-60"
                 >
-                  {copiedLink ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-[#1E6B43]" />
-                      <span className="text-[#065F46]">¡Enlace copiado!</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                      <span>
-                        {shortUrl ? "Copiar enlace corto" : "Copiar enlace del catálogo"}
-                      </span>
-                    </>
-                  )}
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 text-[#7A1C2E] ${
+                      updateCheckStatus === "checking" ? "animate-spin" : ""
+                    }`}
+                  />
+                  <span>
+                    {updateCheckStatus === "checking"
+                      ? "Buscando..."
+                      : "Buscar actualización"}
+                  </span>
                 </button>
 
-                <a
-                  href={publicPath}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8] inline-flex items-center gap-1.5"
-                >
-                  <ExternalLink className="w-3.5 h-3.5 text-[#6E655F]" />
-                  <span>Vista previa</span>
-                </a>
+                {updateCheckStatus === "update-available" && (
+                  <button
+                    type="button"
+                    disabled={applyingUpdate}
+                    onClick={() => {
+                      setApplyingUpdate(true);
+                      void applyPendingPwaUpdate();
+                    }}
+                    className="min-h-[40px] px-4 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${applyingUpdate ? "animate-spin" : ""}`}
+                    />
+                    <span>
+                      {applyingUpdate ? "Actualizando..." : "Actualizar ahora"}
+                    </span>
+                  </button>
+                )}
               </div>
-            </div>
+
+              {updateCheckStatus === "up-to-date" && (
+                <div className="rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] px-3 py-2 text-xs font-medium text-[#065F46] flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>Tenés la última versión instalada. Tus datos siguen intactos.</span>
+                </div>
+              )}
+
+              {updateCheckStatus === "update-available" && (
+                <div className="rounded-xl bg-white border border-[#E6DFD5] px-3 py-2 text-xs font-medium text-[#171412] flex items-center gap-2">
+                  <RefreshCw className="w-4 h-4 text-[#7A1C2E] shrink-0" />
+                  <span>
+                    Hay una nueva actualización lista para aplicar sin alterar tu base de datos.
+                  </span>
+                </div>
+              )}
+
+              {updateCheckStatus === "offline" && (
+                <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2 text-xs font-medium text-[#92400E] flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>Sin conexión a internet. Conectate para verificar actualizaciones.</span>
+                </div>
+              )}
+
+              {updateCheckStatus === "unsupported" && (
+                <div className="rounded-xl bg-white border border-[#E6DFD5] px-3 py-2 text-xs text-[#6E655F] flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>
+                    La verificación automática no está disponible en esta vista; recargá la página si necesitás ver cambios recientes.
+                  </span>
+                </div>
+              )}
+
+              {updateCheckStatus === "error" && (
+                <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-3 py-2 text-xs font-medium text-[#B91C1C] flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>
+                    No pudimos verificar actualizaciones en este momento. Intentá nuevamente.
+                  </span>
+                </div>
+              )}
+            </section>
 
             {error && (
               <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-3.5 py-2.5 text-xs font-medium text-[#B91C1C] flex items-start gap-2">
@@ -774,12 +1006,12 @@ export default function AdminSettingsModal({
           <div className="px-5 py-4 border-t border-[#E6DFD5] bg-[#FAF8F5] flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
-              disabled={saving || generatingShortUrl}
-              onClick={handleRestoreDefaults}
+              disabled={saving}
+              onClick={handleResetToSaved}
               className="min-h-[42px] px-3 rounded-xl text-xs font-medium text-[#6E655F] hover:text-[#171412] inline-flex items-center gap-1.5 disabled:opacity-50"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              <span>Valores iniciales</span>
+              <span>Restablecer</span>
             </button>
 
             <div className="flex items-center gap-2">
@@ -793,7 +1025,7 @@ export default function AdminSettingsModal({
 
               <button
                 type="submit"
-                disabled={saving || generatingShortUrl}
+                disabled={saving || processingLogo}
                 className="min-h-[44px] px-5 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] disabled:opacity-60 inline-flex items-center gap-2"
               >
                 {saving ? (

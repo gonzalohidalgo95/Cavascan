@@ -22,7 +22,7 @@ import {
 } from "./firebase";
 import { sanitizeFirestoreId } from "./firestoreStore";
 import {
-  DEFAULT_TRIAL_TENANT_CONFIG,
+  DEFAULT_PENDING_TENANT_CONFIG,
   getPlanPresetConfig,
   isSuperAdminEmail,
   SAAS_PLANS,
@@ -124,14 +124,24 @@ function docToSaasTenant(id: string, data: Record<string, unknown>): SaasTenant 
       : "trial";
 
   const status: SaasTenantStatus =
-    data.status === "suspended" ? "suspended" : "active";
+    data.status === "suspended"
+      ? "suspended"
+      : data.status === "pending"
+        ? "pending"
+        : "active";
 
+  const defaultMod = status === "active";
   const modRaw = (data.modules as Record<string, unknown> | undefined) ?? {};
   const modules: SaasModuleFlags = {
-    posSales: modRaw.posSales !== false,
-    publicCatalog: modRaw.publicCatalog !== false,
-    webOrders: modRaw.webOrders !== false,
-    advancedReports: modRaw.advancedReports !== false,
+    posSales: typeof modRaw.posSales === "boolean" ? modRaw.posSales : defaultMod,
+    publicCatalog: typeof modRaw.publicCatalog === "boolean" ? modRaw.publicCatalog : defaultMod,
+    webOrders: typeof modRaw.webOrders === "boolean" ? modRaw.webOrders : defaultMod,
+    advancedReports: typeof modRaw.advancedReports === "boolean" ? modRaw.advancedReports : defaultMod,
+    inventory: typeof modRaw.inventory === "boolean" ? modRaw.inventory : defaultMod,
+    suppliers: typeof modRaw.suppliers === "boolean" ? modRaw.suppliers : defaultMod,
+    customers: typeof modRaw.customers === "boolean" ? modRaw.customers : defaultMod,
+    purchases: typeof modRaw.purchases === "boolean" ? modRaw.purchases : defaultMod,
+    employees: typeof modRaw.employees === "boolean" ? modRaw.employees : defaultMod,
   };
 
   return {
@@ -271,12 +281,13 @@ export async function ensureSaasTenantForOwner(
   const preset = superAdmin
     ? getPlanPresetConfig("full")
     : {
-        planId: DEFAULT_TRIAL_TENANT_CONFIG.planId,
-        modules: { ...DEFAULT_TRIAL_TENANT_CONFIG.modules },
-        limite_productos: DEFAULT_TRIAL_TENANT_CONFIG.limite_productos,
-        limite_ventas_mes: DEFAULT_TRIAL_TENANT_CONFIG.limite_ventas_mes,
-        limite_empleados: DEFAULT_TRIAL_TENANT_CONFIG.limite_empleados,
+        planId: DEFAULT_PENDING_TENANT_CONFIG.planId,
+        modules: { ...DEFAULT_PENDING_TENANT_CONFIG.modules },
+        limite_productos: DEFAULT_PENDING_TENANT_CONFIG.limite_productos,
+        limite_ventas_mes: DEFAULT_PENDING_TENANT_CONFIG.limite_ventas_mes,
+        limite_empleados: DEFAULT_PENDING_TENANT_CONFIG.limite_empleados,
       };
+  const initialStatus: SaasTenantStatus = superAdmin ? "active" : "pending";
 
   const nowIso = new Date().toISOString();
   const localFallback: SaasTenant = {
@@ -284,7 +295,7 @@ export async function ensureSaasTenantForOwner(
     ownerEmail: cleanEmail,
     storeName: cleanStoreName,
     planId: preset.planId,
-    status: "active",
+    status: initialStatus,
     expiresAt: "",
     modules: preset.modules,
     limite_productos: preset.limite_productos,
@@ -308,7 +319,7 @@ export async function ensureSaasTenantForOwner(
       ownerEmail: cleanEmail,
       storeName: cleanStoreName,
       planId: preset.planId,
-      status: "active",
+      status: initialStatus,
       expiresAt: "",
       modules: preset.modules,
       limite_productos: preset.limite_productos,
@@ -326,6 +337,32 @@ export async function ensureSaasTenantForOwner(
     }
     handleFirestoreError(err, OperationType.WRITE, path);
   }
+}
+
+export function subscribeCurrentEmployeeLink(
+  userEmail: string,
+  onUpdate: (emp: EmployeeLink | null) => void
+): () => void {
+  const emailLower = normalizeEmailDocId(userEmail);
+  if (!isValidEmployeeEmailFormat(emailLower)) {
+    return () => undefined;
+  }
+  const path = `employeeDirectory/${emailLower}`;
+  return subscribeResilientDoc(
+    doc(db, "employeeDirectory", emailLower),
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      onUpdate(docToEmployeeLink(snap.id, snap.data() as Record<string, unknown>));
+    },
+    (err) => {
+      if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) return;
+      console.warn(`Employee realtime link warning (${path}):`, err);
+    },
+    path
+  );
 }
 
 export function subscribeTenantEntitlement(
@@ -415,13 +452,23 @@ export async function updateSaasTenantBySuperAdmin(
       ownerEmail: normalizeEmailDocId(tenant.ownerEmail),
       storeName: clampStr(tenant.storeName, 120) || "Comercio",
       planId: tenant.planId,
-      status: tenant.status === "suspended" ? "suspended" : "active",
+      status:
+        tenant.status === "suspended"
+          ? "suspended"
+          : tenant.status === "pending"
+            ? "pending"
+            : "active",
       expiresAt: cleanExp,
       modules: {
         posSales: Boolean(tenant.modules.posSales),
         publicCatalog: Boolean(tenant.modules.publicCatalog),
         webOrders: Boolean(tenant.modules.webOrders),
         advancedReports: Boolean(tenant.modules.advancedReports),
+        inventory: Boolean(tenant.modules.inventory),
+        suppliers: Boolean(tenant.modules.suppliers),
+        customers: Boolean(tenant.modules.customers),
+        purchases: Boolean(tenant.modules.purchases),
+        employees: Boolean(tenant.modules.employees),
       },
       limite_productos: clampInt(tenant.limite_productos, 0, 100_000, 150),
       limite_ventas_mes: clampInt(tenant.limite_ventas_mes, 0, 1_000_000, 300),
@@ -431,7 +478,11 @@ export async function updateSaasTenantBySuperAdmin(
     };
 
     if (snap.exists()) {
-      await updateDoc(ref, payload);
+      const existingData = snap.data();
+      await updateDoc(ref, {
+        ...payload,
+        createdAt: existingData.createdAt ?? serverTimestamp(),
+      });
     } else {
       await setDoc(ref, {
         ...payload,

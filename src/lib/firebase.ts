@@ -1,8 +1,11 @@
 import { initializeApp } from "firebase/app";
+import { initializeAppCheck, ReCaptchaV3Provider } from "firebase/app-check";
 import { getAuth, GoogleAuthProvider, type User } from "firebase/auth";
 import {
   clearIndexedDbPersistence,
+  disableNetwork,
   doc,
+  enableNetwork,
   getDoc,
   getDocFromServer,
   getFirestore,
@@ -12,6 +15,7 @@ import {
   persistentMultipleTabManager,
   serverTimestamp,
   setDoc,
+  setLogLevel,
   terminate,
   updateDoc,
   type DocumentData,
@@ -26,12 +30,28 @@ import firebaseConfig from "../../firebase-applet-config.json";
 
 const app = initializeApp(firebaseConfig);
 
+const appCheckSiteKey = (import.meta.env.VITE_FIREBASE_APPCHECK_SITE_KEY || "").trim();
+if (typeof window !== "undefined" && appCheckSiteKey) {
+  try {
+    initializeAppCheck(app, {
+      provider: new ReCaptchaV3Provider(appCheckSiteKey),
+      isTokenAutoRefreshEnabled: true,
+    });
+  } catch {
+    // Non-blocking: continue if App Check fails to initialize in restricted environments
+  }
+}
+
+// Suppress internal @firebase/firestore console.error spam on transient offline/WebChannel drops;
+// app-level permission/validation failures still log via handleFirestoreError.
+setLogLevel("silent");
+
 function createFirestoreInstance(): Firestore {
   try {
     return initializeFirestore(
       app,
       {
-        experimentalAutoDetectLongPolling: true,
+        experimentalForceLongPolling: true,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -43,7 +63,7 @@ function createFirestoreInstance(): Firestore {
       return initializeFirestore(
         app,
         {
-          experimentalAutoDetectLongPolling: true,
+          experimentalForceLongPolling: true,
         },
         firebaseConfig.firestoreDatabaseId
       );
@@ -172,7 +192,7 @@ export function subscribeResilientSnapshot<T>(
   let currentUnsub: Unsubscribe | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retryCount = 0;
-  const MAX_RETRIES = 3;
+  const MAX_RETRIES = 5;
 
   const attach = () => {
     if (disposed) return;
@@ -198,7 +218,7 @@ export function subscribeResilientSnapshot<T>(
           }
           if (retryCount < MAX_RETRIES) {
             retryCount += 1;
-            const delayMs = 250 * retryCount + Math.floor(Math.random() * 450);
+            const delayMs = 300 * retryCount + Math.floor(Math.random() * 500);
             if (retryCount === 1) {
               console.warn(
                 `Firestore listener target conflict on ${pathLabel}; re-subscribing...`
@@ -210,11 +230,10 @@ export function subscribeResilientSnapshot<T>(
             }, delayMs);
             return;
           }
-          void recoverCorruptedFirestoreCacheOnce().then((reloading) => {
-            if (!reloading && !disposed) {
-              onError(err);
-            }
-          });
+          console.warn(
+            `Firestore listener target conflict persisted on ${pathLabel}; keeping active session without auto-reload.`
+          );
+          onError(err);
           return;
         }
         onError(err);
@@ -325,6 +344,8 @@ export function handleFirestoreError(
     }
   } else if (isFirestoreTargetConflictError(error)) {
     console.warn("Firestore target ID conflict:", path);
+  } else if (isFirestoreOfflineError(error)) {
+    console.warn("Firestore offline/unavailable (local-first mode):", path);
   } else {
     console.error("Firestore Error: ", JSON.stringify(errInfo));
   }
@@ -354,11 +375,7 @@ export async function testConnection(): Promise<boolean> {
     }
     return true;
   } catch (error) {
-    if (
-      error instanceof Error &&
-      (error.message.includes("the client is offline") ||
-        error.message.includes("Could not reach Cloud Firestore backend"))
-    ) {
+    if (isFirestoreOfflineError(error)) {
       console.warn("Firestore connection check: operating offline until backend responds.");
       return false;
     }
@@ -366,12 +383,26 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
-void testConnection();
-
 if (typeof window !== "undefined") {
-  window.addEventListener("online", () => {
-    void testConnection().catch(() => undefined);
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    void disableNetwork(db).catch(() => undefined);
+  } else {
+    void testConnection();
+  }
+
+  window.addEventListener("offline", () => {
+    void disableNetwork(db).catch(() => undefined);
   });
+
+  window.addEventListener("online", () => {
+    void enableNetwork(db)
+      .catch(() => undefined)
+      .finally(() => {
+        void testConnection().catch(() => undefined);
+      });
+  });
+} else {
+  void testConnection();
 }
 
 export async function ensureUserProfile(user: User): Promise<void> {

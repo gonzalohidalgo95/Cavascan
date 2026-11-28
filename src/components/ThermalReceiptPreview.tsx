@@ -1,15 +1,18 @@
 import type { PosSale, PosTicketTemplate } from "../types/wine";
+import type { CreditNote } from "../types/erp";
 import { formatARS } from "../lib/storage";
 import { formatTicketNumber } from "../lib/posPrinter";
 
 interface ThermalReceiptPreviewProps {
-  sale: PosSale;
+  sale?: PosSale;
+  creditNote?: CreditNote;
   template: PosTicketTemplate;
   printMode?: boolean;
 }
 
 export default function ThermalReceiptPreview({
   sale,
+  creditNote,
   template,
   printMode = false,
 }: ThermalReceiptPreviewProps) {
@@ -34,6 +37,156 @@ export default function ThermalReceiptPreview({
   const initialMonogram =
     (template.storeTitle || "H").trim().slice(0, 1).toUpperCase() || "H";
 
+  const monoFamilyStyle = printMode
+    ? { fontFamily: 'ui-monospace, "Consolas", "Liberation Mono", "Courier New", monospace' }
+    : undefined;
+
+  if (creditNote) {
+    const formattedNcDate = new Date(creditNote.createdAt).toLocaleString("es-AR", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+
+    return (
+      <div
+        style={
+          printMode
+            ? {
+                width: widthCss,
+                margin: 0,
+                padding: "2.5mm 3mm",
+                color: "#000000",
+                backgroundColor: "#ffffff",
+                ...monoFamilyStyle,
+              }
+            : { color: "#000000" }
+        }
+        className={`${
+          printMode
+            ? "bg-white text-black font-mono"
+            : `${screenWidthClass} mx-auto bg-white text-black font-mono px-4 py-5 border border-[#E6DFD5] shadow-sm rounded-sm`
+        } ${fontSizeClass} select-text antialiased-none`}
+      >
+        {/* Header */}
+        <div className="text-center flex flex-col items-center gap-0.5 text-black">
+          {template.showLogoMonogram && (
+            <div className="w-8 h-8 rounded-full border-2 border-black flex items-center justify-center font-serif font-bold text-base text-black mb-1">
+              {initialMonogram}
+            </div>
+          )}
+          {template.storeTitle.trim() && (
+            <p className={`${titleClass} font-bold tracking-tight text-black`}>
+              {template.storeTitle}
+            </p>
+          )}
+          {template.address.trim() && (
+            <p className="text-[0.95em] font-medium text-black">{template.address}</p>
+          )}
+          {template.phone.trim() && (
+            <p className="text-[0.95em] font-medium text-black">Tel: {template.phone}</p>
+          )}
+          {template.cuitOrSocial.trim() && (
+            <p className="text-[0.95em] font-medium text-black">
+              {template.cuitOrSocial}
+            </p>
+          )}
+        </div>
+
+        {/* Nota de Credito Banner */}
+        <div className="my-2.5 py-1.5 border-y-[1.5px] border-dashed border-black text-center font-bold tracking-wide text-[0.95em] uppercase text-black">
+          NOTA DE CRÉDITO INTERNA
+          {template.nonFiscalLegend.trim() ? ` · ${template.nonFiscalLegend}` : ""}
+        </div>
+
+        {/* Meta */}
+        <div className="pb-2 mb-2 border-b-[1.5px] border-dashed border-black flex flex-col gap-0.5 text-black">
+          <div className="flex items-center justify-between gap-2 text-[0.95em] font-semibold">
+            <span>NC {formatTicketNumber(creditNote.noteNumber)}</span>
+            <span className="tabular-nums">{formattedNcDate}</span>
+          </div>
+          {creditNote.saleTicketNumber > 0 && (
+            <p className="text-[0.95em] font-medium text-black">
+              Ref. Ticket: {formatTicketNumber(creditNote.saleTicketNumber)}
+            </p>
+          )}
+          {creditNote.customerName.trim() && (
+            <p className="text-[0.95em] font-medium text-black">
+              Cliente: {creditNote.customerName}
+            </p>
+          )}
+          <p className="text-[0.9em] font-semibold text-black">
+            {creditNote.creditToAccount
+              ? "Destino: Saldo a favor en Cuenta Corriente"
+              : "Destino: Devolución / Reintegro"}
+          </p>
+        </div>
+
+        {/* Returned Items */}
+        <div className="flex flex-col gap-2 pb-2 border-b-[1.5px] border-dashed border-black text-black">
+          <div className="flex items-center justify-between text-[0.88em] font-bold uppercase text-black">
+            <span>Art. devuelto</span>
+            <span>Crédito</span>
+          </div>
+          {creditNote.items.map((item, idx) => {
+            const fullName = item.variantLabel
+              ? `${item.nombre} (${item.variantLabel})`
+              : item.nombre;
+            return (
+              <div key={`${item.wineId}_${item.variantId}_${idx}`} className="flex flex-col">
+                <span className="font-bold text-black leading-snug">{fullName}</span>
+                {item.comboComponents &&
+                  item.comboComponents.map((comp, cIdx) => (
+                    <span
+                      key={`${comp.wineId}_${comp.variantId}_${cIdx}`}
+                      className="pl-2 text-[0.88em] text-black leading-tight"
+                    >
+                      - {comp.qty * item.qty}x {comp.nombre}
+                      {comp.variantLabel ? ` (${comp.variantLabel})` : ""}
+                    </span>
+                  ))}
+                <div className="flex items-baseline justify-between gap-2 tabular-nums font-medium text-black">
+                  <span className="pl-2 text-[0.95em]">
+                    {item.qty} x {formatARS(item.unitPrice)}
+                  </span>
+                  <span className="font-bold">{formatARS(item.lineTotal)}</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Total */}
+        <div className="py-2 flex flex-col gap-1 tabular-nums text-black">
+          <div className="flex items-baseline justify-between text-[1.24em] font-bold pt-0.5 text-black">
+            <span>TOTAL ACRED.</span>
+            <span>{formatARS(creditNote.total)}</span>
+          </div>
+          {creditNote.notes.trim() && (
+            <p className="text-[0.9em] text-black mt-1">
+              Obs: {creditNote.notes}
+            </p>
+          )}
+        </div>
+
+        {(template.footerLine1.trim() || template.footerLine2.trim()) && (
+          <div className="mt-2.5 pt-2 border-t-[1.5px] border-dashed border-black text-center flex flex-col gap-1 text-[0.92em] text-black">
+            {template.footerLine1.trim() && (
+              <p className="font-bold">{template.footerLine1}</p>
+            )}
+            {template.footerLine2.trim() && (
+              <p className="font-medium">{template.footerLine2}</p>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (!sale) return null;
+
   const formattedDate = new Date(sale.createdAt).toLocaleString("es-AR", {
     day: "2-digit",
     month: "2-digit",
@@ -41,10 +194,6 @@ export default function ThermalReceiptPreview({
     hour: "2-digit",
     minute: "2-digit",
   });
-
-  const monoFamilyStyle = printMode
-    ? { fontFamily: 'ui-monospace, "Consolas", "Liberation Mono", "Courier New", monospace' }
-    : undefined;
 
   return (
     <div
@@ -154,6 +303,11 @@ export default function ThermalReceiptPreview({
                 ? `Dto. ${item.discountValue}% (-${formatARS(itemDto)})`
                 : `Dto. -${formatARS(itemDto)}`
               : "";
+          const isComboItem = Boolean(
+            item.comboComponents && item.comboComponents.length > 0
+          );
+          const promoLabel =
+            item.promoName && !isComboItem ? `Promo: ${item.promoName}` : "";
           return (
             <div key={`${item.wineId}_${item.variantId}_${idx}`} className="flex flex-col">
               {template.showUnitBreakdown ? (
@@ -166,6 +320,16 @@ export default function ThermalReceiptPreview({
                       Cod: {item.codigoBarra}
                     </span>
                   )}
+                  {isComboItem &&
+                    item.comboComponents!.map((comp, cIdx) => (
+                      <span
+                        key={`${comp.wineId}_${comp.variantId}_${cIdx}`}
+                        className="pl-2 text-[0.88em] text-black leading-tight"
+                      >
+                        - {comp.qty * item.qty}x {comp.nombre}
+                        {comp.variantLabel ? ` (${comp.variantLabel})` : ""}
+                      </span>
+                    ))}
                   <div className="flex items-baseline justify-between gap-2 tabular-nums font-medium text-black">
                     <span className="pl-2 text-[0.95em]">
                       {item.qty} x {formatARS(item.unitPrice)}
@@ -179,6 +343,11 @@ export default function ThermalReceiptPreview({
                       <span className="font-bold">{formatARS(item.lineTotal)}</span>
                     </span>
                   </div>
+                  {promoLabel && (
+                    <span className="pl-2 text-[0.85em] font-semibold text-black">
+                      {promoLabel}
+                    </span>
+                  )}
                   {dtoText && (
                     <span className="pl-2 text-[0.88em] font-semibold text-black tabular-nums">
                       {dtoText}
@@ -195,6 +364,21 @@ export default function ThermalReceiptPreview({
                       {formatARS(item.lineTotal)}
                     </span>
                   </div>
+                  {isComboItem &&
+                    item.comboComponents!.map((comp, cIdx) => (
+                      <span
+                        key={`${comp.wineId}_${comp.variantId}_${cIdx}`}
+                        className="pl-2 text-[0.88em] text-black leading-tight"
+                      >
+                        - {comp.qty * item.qty}x {comp.nombre}
+                        {comp.variantLabel ? ` (${comp.variantLabel})` : ""}
+                      </span>
+                    ))}
+                  {promoLabel && (
+                    <span className="pl-2 text-[0.85em] font-semibold text-black">
+                      {promoLabel}
+                    </span>
+                  )}
                   {dtoText && (
                     <span className="pl-2 text-[0.88em] font-semibold text-black tabular-nums">
                       {dtoText}

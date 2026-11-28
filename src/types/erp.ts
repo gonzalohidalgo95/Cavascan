@@ -7,7 +7,7 @@ export type ArticlesSubTab =
 
 export type SuppliersSubTab = "add" | "list" | "debts" | "payments";
 
-export type CustomersSubTab = "add" | "list" | "debts";
+export type CustomersSubTab = "add" | "list" | "debts" | "credit_notes";
 
 export type PurchasesSubTab = "register" | "control";
 
@@ -79,6 +79,8 @@ export type CustomerMovementPaymentMethod =
   | "Cuenta Corriente"
   | "Efectivo"
   | "Transferencia"
+  | "Cheque"
+  | "Nota de Credito"
   | "QR"
   | "Posnet Debito"
   | "Posnet Credito"
@@ -87,11 +89,14 @@ export type CustomerMovementPaymentMethod =
 export const CUSTOMER_PAYMENT_METHODS: CustomerMovementPaymentMethod[] = [
   "Efectivo",
   "Transferencia",
+  "Cheque",
   "QR",
   "Posnet Debito",
   "Posnet Credito",
   "Otro",
 ];
+
+export type CheckStatus = "pending" | "cleared" | "rejected";
 
 export interface Supplier {
   id: string;
@@ -201,6 +206,20 @@ export interface PurchaseRecord {
   updatedAt: string;
 }
 
+export interface PurchasePriceDecision {
+  wineId: string;
+  updateCost: boolean;
+  newCost: number | null;
+  updateRetail: boolean;
+  newRetail: number | null;
+  newRetailMarkupMode?: "percent" | "fixed";
+  newRetailMarkupValue?: number | null;
+  updateWholesale: boolean;
+  newWholesale: number | null;
+  newWholesaleMarkupMode?: "percent" | "fixed";
+  newWholesaleMarkupValue?: number | null;
+}
+
 export interface SupplierPayment {
   id: string;
   supplierId: string;
@@ -213,6 +232,12 @@ export interface SupplierPayment {
   isFullPayment: boolean;
   reference: string;
   notes: string;
+  checkNumber?: string;
+  checkBank?: string;
+  checkDueDate?: string;
+  checkStatus?: CheckStatus;
+  checkStatusUpdatedAt?: string;
+  checkRejectionReason?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -230,8 +255,106 @@ export interface CustomerDebtMovement {
   paymentMethod: CustomerMovementPaymentMethod;
   reference: string;
   notes: string;
+  checkNumber?: string;
+  checkBank?: string;
+  checkDueDate?: string;
+  checkStatus?: CheckStatus;
+  checkStatusUpdatedAt?: string;
+  checkRejectionReason?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CreditNoteComboComponent {
+  wineId: string;
+  variantId: string;
+  nombre: string;
+  variantLabel: string;
+  qty: number;
+}
+
+export interface CreditNoteItem {
+  wineId: string;
+  variantId: string;
+  nombre: string;
+  variantLabel: string;
+  codigoBarra: string;
+  qty: number;
+  unitPrice: number;
+  lineTotal: number;
+  comboComponents?: CreditNoteComboComponent[];
+}
+
+export interface CreditNote {
+  id: string;
+  noteNumber: number;
+  customerId: string;
+  customerName: string;
+  saleId: string;
+  saleTicketNumber: number;
+  movementDate: string;
+  items: CreditNoteItem[];
+  subtotal: number;
+  total: number;
+  creditToAccount: boolean;
+  notes: string;
+  status: "emitted";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function getEffectiveCheckStatus(
+  record: {
+    method?: string;
+    paymentMethod?: string;
+    checkDueDate?: string;
+    checkStatus?: CheckStatus;
+  },
+  todayIso = getTodayIsoDate()
+): CheckStatus {
+  const m = record.method || record.paymentMethod || "";
+  if (m !== "Cheque") return "cleared";
+  if (record.checkStatus === "rejected") return "rejected";
+  if (record.checkStatus === "cleared") return "cleared";
+  if (record.checkDueDate && /^\d{4}-\d{2}-\d{2}$/.test(record.checkDueDate)) {
+    return record.checkDueDate <= todayIso ? "cleared" : "pending";
+  }
+  return "cleared";
+}
+
+export function isEffectiveSupplierPayment(
+  payment: SupplierPayment,
+  todayIso = getTodayIsoDate()
+): boolean {
+  if (payment.method !== "Cheque") return true;
+  return (
+    getEffectiveCheckStatus(
+      {
+        method: payment.method,
+        checkDueDate: payment.checkDueDate,
+        checkStatus: payment.checkStatus,
+      },
+      todayIso
+    ) === "cleared"
+  );
+}
+
+export function isEffectiveCustomerSettlement(
+  movement: CustomerDebtMovement,
+  todayIso = getTodayIsoDate()
+): boolean {
+  if (movement.kind !== "payment") return true;
+  if (movement.paymentMethod !== "Cheque") return true;
+  return (
+    getEffectiveCheckStatus(
+      {
+        paymentMethod: movement.paymentMethod,
+        checkDueDate: movement.checkDueDate,
+        checkStatus: movement.checkStatus,
+      },
+      todayIso
+    ) === "cleared"
+  );
 }
 
 export function getTodayIsoDate(): string {
@@ -382,3 +505,88 @@ export function computePurchaseTotals(
     total,
   };
 }
+
+export interface ErpAlertConfig {
+  suppliersChecksEnabled: boolean;
+  suppliersChecksDays: number;
+  suppliersDebtsEnabled: boolean;
+  suppliersDebtsDays: number;
+  suppliersOverdueEnabled: boolean;
+  customersChecksEnabled: boolean;
+  customersChecksDays: number;
+  customersDebtsEnabled: boolean;
+  customersDebtsDays: number;
+  customersOverdueEnabled: boolean;
+  updatedAt?: string;
+}
+
+export const DEFAULT_ERP_ALERT_CONFIG: ErpAlertConfig = {
+  suppliersChecksEnabled: true,
+  suppliersChecksDays: 7,
+  suppliersDebtsEnabled: true,
+  suppliersDebtsDays: 7,
+  suppliersOverdueEnabled: true,
+  customersChecksEnabled: true,
+  customersChecksDays: 7,
+  customersDebtsEnabled: true,
+  customersDebtsDays: 7,
+  customersOverdueEnabled: true,
+};
+
+function clampAlertDays(val: unknown, fallback = 7): number {
+  const num = Math.round(Number(val));
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(90, Math.max(1, num));
+}
+
+export function sanitizeErpAlertConfig(
+  raw?: Partial<ErpAlertConfig> | null
+): ErpAlertConfig {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_ERP_ALERT_CONFIG };
+  }
+  return {
+    suppliersChecksEnabled:
+      typeof raw.suppliersChecksEnabled === "boolean"
+        ? raw.suppliersChecksEnabled
+        : DEFAULT_ERP_ALERT_CONFIG.suppliersChecksEnabled,
+    suppliersChecksDays: clampAlertDays(
+      raw.suppliersChecksDays,
+      DEFAULT_ERP_ALERT_CONFIG.suppliersChecksDays
+    ),
+    suppliersDebtsEnabled:
+      typeof raw.suppliersDebtsEnabled === "boolean"
+        ? raw.suppliersDebtsEnabled
+        : DEFAULT_ERP_ALERT_CONFIG.suppliersDebtsEnabled,
+    suppliersDebtsDays: clampAlertDays(
+      raw.suppliersDebtsDays,
+      DEFAULT_ERP_ALERT_CONFIG.suppliersDebtsDays
+    ),
+    suppliersOverdueEnabled:
+      typeof raw.suppliersOverdueEnabled === "boolean"
+        ? raw.suppliersOverdueEnabled
+        : DEFAULT_ERP_ALERT_CONFIG.suppliersOverdueEnabled,
+    customersChecksEnabled:
+      typeof raw.customersChecksEnabled === "boolean"
+        ? raw.customersChecksEnabled
+        : DEFAULT_ERP_ALERT_CONFIG.customersChecksEnabled,
+    customersChecksDays: clampAlertDays(
+      raw.customersChecksDays,
+      DEFAULT_ERP_ALERT_CONFIG.customersChecksDays
+    ),
+    customersDebtsEnabled:
+      typeof raw.customersDebtsEnabled === "boolean"
+        ? raw.customersDebtsEnabled
+        : DEFAULT_ERP_ALERT_CONFIG.customersDebtsEnabled,
+    customersDebtsDays: clampAlertDays(
+      raw.customersDebtsDays,
+      DEFAULT_ERP_ALERT_CONFIG.customersDebtsDays
+    ),
+    customersOverdueEnabled:
+      typeof raw.customersOverdueEnabled === "boolean"
+        ? raw.customersOverdueEnabled
+        : DEFAULT_ERP_ALERT_CONFIG.customersOverdueEnabled,
+    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : undefined,
+  };
+}
+

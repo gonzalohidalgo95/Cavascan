@@ -102,6 +102,9 @@
         "wholesaleMarkupValue": {
           "type": "number"
         },
+        "precioSugeridoBodega": {
+          "type": "number"
+        },
         "precioEtiqueta": {
           "type": "number"
         },
@@ -148,8 +151,19 @@
         },
         "codigoBarra": {
           "type": "string",
-          "description": "Código de barras EAN/UPC o código alfanumérico interno para punto de venta",
+          "description": "Código de barras EAN/UPC o código alfanumérico interno (por unidad) para punto de venta",
           "maxLength": 64
+        },
+        "codigoBarraCaja": {
+          "type": "string",
+          "description": "Código de barras de caja completa o pack (aplica equivalencia de unidadesPorCaja)",
+          "maxLength": 64
+        },
+        "unidadesPorCaja": {
+          "type": "integer",
+          "description": "Cantidad de unidades por caja o pack para cálculo de equivalencia al escanear",
+          "minimum": 1,
+          "maximum": 10000
         },
         "variants": {
           "type": "array",
@@ -511,6 +525,39 @@
           "maxLength": 40,
           "pattern": "^[a-zA-Z0-9_\\-]*$"
         },
+        "logoDataUrl": {
+          "type": "string",
+          "maxLength": 180000
+        },
+        "logoUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "storeAddress": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "googleMapsUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "instagramUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "storeInfoText": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "defaultShippingCost": {
+          "type": "number"
+        },
+        "freeShippingEnabled": {
+          "type": "boolean"
+        },
+        "freeShippingThreshold": {
+          "type": "number"
+        },
         "shippingZones": {
           "type": "array",
           "description": "Zonas de envío configuradas con nombre y costo",
@@ -623,6 +670,9 @@
         "published": {
           "type": "boolean"
         },
+        "stock": {
+          "type": "integer"
+        },
         "outOfStock": {
           "type": "boolean"
         },
@@ -713,7 +763,25 @@
               "discountType": { "type": "string", "enum": ["percent", "amount"] },
               "discountValue": { "type": "number" },
               "discountAmount": { "type": "number" },
-              "lineTotal": { "type": "number" }
+              "lineTotal": { "type": "number" },
+              "promoId": { "type": "string", "maxLength": 128 },
+              "promoName": { "type": "string", "maxLength": 150 },
+              "promoType": { "type": "string", "enum": ["combo", "product_qty", "winery_qty", "category_qty"] },
+              "comboComponents": {
+                "type": "array",
+                "maxItems": 30,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "wineId": { "type": "string", "maxLength": 128 },
+                    "variantId": { "type": "string", "maxLength": 128 },
+                    "nombre": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "variantLabel": { "type": "string", "maxLength": 120 },
+                    "qty": { "type": "integer" }
+                  },
+                  "required": ["wineId", "variantId", "nombre", "variantLabel", "qty"]
+                }
+              }
             },
             "required": ["wineId", "variantId", "nombre", "variantLabel", "codigoBarra", "qty", "unitPrice", "lineTotal"]
           }
@@ -837,6 +905,43 @@
         "autoCut",
         "transferAlias",
         "nextTicketNumber",
+        "updatedAt"
+      ]
+    },
+    "ErpAlertConfig": {
+      "title": "ErpAlertConfig",
+      "description": "Visual alert thresholds for deferred checks and upcoming/overdue supplier and customer debts",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "suppliersChecksEnabled": { "type": "boolean" },
+        "suppliersChecksDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+        "suppliersDebtsEnabled": { "type": "boolean" },
+        "suppliersDebtsDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+        "suppliersOverdueEnabled": { "type": "boolean" },
+        "customersChecksEnabled": { "type": "boolean" },
+        "customersChecksDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+        "customersDebtsEnabled": { "type": "boolean" },
+        "customersDebtsDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+        "customersOverdueEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "suppliersChecksEnabled",
+        "suppliersChecksDays",
+        "suppliersDebtsEnabled",
+        "suppliersDebtsDays",
+        "suppliersOverdueEnabled",
+        "customersChecksEnabled",
+        "customersChecksDays",
+        "customersDebtsEnabled",
+        "customersDebtsDays",
+        "customersOverdueEnabled",
         "updatedAt"
       ]
     },
@@ -987,6 +1092,12 @@
         "isFullPayment": { "type": "boolean" },
         "reference": { "type": "string", "maxLength": 120 },
         "notes": { "type": "string", "maxLength": 500 },
+        "checkNumber": { "type": "string", "maxLength": 64 },
+        "checkBank": { "type": "string", "maxLength": 100 },
+        "checkDueDate": { "type": "string", "maxLength": 32 },
+        "checkStatus": { "type": "string", "enum": ["pending", "cleared", "rejected"] },
+        "checkStatusUpdatedAt": { "type": "string", "maxLength": 64 },
+        "checkRejectionReason": { "type": "string", "maxLength": 300 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -1033,9 +1144,15 @@
         "movementDate": { "type": "string", "minLength": 1, "maxLength": 32 },
         "dueDate": { "type": "string", "maxLength": 32 },
         "amount": { "type": "number" },
-        "paymentMethod": { "type": "string", "enum": ["Cuenta Corriente", "Efectivo", "Transferencia", "QR", "Posnet Debito", "Posnet Credito", "Otro"] },
+        "paymentMethod": { "type": "string", "enum": ["Cuenta Corriente", "Efectivo", "Transferencia", "Cheque", "Nota de Credito", "QR", "Posnet Debito", "Posnet Credito", "Otro"] },
         "reference": { "type": "string", "maxLength": 120 },
         "notes": { "type": "string", "maxLength": 500 },
+        "checkNumber": { "type": "string", "maxLength": 64 },
+        "checkBank": { "type": "string", "maxLength": 100 },
+        "checkDueDate": { "type": "string", "maxLength": 32 },
+        "checkStatus": { "type": "string", "enum": ["pending", "cleared", "rejected"] },
+        "checkStatusUpdatedAt": { "type": "string", "maxLength": 64 },
+        "checkRejectionReason": { "type": "string", "maxLength": 300 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -1063,6 +1180,7 @@
         "streetAddress": { "type": "string", "maxLength": 200 },
         "floorApartment": { "type": "string", "maxLength": 80 },
         "references": { "type": "string", "maxLength": 250 },
+        "paymentMethod": { "type": "string", "maxLength": 50 },
         "items": {
           "type": "array",
           "maxItems": 100,
@@ -1075,7 +1193,25 @@
               "variantLabel": { "type": "string", "maxLength": 120 },
               "qty": { "type": "integer" },
               "unitPrice": { "type": "number" },
-              "lineTotal": { "type": "number" }
+              "lineTotal": { "type": "number" },
+              "promoId": { "type": "string", "maxLength": 128 },
+              "promoName": { "type": "string", "maxLength": 150 },
+              "promoType": { "type": "string", "enum": ["combo", "product_qty", "winery_qty", "category_qty"] },
+              "comboComponents": {
+                "type": "array",
+                "maxItems": 30,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "wineId": { "type": "string", "maxLength": 128 },
+                    "variantId": { "type": "string", "maxLength": 128 },
+                    "nombre": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "variantLabel": { "type": "string", "maxLength": 120 },
+                    "qty": { "type": "integer" }
+                  },
+                  "required": ["wineId", "variantId", "nombre", "variantLabel", "qty"]
+                }
+              }
             },
             "required": ["wineId", "variantId", "nombre", "variantLabel", "qty", "unitPrice", "lineTotal"]
           }
@@ -1106,7 +1242,7 @@
         "ownerEmail": { "type": "string", "format": "email", "maxLength": 200 },
         "storeName": { "type": "string", "maxLength": 120 },
         "planId": { "type": "string", "enum": ["trial", "inicial", "comercio", "full"] },
-        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "status": { "type": "string", "enum": ["pending", "active", "suspended"] },
         "expiresAt": { "type": "string", "maxLength": 32 },
         "modules": {
           "type": "object",
@@ -1176,6 +1312,165 @@
         "whatsapp", "paymentGateway", "applicantUid", "status", "notes",
         "createdAt", "updatedAt"
       ]
+    },
+    "PromotionRule": {
+      "title": "PromotionRule",
+      "description": "Promotional combo, per-product quantity discount, per-winery/brand mixed scale, or per-category mixed scale",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "description": { "type": "string", "maxLength": 400 },
+        "type": { "type": "string", "enum": ["combo", "product_qty", "winery_qty", "category_qty"] },
+        "active": { "type": "boolean" },
+        "applyInPos": { "type": "boolean" },
+        "applyInCatalog": { "type": "boolean" },
+        "startsAt": { "type": "string", "maxLength": 32 },
+        "endsAt": { "type": "string", "maxLength": 32 },
+        "comboBarcode": { "type": "string", "maxLength": 64 },
+        "comboPrice": { "type": "number" },
+        "imageDataUrl": { "type": "string", "maxLength": 180000 },
+        "imageUrl": { "type": "string", "maxLength": 1000 },
+        "comboComponents": { "type": "array", "maxItems": 30 },
+        "targetWineIds": { "type": "array", "maxItems": 150 },
+        "targetWineries": { "type": "array", "maxItems": 80 },
+        "targetCategories": { "type": "array", "maxItems": 80 },
+        "tiers": { "type": "array", "maxItems": 15 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "ownerId", "name", "description", "type", "active",
+        "applyInPos", "applyInCatalog", "startsAt", "endsAt",
+        "comboBarcode", "comboPrice", "imageDataUrl", "imageUrl",
+        "comboComponents", "targetWineIds", "targetWineries", "targetCategories", "tiers",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "PublicCatalogPromotion": {
+      "title": "PublicCatalogPromotion",
+      "description": "Public read-only projection of an active web promotion/combo on a published storefront catalog",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "catalogId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "description": { "type": "string", "maxLength": 400 },
+        "type": { "type": "string", "enum": ["combo", "product_qty", "winery_qty", "category_qty"] },
+        "active": { "type": "boolean" },
+        "published": { "type": "boolean" },
+        "startsAt": { "type": "string", "maxLength": 32 },
+        "endsAt": { "type": "string", "maxLength": 32 },
+        "comboPrice": { "type": "number" },
+        "imageDataUrl": { "type": "string", "maxLength": 180000 },
+        "imageUrl": { "type": "string", "maxLength": 1000 },
+        "comboComponents": { "type": "array", "maxItems": 30 },
+        "targetWineIds": { "type": "array", "maxItems": 150 },
+        "targetWineries": { "type": "array", "maxItems": 80 },
+        "targetCategories": { "type": "array", "maxItems": 80 },
+        "tiers": { "type": "array", "maxItems": 15 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "catalogId", "ownerId", "name", "description", "type", "active", "published",
+        "startsAt", "endsAt", "comboPrice", "imageDataUrl", "imageUrl",
+        "comboComponents", "targetWineIds", "targetWineries", "targetCategories", "tiers", "updatedAt"
+      ]
+    },
+    "CreditNote": {
+      "title": "CreditNote",
+      "description": "Internal credit note and stock return receipt linked to a POS sale and optional customer account credit",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "noteNumber": { "type": "integer" },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "saleId": { "type": "string", "maxLength": 128 },
+        "saleTicketNumber": { "type": "integer" },
+        "movementDate": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "items": { "type": "array", "maxItems": 100 },
+        "subtotal": { "type": "number" },
+        "total": { "type": "number" },
+        "creditToAccount": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["emitted"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "ownerId", "noteNumber", "customerId", "customerName", "saleId",
+        "saleTicketNumber", "movementDate", "items", "subtotal", "total",
+        "creditToAccount", "notes", "status", "createdAt", "updatedAt"
+      ]
+    },
+    "GlobalCatalogProduct": {
+      "title": "GlobalCatalogProduct",
+      "description": "Shared collaborative master beverage catalog entry enriched by Super-Admin and tenant uploads",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dedupeKey": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "nombre": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "bodega": { "type": "string", "maxLength": 150 },
+        "bodegaNorm": { "type": "string", "maxLength": 150 },
+        "varietal": { "type": "string", "maxLength": 120 },
+        "tipo": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "cosecha": { "type": "string", "maxLength": 32 },
+        "region": { "type": "string", "maxLength": 150 },
+        "volumen": { "type": "string", "maxLength": 40 },
+        "codigoBarra": { "type": "string", "maxLength": 64 },
+        "codigoBarraCaja": { "type": "string", "maxLength": 64 },
+        "unidadesPorCaja": { "type": "integer" },
+        "imageDataUrl": { "type": "string", "maxLength": 180000 },
+        "imageUrl": { "type": "string", "maxLength": 1000 },
+        "precioReferencia": { "type": "number" },
+        "precioSugeridoBodega": { "type": "number" },
+        "searchTokens": { "type": "array", "maxItems": 40 },
+        "sourceType": { "type": "string", "enum": ["super_admin", "collaborative_import", "collaborative_manual"] },
+        "verifiedBySuperAdmin": { "type": "boolean" },
+        "updatedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "dedupeKey", "nombre", "bodega", "bodegaNorm", "varietal", "tipo",
+        "cosecha", "region", "volumen", "codigoBarra", "codigoBarraCaja",
+        "unidadesPorCaja", "imageDataUrl", "imageUrl", "precioReferencia",
+        "precioSugeridoBodega", "searchTokens", "sourceType", "verifiedBySuperAdmin",
+        "updatedByUid", "createdAt", "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable append-only audit log recording critical tenant inventory, pricing, POS, web order, employee, and backup restore events",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "actorRole": { "type": "string", "enum": ["owner", "employee", "superadmin"] },
+        "action": {
+          "type": "string",
+          "enum": [
+            "wine_update", "wine_batch_price_update", "wine_delete", "wine_clear_all",
+            "pos_sale_void", "pos_sale_delete", "web_order_confirm", "web_order_cancel",
+            "employee_add", "employee_toggle", "employee_remove", "backup_restore", "import_commit"
+          ]
+        },
+        "targetType": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "ownerId", "actorUid", "actorEmail", "actorRole",
+        "action", "targetType", "targetId", "summary", "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -1227,6 +1522,18 @@
       },
       "description": "Sanitized public catalog wine items (no internal fields) readable without login"
     },
+    "/publicCatalogs/{catalogId}/promotions/{promoId}": {
+      "schema": {
+        "$ref": "#/entities/PublicCatalogPromotion"
+      },
+      "description": "Published promotions and combos readable without login on the public catalog"
+    },
+    "/promotions/{promoId}": {
+      "schema": {
+        "$ref": "#/entities/PromotionRule"
+      },
+      "description": "Tenant promotional combos, product quantity tiers, and winery quantity rules"
+    },
     "/posSales/{saleId}": {
       "schema": {
         "$ref": "#/entities/PosSale"
@@ -1238,6 +1545,12 @@
         "$ref": "#/entities/PosConfig"
       },
       "description": "Editable non-fiscal 80mm receipt template and POS settings per owner (employees may read and increment nextTicketNumber)"
+    },
+    "/erpAlertConfigs/{userId}": {
+      "schema": {
+        "$ref": "#/entities/ErpAlertConfig"
+      },
+      "description": "Visual alert preferences for deferred checks and upcoming debts in Suppliers and Customers modules"
     },
     "/suppliers/{supplierId}": {
       "schema": {
@@ -1292,6 +1605,24 @@
         "$ref": "#/entities/PlanRequest"
       },
       "description": "Commercial plan acquisition requests submitted from public landing page and managed by Super-Admin"
+    },
+    "/creditNotes/{noteId}": {
+      "schema": {
+        "$ref": "#/entities/CreditNote"
+      },
+      "description": "Internal credit notes and stock return receipts scoped to owner tenant"
+    },
+    "/globalCatalog/{productId}": {
+      "schema": {
+        "$ref": "#/entities/GlobalCatalogProduct"
+      },
+      "description": "Shared collaborative master beverage catalog readable by signed-in users and verified-protected for Super-Admin"
+    },
+    "/auditLogs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/AuditLog"
+      },
+      "description": "Append-only immutable audit log scoped to tenant owner and readable by owner or Super-Admin"
     }
   }
 }

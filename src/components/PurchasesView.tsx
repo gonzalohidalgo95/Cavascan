@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Building2,
@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Cloud,
   CreditCard,
   ListChecks,
   PackagePlus,
@@ -29,14 +30,23 @@ import {
   PURCHASE_TAX_PRESETS,
   resolveTermDays,
   type PaymentTermType,
+  type PurchasePriceDecision,
   type PurchaseReceiptType,
   type PurchaseRecord,
   type PurchaseScheduleItem,
   type PurchasesSubTab,
   type Supplier,
 } from "../types/erp";
-import type { WineItem } from "../types/wine";
-import { normalizeBarcode } from "../lib/barcodeUtils";
+import {
+  computePriceFromCostAndMarkup,
+  type PriceMarkupMode,
+  type WineItem,
+} from "../types/wine";
+import {
+  findWineByBarcode,
+  normalizeBarcode,
+  playPosBeep,
+} from "../lib/barcodeUtils";
 import { formatARS, matchesWineSearch } from "../lib/storage";
 import BarcodeCameraModal from "./BarcodeCameraModal";
 
@@ -79,7 +89,8 @@ interface PurchasesViewProps {
       createdAt?: string;
       updatedAt?: string;
     },
-    previousPurchase?: PurchaseRecord | null
+    previousPurchase?: PurchaseRecord | null,
+    priceDecisions?: PurchasePriceDecision[]
   ) => Promise<PurchaseRecord>;
   onDeletePurchase: (
     purchase: PurchaseRecord,
@@ -90,6 +101,7 @@ interface PurchasesViewProps {
   ) => Promise<Supplier>;
   onGoToPayPurchase: (supplierId: string, purchaseId: string) => void;
   onGoToManualArticle: () => void;
+  pendingPurchaseIds?: Set<string>;
 }
 
 function buildInitialTaxes(fromPurchase?: PurchaseRecord | null): DraftTaxConfig[] {
@@ -149,7 +161,38 @@ export default function PurchasesView({
   onQuickCreateSupplier,
   onGoToPayPurchase,
   onGoToManualArticle,
+  pendingPurchaseIds,
 }: PurchasesViewProps) {
+  interface ReviewItemRow {
+    wineId: string;
+    nombre: string;
+    codigoBarra: string;
+    totalUnits: number;
+    oldCost: number | null;
+    newCost: number;
+    updateCost: boolean;
+    oldRetail: number | null;
+    updateRetail: boolean;
+    retailMarkupMode: PriceMarkupMode;
+    retailMarkupValue: number | null;
+    newRetail: number | null;
+    oldWholesale: number | null;
+    updateWholesale: boolean;
+    wholesaleMarkupMode: PriceMarkupMode;
+    wholesaleMarkupValue: number | null;
+    newWholesale: number | null;
+  }
+
+  type DraftPurchasePayload = Omit<PurchaseRecord, "createdAt" | "updatedAt"> & {
+    createdAt?: string;
+    updatedAt?: string;
+  };
+
+  const [pendingReview, setPendingReview] = useState<{
+    purchasePayload: DraftPurchasePayload;
+    rows: ReviewItemRow[];
+  } | null>(null);
+
   // ---------- Register / Edit Purchase Form State ----------
   const [supplierId, setSupplierId] = useState<string>(
     () => preselectedSupplierId || suppliers[0]?.id || ""
@@ -407,56 +450,159 @@ export default function PurchasesView({
     return sorted.slice(0, 10);
   }, [onlySupplierCatalog, productSearch, supplierMatchedWineIds, wines]);
 
-  const addWineToLines = (wine: WineItem) => {
-    const existingIdx = lines.findIndex((l) => l.wineId === wine.id);
-    if (existingIdx >= 0) {
-      setLines((prev) =>
-        prev.map((l, idx) =>
-          idx === existingIdx ? { ...l, boxCount: l.boxCount + 1 } : l
-        )
+  const addWineToLines = useCallback(
+    (
+      wine: WineItem,
+      preferredMode: "unit" | "box" = "box",
+      scannedCode?: string
+    ) => {
+      const wineUnitsPerBox = Math.max(
+        1,
+        Math.round(Number(wine.unidadesPorCaja) || 6)
       );
-      return;
-    }
-    const defaultPrice = wine.precio && wine.precio > 0 ? Math.round(wine.precio * 0.65) : 0;
-    setLines((prev) => [
-      ...prev,
-      {
-        lineId: `line_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        wineId: wine.id,
-        nombre: `${wine.nombre}${wine.bodega ? ` · ${wine.bodega}` : ""}`,
-        codigoBarra: wine.codigoBarra || "",
-        entryMode: "box",
-        boxCount: 1,
-        unitsPerBox: 6,
-        priceIncludesTax: false,
-        priceInputMode: "unit",
-        enteredPrice: defaultPrice,
-      },
-    ]);
-  };
+      const defaultPrice =
+        typeof wine.costo === "number" && wine.costo > 0
+          ? Math.round(wine.costo)
+          : wine.precio && wine.precio > 0
+            ? Math.round(wine.precio * 0.65)
+            : 0;
+      const resolvedBarcode =
+        scannedCode ||
+        (preferredMode === "box"
+          ? wine.codigoBarraCaja || wine.codigoBarra || ""
+          : wine.codigoBarra || wine.codigoBarraCaja || "");
 
-  const handleBarcodeMatch = (rawCode: string) => {
-    const norm = normalizeBarcode(rawCode);
-    if (!norm) return;
-    const match = wines.find(
-      (w) =>
-        normalizeBarcode(w.codigoBarra || "") === norm ||
-        (w.variants ?? []).some(
-          (v) => normalizeBarcode(v.codigoBarra || "") === norm
-        )
-    );
-    if (match) {
-      addWineToLines(match);
-      setProductSearch("");
-      setNotice({ type: "ok", text: `Agregado por código: ${match.nombre}` });
-    } else {
+      setLines((prev) => {
+        const existingIdx = prev.findIndex(
+          (l) => l.wineId === wine.id && l.entryMode === preferredMode
+        );
+        if (existingIdx >= 0) {
+          return prev.map((l, idx) =>
+            idx === existingIdx ? { ...l, boxCount: l.boxCount + 1 } : l
+          );
+        }
+        return [
+          ...prev,
+          {
+            lineId: `line_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            wineId: wine.id,
+            nombre: `${wine.nombre}${wine.bodega ? ` · ${wine.bodega}` : ""}`,
+            codigoBarra: resolvedBarcode,
+            entryMode: preferredMode,
+            boxCount: 1,
+            unitsPerBox: wineUnitsPerBox,
+            priceIncludesTax: false,
+            priceInputMode: "unit",
+            enteredPrice: defaultPrice,
+          },
+        ];
+      });
+    },
+    []
+  );
+
+  const handleBarcodeMatch = useCallback(
+    (rawCode: string): boolean => {
+      const norm = normalizeBarcode(rawCode);
+      if (!norm) return false;
+      const match = findWineByBarcode(wines, norm);
+      if (match) {
+        playPosBeep("ok");
+        if (match.isBox) {
+          const qtyPerBox = Math.max(
+            1,
+            Math.round(Number(match.unidadesPorCaja || match.wine.unidadesPorCaja) || 6)
+          );
+          addWineToLines(match.wine, "box", norm);
+          setProductSearch("");
+          setNotice({
+            type: "ok",
+            text: `Caja agregada (+1 caja = ${qtyPerBox} unid.): ${match.wine.nombre}`,
+          });
+        } else {
+          addWineToLines(match.wine, "unit", norm);
+          setProductSearch("");
+          setNotice({
+            type: "ok",
+            text: `Unidad agregada (+1 unid.): ${match.wine.nombre}${match.variant ? ` (${match.variant.label})` : ""}`,
+          });
+        }
+        return true;
+      }
+      playPosBeep("err");
       setProductSearch(rawCode);
       setNotice({
         type: "err",
         text: `No se encontró ningún artículo con código ${rawCode}. Podés crearlo en Artículos -> Agregar manual.`,
       });
-    }
-  };
+      return false;
+    },
+    [addWineToLines, wines]
+  );
+
+  // Global USB / Bluetooth HID keyboard-wedge scanner listener while registering purchases
+  useEffect(() => {
+    if (activeSubTab !== "register") return;
+    const bufferRef = { chars: "", lastKeyTs: 0 };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (showCameraScanner || showQuickSupplier || deleteTarget !== null) {
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      const isSearchInput = target === productSearchRef.current;
+      const isEditable =
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(target?.isContentEditable);
+
+      if (isEditable && !isSearchInput) {
+        bufferRef.chars = "";
+        return;
+      }
+
+      // Search input's own onKeyDown handles Enter when focused there
+      if (isSearchInput) {
+        return;
+      }
+
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+      const now = performance.now();
+      if (e.key === "Enter" || e.key === "Tab") {
+        if (bufferRef.chars.length >= 3 && now - bufferRef.lastKeyTs < 95) {
+          e.preventDefault();
+          const scanned = bufferRef.chars;
+          bufferRef.chars = "";
+          handleBarcodeMatch(scanned);
+        } else {
+          bufferRef.chars = "";
+        }
+        return;
+      }
+
+      if (e.key.length === 1) {
+        if (now - bufferRef.lastKeyTs > 75) {
+          bufferRef.chars = e.key;
+        } else {
+          bufferRef.chars += e.key;
+        }
+        bufferRef.lastKeyTs = now;
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    activeSubTab,
+    deleteTarget,
+    handleBarcodeMatch,
+    showCameraScanner,
+    showQuickSupplier,
+  ]);
 
   const handleAddCustomTax = () => {
     const lbl = customTaxLabel.trim();
@@ -564,7 +710,6 @@ export default function PurchasesView({
       return;
     }
 
-    setSaving(true);
     setNotice(null);
 
     const advanceAmt = Math.max(0, Number(advancePaidStr) || 0);
@@ -595,53 +740,229 @@ export default function PurchasesView({
               },
             ];
 
+    const purchasePayload = {
+      id:
+        editingPurchase?.id ||
+        `pur_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      supplierId: selectedSup.id,
+      supplierName: selectedSup.name,
+      purchaseDate,
+      receiptType,
+      receiptNumber: receiptNumber.trim(),
+      paymentTerm,
+      termDays: resolvedTermDays,
+      dueDate: effectiveSchedule[0]?.dueDate || dueDate || purchaseDate,
+      paymentSchedule: effectiveSchedule,
+      items: totals.items,
+      taxes: totals.taxes,
+      netSubtotal: totals.netSubtotal,
+      taxTotal: totals.taxTotal,
+      total: totals.total,
+      paidAmount: computedPaidAmount,
+      paymentStatus: computedStatus,
+      stockApplied,
+      notes: notes.trim(),
+      createdAt: editingPurchase?.createdAt,
+    };
+
+    if (editingPurchase) {
+      await finalizePurchaseAndPrices(purchasePayload, editingPurchase, []);
+    } else {
+      const winesById = new Map(wines.map((w) => [w.id, w]));
+
+      // Aggregate by wineId in case the receipt has multiple lines for the same product
+      const aggregatedItems = new Map<
+        string,
+        { wineId: string; nombre: string; codigoBarra: string; totalUnits: number; netUnitCost: number }
+      >();
+      for (const pi of totals.items) {
+        const existing = aggregatedItems.get(pi.wineId);
+        if (existing) {
+          existing.totalUnits += pi.totalUnits;
+          if (pi.netUnitCost > 0) {
+            existing.netUnitCost = pi.netUnitCost;
+          }
+        } else {
+          aggregatedItems.set(pi.wineId, {
+            wineId: pi.wineId,
+            nombre: pi.nombre,
+            codigoBarra: pi.codigoBarra,
+            totalUnits: pi.totalUnits,
+            netUnitCost: pi.netUnitCost,
+          });
+        }
+      }
+
+      const deduceMargin = (
+        baseCost: number | null,
+        salePrice: number | null,
+        mode: PriceMarkupMode,
+        explicitMarkup: number | null | undefined,
+        fallbackPct: number | null
+      ): number | null => {
+        if (explicitMarkup != null && Number.isFinite(explicitMarkup)) {
+          return Math.round(explicitMarkup * 100) / 100;
+        }
+        if (baseCost != null && baseCost > 0 && salePrice != null && salePrice >= 0) {
+          if (mode === "fixed") {
+            return Math.max(0, Math.round(salePrice - baseCost));
+          }
+          return Math.max(0, Math.round((((salePrice - baseCost) / baseCost) * 100) * 10) / 10);
+        }
+        return fallbackPct;
+      };
+
+      const rows: ReviewItemRow[] = Array.from(aggregatedItems.values()).map((pi) => {
+        const wine = winesById.get(pi.wineId);
+        const oldCost =
+          wine?.costo != null && Number.isFinite(wine.costo)
+            ? Math.round(wine.costo * 100) / 100
+            : null;
+        const oldRetail =
+          wine?.precio != null && Number.isFinite(wine.precio)
+            ? Math.round(wine.precio)
+            : null;
+        const oldWholesale =
+          wine?.precioMayorista != null && Number.isFinite(wine.precioMayorista)
+            ? Math.round(wine.precioMayorista)
+            : null;
+        const newCost = Math.round(pi.netUnitCost * 100) / 100;
+        const updateCost = newCost > 0;
+        const activeBaseCost = updateCost ? newCost : (oldCost ?? 0);
+
+        const retailMarkupMode: PriceMarkupMode = wine?.markupMode ?? "percent";
+        const refCostForRetail = oldCost != null && oldCost > 0 ? oldCost : newCost > 0 ? newCost : null;
+        const retailMarkupValue = deduceMargin(
+          refCostForRetail,
+          oldRetail,
+          retailMarkupMode,
+          wine?.markupValue,
+          newCost > 0 ? 50 : null
+        );
+        const computedRetail =
+          activeBaseCost > 0 && retailMarkupValue != null
+            ? computePriceFromCostAndMarkup(activeBaseCost, retailMarkupMode, retailMarkupValue)
+            : oldRetail;
+
+        const wholesaleMarkupMode: PriceMarkupMode = wine?.wholesaleMarkupMode ?? "percent";
+        const hasExistingWholesale = oldWholesale != null || wine?.wholesaleMarkupValue != null;
+        const wholesaleMarkupValue = deduceMargin(
+          refCostForRetail,
+          oldWholesale,
+          wholesaleMarkupMode,
+          wine?.wholesaleMarkupValue,
+          newCost > 0 ? 30 : null
+        );
+        const computedWholesale =
+          activeBaseCost > 0 && wholesaleMarkupValue != null
+            ? computePriceFromCostAndMarkup(activeBaseCost, wholesaleMarkupMode, wholesaleMarkupValue)
+            : oldWholesale;
+
+        return {
+          wineId: pi.wineId,
+          nombre: pi.nombre,
+          codigoBarra: pi.codigoBarra,
+          totalUnits: pi.totalUnits,
+          oldCost,
+          newCost,
+          updateCost,
+          oldRetail,
+          updateRetail: newCost > 0 && computedRetail != null,
+          retailMarkupMode,
+          retailMarkupValue,
+          newRetail: computedRetail ?? oldRetail,
+          oldWholesale,
+          updateWholesale: newCost > 0 && hasExistingWholesale && computedWholesale != null,
+          wholesaleMarkupMode,
+          wholesaleMarkupValue,
+          newWholesale: computedWholesale ?? oldWholesale,
+        };
+      });
+
+      setPendingReview({ purchasePayload, rows });
+    }
+  };
+
+  const computeMarginForCostAndPrice = (
+    cost: number,
+    mode: PriceMarkupMode,
+    price: number | null
+  ): number | null => {
+    if (price == null || !Number.isFinite(price) || cost <= 0) return null;
+    if (mode === "fixed") {
+      return Math.max(0, Math.round(price - cost));
+    }
+    return Math.max(0, Math.round((((price - cost) / cost) * 100) * 10) / 10);
+  };
+
+  const updateReviewRow = (
+    idx: number,
+    updater: (row: ReviewItemRow) => ReviewItemRow
+  ) => {
+    setPendingReview((prev) => {
+      if (!prev) return null;
+      const nextRows = [...prev.rows];
+      if (!nextRows[idx]) return prev;
+      nextRows[idx] = updater(nextRows[idx]);
+      return { ...prev, rows: nextRows };
+    });
+  };
+
+  const finalizePurchaseAndPrices = async (
+    purchasePayload: DraftPurchasePayload,
+    prevPurchase: PurchaseRecord | null,
+    rows: ReviewItemRow[]
+  ) => {
+    setSaving(true);
     try {
+      const priceDecisions: PurchasePriceDecision[] = rows.map((row) => ({
+        wineId: row.wineId,
+        updateCost: row.updateCost,
+        newCost: row.updateCost ? row.newCost : row.oldCost,
+        updateRetail: row.updateRetail,
+        newRetail: row.updateRetail ? row.newRetail : row.oldRetail,
+        newRetailMarkupMode: row.retailMarkupMode,
+        newRetailMarkupValue: row.retailMarkupValue,
+        updateWholesale: row.updateWholesale,
+        newWholesale: row.updateWholesale ? row.newWholesale : row.oldWholesale,
+        newWholesaleMarkupMode: row.wholesaleMarkupMode,
+        newWholesaleMarkupValue: row.wholesaleMarkupValue,
+      }));
+
       const saved = await onSavePurchase(
-        {
-          id:
-            editingPurchase?.id ||
-            `pur_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          supplierId: selectedSup.id,
-          supplierName: selectedSup.name,
-          purchaseDate,
-          receiptType,
-          receiptNumber: receiptNumber.trim(),
-          paymentTerm,
-          termDays: resolvedTermDays,
-          dueDate: effectiveSchedule[0]?.dueDate || dueDate || purchaseDate,
-          paymentSchedule: effectiveSchedule,
-          items: totals.items,
-          taxes: totals.taxes,
-          netSubtotal: totals.netSubtotal,
-          taxTotal: totals.taxTotal,
-          total: totals.total,
-          paidAmount: computedPaidAmount,
-          paymentStatus: computedStatus,
-          stockApplied,
-          notes: notes.trim(),
-          createdAt: editingPurchase?.createdAt,
-        },
-        editingPurchase
+        purchasePayload,
+        prevPurchase,
+        priceDecisions.length > 0 ? priceDecisions : undefined
       );
+
+      const updatedCostCount = priceDecisions.filter((d) => d.updateCost).length;
+      const updatedSalesCount = priceDecisions.filter(
+        (d) => d.updateRetail || d.updateWholesale
+      ).length;
+      const summaryParts: string[] = [];
+      if (updatedCostCount > 0) summaryParts.push(`${updatedCostCount} costo(s)`);
+      if (updatedSalesCount > 0) summaryParts.push(`${updatedSalesCount} precio(s) de venta`);
 
       setNotice({
         type: "ok",
-        text: editingPurchase
-          ? `Compra ${saved.receiptType} ${saved.receiptNumber || ""} actualizada y sincronizada.`
-          : `Compra registrada para ${saved.supplierName} (${formatARS(saved.total)}).`,
+        text:
+          summaryParts.length > 0
+            ? `Compra registrada para ${saved.supplierName} (${formatARS(saved.total)}). Se actualizaron ${summaryParts.join(" y ")}.`
+            : `Compra registrada para ${saved.supplierName} (${formatARS(saved.total)}).`,
       });
+      setPendingReview(null);
       resetRegisterForm();
       onChangeSubTab("control");
     } catch (err) {
       setNotice({
         type: "err",
-        text:
-          err instanceof Error ? err.message : "No se pudo guardar la compra.",
+        text: err instanceof Error ? err.message : "No se pudo registrar la compra.",
       });
     } finally {
       setSaving(false);
     }
   };
+
 
   // ---------- Control de Compras Filtering ----------
   const filteredPurchases = useMemo(() => {
@@ -1221,20 +1542,16 @@ export default function PurchasesView({
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && productSearch.trim()) {
                       e.preventDefault();
-                      const norm = normalizeBarcode(productSearch.trim());
-                      const exactBarcode = wines.find(
-                        (w) => normalizeBarcode(w.codigoBarra || "") === norm
-                      );
-                      if (exactBarcode) {
-                        addWineToLines(exactBarcode);
-                        setProductSearch("");
+                      const match = findWineByBarcode(wines, productSearch.trim());
+                      if (match) {
+                        handleBarcodeMatch(productSearch.trim());
                       } else if (wineResults.length === 1) {
-                        addWineToLines(wineResults[0]);
+                        addWineToLines(wineResults[0], "box");
                         setProductSearch("");
                       }
                     }
                   }}
-                  placeholder="Escaneá código de barra o escribí nombre / bodega para sumar a la compra..."
+                  placeholder="Escaneá código de unidad o caja, o escribí nombre / bodega..."
                   className="w-full min-h-[42px] pl-10 pr-4 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
                 />
               </div>
@@ -1996,6 +2313,15 @@ export default function PurchasesView({
                               Pendiente {p.dueDate ? `· Vto. ${p.dueDate}` : ""}
                             </span>
                           )}
+                          {pendingPurchaseIds?.has(p.id) && (
+                            <span
+                              className="px-2 py-0.5 rounded-md bg-[#FFFBEB] border border-[#FCD34D] text-[#92400E] text-[11px] font-semibold inline-flex items-center gap-1"
+                              title="Guardada en esta PC. Se subirá automáticamente a Firebase cuando haya conexión y cupo disponible."
+                            >
+                              <Cloud className="w-3 h-3" />
+                              Guardada en PC · Pendiente Firebase
+                            </span>
+                          )}
                         </div>
 
                         <p className="text-xs text-[#6E655F] truncate">
@@ -2246,6 +2572,621 @@ export default function PurchasesView({
               >
                 {deletingId === deleteTarget.id ? "Eliminando..." : "Eliminar"}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingReview && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white w-full sm:max-w-3xl rounded-2xl border border-[#E6DFD5] shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-[#E6DFD5] flex items-start justify-between gap-3 bg-[#FAF8F5]">
+              <div>
+                <h3 className="font-editorial text-lg sm:text-xl font-bold text-[#171412]">
+                  Revisión de Costos, Márgenes y Precios por Producto
+                </h3>
+                <p className="text-xs text-[#6E655F] mt-0.5">
+                  Revisá producto por producto de esta compra ({pendingReview.rows.length} artículo{pendingReview.rows.length === 1 ? "" : "s"}) y elegí si querés actualizar o mantener el costo, el margen y los precios de venta (Minorista / Mayorista).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingReview(null)}
+                className="p-1.5 rounded-lg text-[#6E655F] hover:bg-white shrink-0"
+                title="Volver a la boleta"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Quick batch actions */}
+            <div className="px-4 sm:px-5 py-2.5 bg-white border-b border-[#E6DFD5] flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-[#6E655F]">
+                Acciones rápidas para todos los productos:
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingReview((prev) => {
+                      if (!prev) return null;
+                      return {
+                        ...prev,
+                        rows: prev.rows.map((r) => {
+                          const canCost = r.newCost > 0;
+                          const base = canCost ? r.newCost : (r.oldCost ?? 0);
+                          const nextRet =
+                            base > 0 && r.retailMarkupValue != null
+                              ? computePriceFromCostAndMarkup(base, r.retailMarkupMode, r.retailMarkupValue)
+                              : r.newRetail;
+                          const nextWho =
+                            base > 0 && r.wholesaleMarkupValue != null
+                              ? computePriceFromCostAndMarkup(base, r.wholesaleMarkupMode, r.wholesaleMarkupValue)
+                              : r.newWholesale;
+                          return {
+                            ...r,
+                            updateCost: canCost,
+                            updateRetail: nextRet != null,
+                            newRetail: nextRet,
+                            updateWholesale: nextWho != null,
+                            newWholesale: nextWho,
+                          };
+                        }),
+                      };
+                    });
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[#7A1C2E]/10 text-[#7A1C2E] hover:bg-[#7A1C2E]/15 text-[11px] font-semibold"
+                >
+                  Actualizar todo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingReview((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            rows: prev.rows.map((r) => ({
+                              ...r,
+                              updateCost: r.newCost > 0,
+                              updateRetail: false,
+                              updateWholesale: false,
+                            })),
+                          }
+                        : null
+                    );
+                  }}
+                  className="px-2.5 py-1 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-[#171412] hover:bg-[#F3ECE4] text-[11px] font-semibold"
+                >
+                  Solo actualizar costos
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingReview((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            rows: prev.rows.map((r) => ({
+                              ...r,
+                              updateCost: false,
+                              updateRetail: false,
+                              updateWholesale: false,
+                            })),
+                          }
+                        : null
+                    );
+                  }}
+                  className="px-2.5 py-1 rounded-lg border border-[#E6DFD5] bg-white text-[#6E655F] hover:bg-[#FAF8F5] text-[11px] font-semibold"
+                >
+                  Mantener todo sin cambios
+                </button>
+              </div>
+            </div>
+
+            <div className="p-3.5 sm:p-5 flex flex-col gap-4 overflow-y-auto bg-[#FAF8F5]/50">
+              {pendingReview.rows.map((row, idx) => {
+                const activeBaseCost = row.updateCost
+                  ? row.newCost
+                  : (row.oldCost ?? row.newCost);
+                const costDiff =
+                  row.oldCost != null && row.newCost > 0
+                    ? row.newCost - row.oldCost
+                    : null;
+                const costDiffPct =
+                  row.oldCost != null && row.oldCost > 0 && row.newCost > 0
+                    ? Math.round(((row.newCost - row.oldCost) / row.oldCost) * 1000) / 10
+                    : null;
+
+                return (
+                  <div
+                    key={row.wineId || idx}
+                    className="rounded-xl border border-[#E6DFD5] bg-white p-3.5 sm:p-4 flex flex-col gap-3 shadow-xs"
+                  >
+                    {/* Header */}
+                    <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#EFE8DF] pb-2.5">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="inline-flex items-center justify-center px-2 py-0.5 rounded-md bg-[#FAF8F5] border border-[#E6DFD5] text-[11px] font-mono font-semibold text-[#6E655F]">
+                            #{idx + 1} · {row.totalUnits} unid.
+                          </span>
+                          <h4 className="font-bold text-sm text-[#171412]">{row.nombre}</h4>
+                        </div>
+                        <p className="text-[11px] font-mono text-[#6E655F] mt-0.5">
+                          Cód: {row.codigoBarra || "Sin código"}
+                        </p>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-[11px] text-[#6E655F] block">Costo neto de esta compra</span>
+                        <span className="text-sm font-mono font-bold text-[#7A1C2E]">
+                          {row.newCost > 0 ? formatARS(row.newCost) : "Sin costo ($0)"}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Step 1: Cost Decision */}
+                    <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3 flex flex-col gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs">
+                          <span className="font-bold text-[#171412]">1. Precio de Costo</span>
+                          <div className="text-[11px] text-[#6E655F] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span>
+                              Actual:{" "}
+                              <strong className="text-[#171412]">
+                                {row.oldCost != null ? formatARS(row.oldCost) : "Sin costo"}
+                              </strong>
+                            </span>
+                            <span>→</span>
+                            <span>
+                              Compra:{" "}
+                              <strong className="text-[#7A1C2E]">
+                                {row.newCost > 0 ? formatARS(row.newCost) : "$0"}
+                              </strong>
+                            </span>
+                            {costDiff !== null && costDiff !== 0 && (
+                              <span
+                                className={`font-semibold ${
+                                  costDiff > 0 ? "text-amber-700" : "text-emerald-700"
+                                }`}
+                              >
+                                ({costDiff > 0 ? "+" : ""}
+                                {formatARS(costDiff)}
+                                {costDiffPct !== null ? ` / ${costDiffPct > 0 ? "+" : ""}${costDiffPct}%` : ""})
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-1.5 w-full sm:w-auto">
+                          <button
+                            type="button"
+                            disabled={row.newCost <= 0}
+                            onClick={() => {
+                              updateReviewRow(idx, (r) => {
+                                const base = r.newCost;
+                                const nextRet =
+                                  base > 0 && r.retailMarkupValue != null
+                                    ? computePriceFromCostAndMarkup(base, r.retailMarkupMode, r.retailMarkupValue)
+                                    : r.newRetail;
+                                const nextWho =
+                                  base > 0 && r.wholesaleMarkupValue != null
+                                    ? computePriceFromCostAndMarkup(base, r.wholesaleMarkupMode, r.wholesaleMarkupValue)
+                                    : r.newWholesale;
+                                return {
+                                  ...r,
+                                  updateCost: true,
+                                  newRetail: nextRet,
+                                  newWholesale: nextWho,
+                                };
+                              });
+                            }}
+                            className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                              row.updateCost
+                                ? "bg-[#7A1C2E] text-white border-[#7A1C2E]"
+                                : "bg-white text-[#6E655F] border-[#E6DFD5] hover:bg-[#F3ECE4]"
+                            } disabled:opacity-40`}
+                          >
+                            Actualizar costo
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              updateReviewRow(idx, (r) => {
+                                const base = r.oldCost ?? 0;
+                                const nextRet =
+                                  base > 0 && r.retailMarkupValue != null
+                                    ? computePriceFromCostAndMarkup(base, r.retailMarkupMode, r.retailMarkupValue)
+                                    : r.oldRetail;
+                                const nextWho =
+                                  base > 0 && r.wholesaleMarkupValue != null
+                                    ? computePriceFromCostAndMarkup(base, r.wholesaleMarkupMode, r.wholesaleMarkupValue)
+                                    : r.oldWholesale;
+                                return {
+                                  ...r,
+                                  updateCost: false,
+                                  newRetail: nextRet,
+                                  newWholesale: nextWho,
+                                };
+                              });
+                            }}
+                            className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                              !row.updateCost
+                                ? "bg-[#171412] text-white border-[#171412]"
+                                : "bg-white text-[#6E655F] border-[#E6DFD5] hover:bg-[#F3ECE4]"
+                            }`}
+                          >
+                            Mantener costo actual
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Step 2: Minorista & Mayorista Margins and Selling Prices */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {/* Minorista Card */}
+                      <div
+                        className={`rounded-xl border p-3 flex flex-col gap-2.5 transition-colors ${
+                          row.updateRetail
+                            ? "border-[#7A1C2E]/40 bg-[#FFFDFB]"
+                            : "border-[#E6DFD5] bg-[#FAF8F5]/60"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-[#171412]">
+                            <input
+                              type="checkbox"
+                              checked={row.updateRetail}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                updateReviewRow(idx, (r) => ({ ...r, updateRetail: checked }));
+                              }}
+                              className="w-4 h-4 accent-[#7A1C2E]"
+                            />
+                            <span>Actualizar Minorista</span>
+                          </label>
+                          <div className="inline-flex rounded-lg border border-[#E6DFD5] bg-white p-0.5 text-[10px] font-semibold">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                updateReviewRow(idx, (r) => {
+                                  if (r.retailMarkupMode === "percent") return r;
+                                  const base = r.updateCost ? r.newCost : (r.oldCost ?? r.newCost);
+                                  const refPrice = r.newRetail ?? r.oldRetail;
+                                  const nextVal = computeMarginForCostAndPrice(base, "percent", refPrice);
+                                  return {
+                                    ...r,
+                                    retailMarkupMode: "percent",
+                                    retailMarkupValue: nextVal,
+                                  };
+                                });
+                              }}
+                              className={`px-2 py-0.5 rounded-md ${
+                                row.retailMarkupMode === "percent"
+                                  ? "bg-[#7A1C2E] text-white"
+                                  : "text-[#6E655F]"
+                              }`}
+                            >
+                              %
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                updateReviewRow(idx, (r) => {
+                                  if (r.retailMarkupMode === "fixed") return r;
+                                  const base = r.updateCost ? r.newCost : (r.oldCost ?? r.newCost);
+                                  const refPrice = r.newRetail ?? r.oldRetail;
+                                  const nextVal = computeMarginForCostAndPrice(base, "fixed", refPrice);
+                                  return {
+                                    ...r,
+                                    retailMarkupMode: "fixed",
+                                    retailMarkupValue: nextVal,
+                                  };
+                                });
+                              }}
+                              className={`px-2 py-0.5 rounded-md ${
+                                row.retailMarkupMode === "fixed"
+                                  ? "bg-[#7A1C2E] text-white"
+                                  : "text-[#6E655F]"
+                              }`}
+                            >
+                              $ fijo
+                            </button>
+                          </div>
+                        </div>
+
+                        <p className="text-[11px] text-[#6E655F]">
+                          Actual:{" "}
+                          <strong className="text-[#171412]">
+                            {row.oldRetail != null ? formatARS(row.oldRetail) : "Sin precio"}
+                          </strong>
+                          {activeBaseCost > 0 && (
+                            <span className="ml-1.5 text-[#8A8078]">
+                              (Base costo: {formatARS(activeBaseCost)})
+                            </span>
+                          )}
+                        </p>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[10px] font-semibold text-[#6E655F] mb-1">
+                              Margen ({row.retailMarkupMode === "percent" ? "%" : "$"})
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              step="any"
+                              value={row.retailMarkupValue ?? ""}
+                              placeholder="0"
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                const val = raw === "" ? null : Math.max(0, Number(raw));
+                                updateReviewRow(idx, (r) => {
+                                  const base = r.updateCost ? r.newCost : (r.oldCost ?? r.newCost);
+                                  const nextPrice =
+                                    base > 0 && val != null && Number.isFinite(val)
+                                      ? computePriceFromCostAndMarkup(base, r.retailMarkupMode, val)
+                                      : r.newRetail;
+                                  return {
+                                    ...r,
+                                    updateRetail: true,
+                                    retailMarkupValue: val != null && Number.isFinite(val) ? val : null,
+                                    newRetail: nextPrice,
+                                  };
+                                });
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-[#E6DFD5] bg-white text-xs font-mono font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-semibold text-[#6E655F] mb-1">
+                              Venta Minorista ($)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              step={10}
+                              value={row.newRetail ?? ""}
+                              placeholder="0"
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                const val = raw === "" ? null : Math.max(0, Math.round(Number(raw)));
+                                updateReviewRow(idx, (r) => {
+                                  const base = r.updateCost ? r.newCost : (r.oldCost ?? r.newCost);
+                                  const nextMarkup = computeMarginForCostAndPrice(
+                                    base,
+                                    r.retailMarkupMode,
+                                    val != null && Number.isFinite(val) ? val : null
+                                  );
+                                  return {
+                                    ...r,
+                                    updateRetail: true,
+                                    newRetail: val != null && Number.isFinite(val) ? val : null,
+                                    retailMarkupValue: nextMarkup ?? r.retailMarkupValue,
+                                  };
+                                });
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-[#7A1C2E]/40 bg-white text-xs font-mono font-bold text-[#7A1C2E] focus:outline-none focus:border-[#7A1C2E]"
+                            />
+                          </div>
+                        </div>
+
+                        <p className="text-[11px] font-medium">
+                          {row.updateRetail ? (
+                            <span className="text-[#7A1C2E]">
+                              Se guardará Minorista:{" "}
+                              <strong>{row.newRetail != null ? formatARS(row.newRetail) : "-"}</strong>
+                            </span>
+                          ) : (
+                            <span className="text-[#6E655F]">
+                              Se mantiene Minorista actual (
+                              {row.oldRetail != null ? formatARS(row.oldRetail) : "Sin precio"})
+                            </span>
+                          )}
+                        </p>
+                      </div>
+
+                      {/* Mayorista Card */}
+                      <div
+                        className={`rounded-xl border p-3 flex flex-col gap-2.5 transition-colors ${
+                          row.updateWholesale
+                            ? "border-emerald-600/40 bg-emerald-50/20"
+                            : "border-[#E6DFD5] bg-[#FAF8F5]/60"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-[#171412]">
+                            <input
+                              type="checkbox"
+                              checked={row.updateWholesale}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                updateReviewRow(idx, (r) => ({ ...r, updateWholesale: checked }));
+                              }}
+                              className="w-4 h-4 accent-emerald-700"
+                            />
+                            <span>Actualizar Mayorista</span>
+                          </label>
+                          <div className="inline-flex rounded-lg border border-[#E6DFD5] bg-white p-0.5 text-[10px] font-semibold">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                updateReviewRow(idx, (r) => {
+                                  if (r.wholesaleMarkupMode === "percent") return r;
+                                  const base = r.updateCost ? r.newCost : (r.oldCost ?? r.newCost);
+                                  const refPrice = r.newWholesale ?? r.oldWholesale;
+                                  const nextVal = computeMarginForCostAndPrice(base, "percent", refPrice);
+                                  return {
+                                    ...r,
+                                    wholesaleMarkupMode: "percent",
+                                    wholesaleMarkupValue: nextVal,
+                                  };
+                                });
+                              }}
+                              className={`px-2 py-0.5 rounded-md ${
+                                row.wholesaleMarkupMode === "percent"
+                                  ? "bg-emerald-700 text-white"
+                                  : "text-[#6E655F]"
+                              }`}
+                            >
+                              %
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                updateReviewRow(idx, (r) => {
+                                  if (r.wholesaleMarkupMode === "fixed") return r;
+                                  const base = r.updateCost ? r.newCost : (r.oldCost ?? r.newCost);
+                                  const refPrice = r.newWholesale ?? r.oldWholesale;
+                                  const nextVal = computeMarginForCostAndPrice(base, "fixed", refPrice);
+                                  return {
+                                    ...r,
+                                    wholesaleMarkupMode: "fixed",
+                                    wholesaleMarkupValue: nextVal,
+                                  };
+                                });
+                              }}
+                              className={`px-2 py-0.5 rounded-md ${
+                                row.wholesaleMarkupMode === "fixed"
+                                  ? "bg-emerald-700 text-white"
+                                  : "text-[#6E655F]"
+                              }`}
+                            >
+                              $ fijo
+                            </button>
+                          </div>
+                        </div>
+
+                        <p className="text-[11px] text-[#6E655F]">
+                          Actual:{" "}
+                          <strong className="text-[#171412]">
+                            {row.oldWholesale != null ? formatARS(row.oldWholesale) : "Sin mayorista"}
+                          </strong>
+                          {activeBaseCost > 0 && (
+                            <span className="ml-1.5 text-[#8A8078]">
+                              (Base costo: {formatARS(activeBaseCost)})
+                            </span>
+                          )}
+                        </p>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[10px] font-semibold text-[#6E655F] mb-1">
+                              Margen ({row.wholesaleMarkupMode === "percent" ? "%" : "$"})
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              step="any"
+                              value={row.wholesaleMarkupValue ?? ""}
+                              placeholder="0"
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                const val = raw === "" ? null : Math.max(0, Number(raw));
+                                updateReviewRow(idx, (r) => {
+                                  const base = r.updateCost ? r.newCost : (r.oldCost ?? r.newCost);
+                                  const nextPrice =
+                                    base > 0 && val != null && Number.isFinite(val)
+                                      ? computePriceFromCostAndMarkup(base, r.wholesaleMarkupMode, val)
+                                      : r.newWholesale;
+                                  return {
+                                    ...r,
+                                    updateWholesale: true,
+                                    wholesaleMarkupValue: val != null && Number.isFinite(val) ? val : null,
+                                    newWholesale: nextPrice,
+                                  };
+                                });
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-[#E6DFD5] bg-white text-xs font-mono font-semibold text-[#171412] focus:outline-none focus:border-emerald-700"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-semibold text-[#6E655F] mb-1">
+                              Venta Mayorista ($)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              step={10}
+                              value={row.newWholesale ?? ""}
+                              placeholder="0"
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                const val = raw === "" ? null : Math.max(0, Math.round(Number(raw)));
+                                updateReviewRow(idx, (r) => {
+                                  const base = r.updateCost ? r.newCost : (r.oldCost ?? r.newCost);
+                                  const nextMarkup = computeMarginForCostAndPrice(
+                                    base,
+                                    r.wholesaleMarkupMode,
+                                    val != null && Number.isFinite(val) ? val : null
+                                  );
+                                  return {
+                                    ...r,
+                                    updateWholesale: true,
+                                    newWholesale: val != null && Number.isFinite(val) ? val : null,
+                                    wholesaleMarkupValue: nextMarkup ?? r.wholesaleMarkupValue,
+                                  };
+                                });
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-emerald-600/40 bg-white text-xs font-mono font-bold text-emerald-800 focus:outline-none focus:border-emerald-700"
+                            />
+                          </div>
+                        </div>
+
+                        <p className="text-[11px] font-medium">
+                          {row.updateWholesale ? (
+                            <span className="text-emerald-700">
+                              Se guardará Mayorista:{" "}
+                              <strong>
+                                {row.newWholesale != null ? formatARS(row.newWholesale) : "-"}
+                              </strong>
+                            </span>
+                          ) : (
+                            <span className="text-[#6E655F]">
+                              Se mantiene Mayorista actual (
+                              {row.oldWholesale != null ? formatARS(row.oldWholesale) : "Sin mayorista"})
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="px-4 sm:px-5 py-3.5 border-t border-[#E6DFD5] bg-[#FAF8F5] flex flex-wrap items-center justify-between gap-2.5">
+              <span className="text-[11px] text-[#6E655F]">
+                El stock ingresado se sumará al confirmar la compra.
+              </span>
+              <div className="flex items-center gap-2.5 ml-auto">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setPendingReview(null)}
+                  className="min-h-[40px] px-4 rounded-xl border border-[#E6DFD5] bg-white text-xs font-semibold text-[#6E655F] hover:bg-[#FAF8F5]"
+                >
+                  Volver a la boleta
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => {
+                    void finalizePurchaseAndPrices(
+                      pendingReview.purchasePayload,
+                      null,
+                      pendingReview.rows
+                    );
+                  }}
+                  className="min-h-[40px] px-5 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] inline-flex items-center gap-2 disabled:opacity-60"
+                >
+                  {saving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                  <span>Confirmar Compra y Aplicar</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

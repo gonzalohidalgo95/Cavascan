@@ -3,7 +3,7 @@ import type { PosSale } from "./wine";
 export const SUPER_ADMIN_EMAIL = "gonzalohidalgo1995@gmail.com";
 
 export type SaasPlanId = "trial" | "inicial" | "comercio" | "full";
-export type SaasTenantStatus = "active" | "suspended";
+export type SaasTenantStatus = "pending" | "active" | "suspended";
 export type PaymentGatewayChoice = "mercadopago" | "stripe" | "transferencia";
 export type PlanRequestStatus = "pending" | "contacted" | "activated" | "rejected";
 
@@ -12,6 +12,11 @@ export interface SaasModuleFlags {
   publicCatalog: boolean;
   webOrders: boolean;
   advancedReports: boolean;
+  inventory: boolean;
+  suppliers: boolean;
+  customers: boolean;
+  purchases: boolean;
+  employees: boolean;
 }
 
 export interface SaasTenant {
@@ -88,6 +93,11 @@ export const SAAS_PLANS: SaasPlanDefinition[] = [
       publicCatalog: true,
       webOrders: false,
       advancedReports: false,
+      inventory: true,
+      suppliers: true,
+      customers: true,
+      purchases: true,
+      employees: true,
     },
     highlights: [
       "Hasta 150 productos en inventario",
@@ -111,6 +121,11 @@ export const SAAS_PLANS: SaasPlanDefinition[] = [
       publicCatalog: true,
       webOrders: true,
       advancedReports: false,
+      inventory: true,
+      suppliers: true,
+      customers: true,
+      purchases: true,
+      employees: true,
     },
     highlights: [
       "Hasta 1.000 productos con variantes y listas de precio",
@@ -133,6 +148,11 @@ export const SAAS_PLANS: SaasPlanDefinition[] = [
       publicCatalog: true,
       webOrders: true,
       advancedReports: true,
+      inventory: true,
+      suppliers: true,
+      customers: true,
+      purchases: true,
+      employees: true,
     },
     highlights: [
       "Hasta 10.000 productos con auditoría histórica de costos",
@@ -153,10 +173,35 @@ export const DEFAULT_TRIAL_TENANT_CONFIG = {
     publicCatalog: true,
     webOrders: true,
     advancedReports: true,
+    inventory: true,
+    suppliers: true,
+    customers: true,
+    purchases: true,
+    employees: true,
   },
   limite_productos: 150,
   limite_ventas_mes: 300,
   limite_empleados: 2,
+};
+
+export const DEFAULT_PENDING_TENANT_CONFIG = {
+  planId: "trial" as const,
+  status: "pending" as const,
+  expiresAt: "",
+  modules: {
+    posSales: false,
+    publicCatalog: false,
+    webOrders: false,
+    advancedReports: false,
+    inventory: false,
+    suppliers: false,
+    customers: false,
+    purchases: false,
+    employees: false,
+  },
+  limite_productos: 0,
+  limite_ventas_mes: 0,
+  limite_empleados: 0,
 };
 
 export type UserTenantRole = "owner" | "employee";
@@ -219,7 +264,7 @@ export function isTenantExpired(tenant: SaasTenant | null | undefined): boolean 
 export function checkTenantAccess(
   tenant: SaasTenant | null | undefined,
   session: ResolvedTenantSession | null
-): { allowed: boolean; reason: "suspended" | "expired" | "employee_paused" | null; message: string } {
+): { allowed: boolean; reason: "pending" | "suspended" | "expired" | "employee_paused" | null; message: string } {
   if (session?.accessBlockedReason === "employee_paused") {
     return {
       allowed: false,
@@ -232,7 +277,20 @@ export function checkTenantAccess(
     return { allowed: true, reason: null, message: "" };
   }
   if (!tenant) {
-    return { allowed: true, reason: null, message: "" };
+    return {
+      allowed: false,
+      reason: "pending",
+      message:
+        "Tu cuenta está pendiente de aprobación administrativa para operar en la plataforma.",
+    };
+  }
+  if (tenant.status === "pending") {
+    return {
+      allowed: false,
+      reason: "pending",
+      message:
+        "Tu cuenta fue registrada correctamente y aguarda aprobación del administrador o activación de un plan para comenzar a operar.",
+    };
   }
   if (tenant.status === "suspended") {
     return {
@@ -283,6 +341,12 @@ export function validateCanCreateProduct(
   isSuperAdmin = false
 ): { ok: boolean; message: string } {
   if (isSuperAdmin || !tenant) return { ok: true, message: "" };
+  if (tenant.status === "pending") {
+    return {
+      ok: false,
+      message: "Tu cuenta está pendiente de aprobación por el administrador.",
+    };
+  }
   if (tenant.status === "suspended") {
     return {
       ok: false,
@@ -310,6 +374,12 @@ export function validateCanRegisterPosSale(
   isSuperAdmin = false
 ): { ok: boolean; message: string } {
   if (isSuperAdmin || !tenant) return { ok: true, message: "" };
+  if (tenant.status === "pending") {
+    return {
+      ok: false,
+      message: "Cuenta pendiente de aprobación: no es posible registrar ventas.",
+    };
+  }
   if (tenant.status === "suspended") {
     return {
       ok: false,
@@ -344,6 +414,12 @@ export function validateCanAddEmployee(
   isSuperAdmin = false
 ): { ok: boolean; message: string } {
   if (isSuperAdmin || !tenant) return { ok: true, message: "" };
+  if (tenant.status === "pending") {
+    return {
+      ok: false,
+      message: "Cuenta pendiente de aprobación: no podés agregar empleados.",
+    };
+  }
   if (tenant.status === "suspended") {
     return {
       ok: false,

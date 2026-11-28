@@ -87,7 +87,7 @@ export default function PublishCatalogModal({
       {
         id: "all",
         name: "Inventario completo",
-        description: "Todos tus vinos que tengan precio cargado",
+        description: "Todos tus productos que tengan precio cargado",
         ...allStats,
       },
     ];
@@ -190,7 +190,7 @@ export default function PublishCatalogModal({
         <div className="p-5 overflow-y-auto flex flex-col gap-4">
           <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] px-3.5 py-2.5 text-xs text-[#6E655F] leading-relaxed flex flex-col gap-2">
             <span>
-              Solo se publicarán foto, nombre, bodega, variedad, año y precio unitario. Los vinos sin precio, tu email, stock y fuentes internas nunca se muestran.
+              Se publicarán foto, nombre, marca, variante, detalle, precio unitario y disponibilidad de stock para evitar sobreventa. Los productos sin precio, costos, tu email y fuentes internas nunca se muestran.
             </span>
             {onOpenAdminSettings && (
               <div className="pt-2 border-t border-[#E6DFD5] flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -208,7 +208,7 @@ export default function PublishCatalogModal({
                   className="font-semibold text-[#7A1C2E] hover:underline inline-flex items-center gap-1 shrink-0"
                 >
                   <SlidersHorizontal className="w-3 h-3" />
-                  <span>Editar en Panel Admin</span>
+                  <span>Configurar comercio</span>
                 </button>
               </div>
             )}
@@ -290,7 +290,7 @@ export default function PublishCatalogModal({
                       : `Catálogo público activo: «${publishedCatalog?.sourceListName}»`}
                   </p>
                   <p className="text-[11px] opacity-90 mt-0.5">
-                    {activeCatalogSummary?.itemCount ?? 0} vino
+                    {activeCatalogSummary?.itemCount ?? 0} producto
                     {activeCatalogSummary?.itemCount === 1 ? "" : "s"} visibles para tus clientes
                   </p>
                 </div>

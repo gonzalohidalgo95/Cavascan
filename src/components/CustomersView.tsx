@@ -1,27 +1,41 @@
 import { useMemo, useState } from "react";
 import {
+  AlertTriangle,
+  BellRing,
   Check,
   CheckCircle2,
+  FileText,
   ListChecks,
   Pencil,
   Phone,
   Plus,
+  Printer,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Trash2,
   Users,
   Wallet,
 } from "lucide-react";
 import {
   CUSTOMER_PAYMENT_METHODS,
+  DEFAULT_ERP_ALERT_CONFIG,
+  getEffectiveCheckStatus,
   getTodayIsoDate,
+  isEffectiveCustomerSettlement,
+  type CheckStatus,
+  type CreditNote,
+  type CreditNoteItem,
   type Customer,
   type CustomerDebtMovement,
   type CustomerMovementPaymentMethod,
   type CustomersSubTab,
+  type ErpAlertConfig,
 } from "../types/erp";
 import type { PosSale } from "../types/wine";
 import { formatARS } from "../lib/storage";
+import { evaluateCustomerAlerts } from "../lib/erpAlerts";
+import ErpAlertSettingsPanel from "./ErpAlertSettingsPanel";
 
 interface CustomersViewProps {
   activeSubTab: CustomersSubTab;
@@ -29,6 +43,7 @@ interface CustomersViewProps {
   customers: Customer[];
   debtMovements: CustomerDebtMovement[];
   posSales: PosSale[];
+  creditNotes?: CreditNote[];
   onSaveCustomer: (
     customer: Omit<Customer, "createdAt" | "updatedAt"> & {
       createdAt?: string;
@@ -39,7 +54,22 @@ interface CustomersViewProps {
   onCreateDebtMovement: (
     movement: Omit<CustomerDebtMovement, "createdAt" | "updatedAt">
   ) => Promise<CustomerDebtMovement>;
+  onUpdateDebtCheckStatus?: (
+    movement: CustomerDebtMovement,
+    nextStatus: CheckStatus,
+    rejectionReason?: string
+  ) => Promise<void>;
   onDeleteDebtMovement: (movementId: string) => Promise<void>;
+  onCreateCreditNote?: (input: {
+    sale: PosSale;
+    items: CreditNoteItem[];
+    creditToAccount: boolean;
+    notes: string;
+    movementDate: string;
+  }) => Promise<CreditNote>;
+  onPrintCreditNote?: (note: CreditNote) => void;
+  alertConfig?: ErpAlertConfig;
+  onSaveAlertConfig?: (next: ErpAlertConfig) => Promise<void>;
 }
 
 export default function CustomersView({
@@ -48,10 +78,16 @@ export default function CustomersView({
   customers,
   debtMovements,
   posSales,
+  creditNotes = [],
   onSaveCustomer,
   onDeleteCustomer,
   onCreateDebtMovement,
+  onUpdateDebtCheckStatus,
   onDeleteDebtMovement,
+  onCreateCreditNote,
+  onPrintCreditNote,
+  alertConfig = DEFAULT_ERP_ALERT_CONFIG,
+  onSaveAlertConfig,
 }: CustomersViewProps) {
   // Add / Edit Customer
   const [editingCustomerId, setEditingCustomerId] = useState<string | null>(null);
@@ -78,14 +114,36 @@ export default function CustomersView({
   const [movDueDate, setMovDueDate] = useState("");
   const [movMethod, setMovMethod] =
     useState<CustomerMovementPaymentMethod>("Efectivo");
+  const [movCheckNumber, setMovCheckNumber] = useState("");
+  const [movCheckBank, setMovCheckBank] = useState("");
+  const [movCheckDueDate, setMovCheckDueDate] = useState(() => getTodayIsoDate());
   const [movReference, setMovReference] = useState("");
   const [movNotes, setMovNotes] = useState("");
   const [savingMov, setSavingMov] = useState(false);
   const [debtFilterCustomerId, setDebtFilterCustomerId] = useState<string>("all");
   const [confirmDeleteMovId, setConfirmDeleteMovId] = useState<string | null>(null);
+  const [rejectingCheckId, setRejectingCheckId] = useState<string | null>(null);
+  const [rejectReasonInput, setRejectReasonInput] = useState("");
+  const [updatingCheckId, setUpdatingCheckId] = useState<string | null>(null);
+
+  // Credit Notes builder state
+  const [ncCustomerFilter, setNcCustomerFilter] = useState<string>("all");
+  const [ncSelectedSaleId, setNcSelectedSaleId] = useState<string>("");
+  const [ncReturnQtyByIdx, setNcReturnQtyByIdx] = useState<Record<number, number>>({});
+  const [ncCreditToAccount, setNcCreditToAccount] = useState<boolean>(true);
+  const [ncDate, setNcDate] = useState(() => getTodayIsoDate());
+  const [ncNotes, setNcNotes] = useState("");
+  const [savingNc, setSavingNc] = useState(false);
+  const [lastCreatedNote, setLastCreatedNote] = useState<CreditNote | null>(null);
 
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(
     null
+  );
+  const [showAlertConfig, setShowAlertConfig] = useState(false);
+
+  const customerAlerts = useMemo(
+    () => evaluateCustomerAlerts(customers, debtMovements, alertConfig),
+    [alertConfig, customers, debtMovements]
   );
 
   // Synced sales & cuenta corriente balances per customer
@@ -97,6 +155,7 @@ export default function CustomersView({
         salesTotal: number;
         totalDebtCharged: number;
         totalPaid: number;
+        pendingChecksAmount: number;
         currentDebt: number;
       }
     >();
@@ -107,6 +166,7 @@ export default function CustomersView({
         salesTotal: 0,
         totalDebtCharged: 0,
         totalPaid: 0,
+        pendingChecksAmount: 0,
         currentDebt: 0,
       });
     }
@@ -130,18 +190,34 @@ export default function CustomersView({
       }
     }
 
+    const todayIso = getTodayIsoDate();
     for (const m of debtMovements) {
       const cur = map.get(m.customerId) ?? {
         salesCount: 0,
         salesTotal: 0,
         totalDebtCharged: 0,
         totalPaid: 0,
+        pendingChecksAmount: 0,
         currentDebt: 0,
       };
       if (m.kind === "debt") {
         cur.totalDebtCharged += m.amount;
       } else {
-        cur.totalPaid += m.amount;
+        if (isEffectiveCustomerSettlement(m, todayIso)) {
+          cur.totalPaid += m.amount;
+        } else if (
+          m.paymentMethod === "Cheque" &&
+          getEffectiveCheckStatus(
+            {
+              paymentMethod: m.paymentMethod,
+              checkDueDate: m.checkDueDate,
+              checkStatus: m.checkStatus,
+            },
+            todayIso
+          ) === "pending"
+        ) {
+          cur.pendingChecksAmount += m.amount;
+        }
       }
       cur.currentDebt = Math.max(
         0,
@@ -152,6 +228,34 @@ export default function CustomersView({
 
     return map;
   }, [customers, debtMovements, posSales]);
+
+  const customerChecksPortfolio = useMemo(() => {
+    const todayIso = getTodayIsoDate();
+    return debtMovements
+      .filter((m) => m.kind === "payment" && m.paymentMethod === "Cheque")
+      .map((m) => ({
+        movement: m,
+        effectiveStatus: getEffectiveCheckStatus(
+          {
+            paymentMethod: m.paymentMethod,
+            checkDueDate: m.checkDueDate,
+            checkStatus: m.checkStatus,
+          },
+          todayIso
+        ),
+      }))
+      .sort((a, b) =>
+        (a.movement.checkDueDate || a.movement.movementDate).localeCompare(
+          b.movement.checkDueDate || b.movement.movementDate
+        )
+      );
+  }, [debtMovements]);
+
+  const pendingCustomerChecksTotal = useMemo(() => {
+    return customerChecksPortfolio
+      .filter((c) => c.effectiveStatus === "pending")
+      .reduce((acc, c) => acc + c.movement.amount, 0);
+  }, [customerChecksPortfolio]);
 
   const debtKpis = useMemo(() => {
     let totalCurrentDebt = 0;
@@ -270,11 +374,18 @@ export default function CustomersView({
     return debtMovements.filter((m) => m.customerId === debtFilterCustomerId);
   }, [debtFilterCustomerId, debtMovements]);
 
-  const openMovementFor = (customerId: string, kind: "payment" | "debt") => {
+  const openMovementFor = (
+    customerId: string,
+    kind: "payment" | "debt",
+    overrideAmount?: number
+  ) => {
     setMovCustomerId(customerId);
     setMovKind(kind);
     if (kind === "payment") {
-      const bal = customerStatsMap.get(customerId)?.currentDebt ?? 0;
+      const bal =
+        typeof overrideAmount === "number" && overrideAmount > 0
+          ? Math.round(overrideAmount * 100) / 100
+          : (customerStatsMap.get(customerId)?.currentDebt ?? 0);
       setMovAmountStr(bal > 0 ? String(bal) : "");
       setMovMethod("Efectivo");
     } else {
@@ -302,6 +413,19 @@ export default function CustomersView({
     setSavingMov(true);
     setNotice(null);
     try {
+      const todayIso = getTodayIsoDate();
+      const isCheck = movKind === "payment" && movMethod === "Cheque";
+      const effectiveDueDate = isCheck
+        ? movCheckDueDate || movDate || todayIso
+        : movKind === "debt"
+          ? movDueDate
+          : "";
+      const initialCheckStatus: CheckStatus | undefined = isCheck
+        ? effectiveDueDate <= todayIso
+          ? "cleared"
+          : "pending"
+        : undefined;
+
       await onCreateDebtMovement({
         id: `cdm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         customerId: customer.id,
@@ -309,23 +433,36 @@ export default function CustomersView({
         kind: movKind,
         saleId: "",
         ticketLabel: movKind === "debt" ? "Cargo manual" : "Cobro de deuda",
-        movementDate: movDate || getTodayIsoDate(),
+        movementDate: movDate || todayIso,
         dueDate: movKind === "debt" ? movDueDate : "",
         amount,
         paymentMethod: movKind === "debt" ? "Cuenta Corriente" : movMethod,
         reference: movReference.trim(),
         notes: movNotes.trim(),
+        ...(isCheck
+          ? {
+              checkNumber: movCheckNumber.trim(),
+              checkBank: movCheckBank.trim(),
+              checkDueDate: effectiveDueDate,
+              checkStatus: initialCheckStatus,
+            }
+          : {}),
       });
       setNotice({
         type: "ok",
         text:
           movKind === "payment"
-            ? `Cobro de ${formatARS(amount)} registrado a cuenta de «${customer.name}».`
+            ? isCheck && initialCheckStatus === "pending"
+              ? `Cheque diferido de ${formatARS(amount)} de «${customer.name}» registrado (vence ${effectiveDueDate}; descontará deuda al acreditarse).`
+              : `Cobro de ${formatARS(amount)} registrado a cuenta de «${customer.name}».`
             : `Deuda de ${formatARS(amount)} cargada a «${customer.name}».`,
       });
       setMovAmountStr("");
       setMovReference("");
       setMovNotes("");
+      setMovCheckNumber("");
+      setMovCheckBank("");
+      setMovCheckDueDate(todayIso);
     } catch (err) {
       setNotice({
         type: "err",
@@ -333,6 +470,173 @@ export default function CustomersView({
       });
     } finally {
       setSavingMov(false);
+    }
+  };
+
+  const handleCustomerCheckAction = async (
+    movement: CustomerDebtMovement,
+    nextStatus: CheckStatus,
+    reason = ""
+  ) => {
+    if (!onUpdateDebtCheckStatus) return;
+    setUpdatingCheckId(movement.id);
+    setNotice(null);
+    try {
+      await onUpdateDebtCheckStatus(movement, nextStatus, reason);
+      setNotice({
+        type: "ok",
+        text:
+          nextStatus === "cleared"
+            ? `Cheque de ${formatARS(movement.amount)} (${movement.customerName}) acreditado.`
+            : `Cheque de ${formatARS(movement.amount)} (${movement.customerName}) rechazado. El saldo volvió a quedar como deuda exigible.`,
+      });
+      setRejectingCheckId(null);
+      setRejectReasonInput("");
+    } catch (err) {
+      setNotice({
+        type: "err",
+        text:
+          err instanceof Error
+            ? err.message
+            : "No se pudo actualizar el estado del cheque.",
+      });
+    } finally {
+      setUpdatingCheckId(null);
+    }
+  };
+
+  // Credit Note helpers & selection
+  const eligibleSalesForCreditNote = useMemo(() => {
+    return posSales
+      .filter((s) => s.status !== "voided" && s.items.length > 0)
+      .filter((s) =>
+        ncCustomerFilter === "all" ? true : s.customerId === ncCustomerFilter
+      )
+      .sort(
+        (a, b) =>
+          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+  }, [ncCustomerFilter, posSales]);
+
+  const selectedSaleForNc = useMemo(
+    () => eligibleSalesForCreditNote.find((s) => s.id === ncSelectedSaleId) ?? null,
+    [eligibleSalesForCreditNote, ncSelectedSaleId]
+  );
+
+  const alreadyReturnedByKeyForSale = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!selectedSaleForNc) return map;
+    for (const cn of creditNotes) {
+      if (cn.saleId !== selectedSaleForNc.id) continue;
+      for (const it of cn.items) {
+        const key = `${it.wineId}::${it.variantId}::${it.nombre}`;
+        map.set(key, (map.get(key) ?? 0) + it.qty);
+      }
+    }
+    return map;
+  }, [creditNotes, selectedSaleForNc]);
+
+  const ncDraftLines = useMemo(() => {
+    if (!selectedSaleForNc) return [];
+    const saleMultiplier =
+      selectedSaleForNc.subtotal > 0
+        ? Math.max(0, selectedSaleForNc.total / selectedSaleForNc.subtotal)
+        : 1;
+    return selectedSaleForNc.items.map((item, idx) => {
+      const key = `${item.wineId}::${item.variantId}::${item.nombre}`;
+      const alreadyReturned = alreadyReturnedByKeyForSale.get(key) ?? 0;
+      const maxReturnable = Math.max(0, item.qty - alreadyReturned);
+      const rawReturnQty = ncReturnQtyByIdx[idx] ?? 0;
+      const returnQty = Math.min(maxReturnable, Math.max(0, Math.round(rawReturnQty)));
+      const effectiveUnitPrice =
+        Math.round(
+          (item.lineTotal / Math.max(1, item.qty)) * saleMultiplier * 100
+        ) / 100;
+      const returnTotal =
+        Math.round(returnQty * effectiveUnitPrice * 100) / 100;
+      return {
+        idx,
+        item,
+        alreadyReturned,
+        maxReturnable,
+        returnQty,
+        effectiveUnitPrice,
+        returnTotal,
+      };
+    });
+  }, [alreadyReturnedByKeyForSale, ncReturnQtyByIdx, selectedSaleForNc]);
+
+  const ncDraftTotal = useMemo(() => {
+    return (
+      Math.round(
+        ncDraftLines.reduce((acc, l) => acc + l.returnTotal, 0) * 100
+      ) / 100
+    );
+  }, [ncDraftLines]);
+
+  const handleSubmitCreditNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onCreateCreditNote || !selectedSaleForNc) return;
+    const selectedItems: CreditNoteItem[] = ncDraftLines
+      .filter((l) => l.returnQty > 0)
+      .map((l) => ({
+        wineId: l.item.wineId,
+        variantId: l.item.variantId,
+        nombre: l.item.nombre,
+        variantLabel: l.item.variantLabel,
+        codigoBarra: l.item.codigoBarra,
+        qty: l.returnQty,
+        unitPrice: l.effectiveUnitPrice,
+        lineTotal: l.returnTotal,
+        ...(l.item.comboComponents && l.item.comboComponents.length > 0
+          ? {
+              comboComponents: l.item.comboComponents.map((c) => ({
+                wineId: c.wineId,
+                variantId: c.variantId,
+                nombre: c.nombre,
+                variantLabel: c.variantLabel,
+                qty: c.qty,
+              })),
+            }
+          : {}),
+      }));
+
+    if (selectedItems.length === 0) {
+      setNotice({
+        type: "err",
+        text: "Indicá al menos 1 artículo y cantidad a devolver.",
+      });
+      return;
+    }
+
+    setSavingNc(true);
+    setNotice(null);
+    try {
+      const created = await onCreateCreditNote({
+        sale: selectedSaleForNc,
+        items: selectedItems,
+        creditToAccount: Boolean(selectedSaleForNc.customerId && ncCreditToAccount),
+        notes: ncNotes.trim(),
+        movementDate: ncDate || getTodayIsoDate(),
+      });
+      setLastCreatedNote(created);
+      setNotice({
+        type: "ok",
+        text: `Nota de Crédito #${String(created.noteNumber).padStart(5, "0")} emitida por ${formatARS(created.total)} con reposición de stock.`,
+      });
+      setNcReturnQtyByIdx({});
+      setNcNotes("");
+      setNcSelectedSaleId("");
+    } catch (err) {
+      setNotice({
+        type: "err",
+        text:
+          err instanceof Error
+            ? err.message
+            : "No se pudo emitir la Nota de Crédito.",
+      });
+    } finally {
+      setSavingNc(false);
     }
   };
 
@@ -345,27 +649,56 @@ export default function CustomersView({
               Clientes y cuenta corriente
             </h1>
             <p className="text-xs sm:text-sm text-[#6E655F] mt-0.5">
-              Cartera de clientes sincronizada con Caja POS y Ventas. Registrá fiados en Cuenta Corriente y cobros parciales o totales.
+              Cartera de clientes sincronizada con Caja POS y Ventas. Registrá fiados en Cuenta Corriente, cobros, cheques diferidos y Notas de Crédito.
             </p>
           </div>
-          <div className="text-right">
-            <span className="text-[11px] uppercase tracking-wider text-[#6E655F] block">
-              Total a cobrar a clientes
-            </span>
-            <span className="text-xl font-mono tabular-nums font-bold text-[#7A1C2E]">
-              {formatARS(debtKpis.totalCurrentDebt)}
-            </span>
+          <div className="flex flex-wrap items-center gap-3">
+            {onSaveAlertConfig && (
+              <button
+                type="button"
+                onClick={() => setShowAlertConfig((prev) => !prev)}
+                className={`min-h-[38px] px-3.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                  showAlertConfig
+                    ? "bg-[#171412] border-[#171412] text-white"
+                    : customerAlerts.totalAlertsCount > 0
+                      ? "bg-[#FFFBEB] border-[#FDE68A] text-[#9A5B13] hover:bg-[#FEF3C7]"
+                      : "bg-[#FAF8F5] border-[#E6DFD5] text-[#171412] hover:bg-[#F2EEE8]"
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Alertas visuales</span>
+                {customerAlerts.totalAlertsCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-[#7A1C2E] text-white text-[10px] font-mono tabular-nums">
+                    {customerAlerts.totalAlertsCount}
+                  </span>
+                )}
+              </button>
+            )}
+            <div className="text-right">
+              <span className="text-[11px] uppercase tracking-wider text-[#6E655F] block">
+                Total a cobrar a clientes
+              </span>
+              <span className="text-xl font-mono tabular-nums font-bold text-[#7A1C2E]">
+                {formatARS(debtKpis.totalCurrentDebt)}
+              </span>
+            </div>
           </div>
         </div>
 
         <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[#F2EEE8]">
           {(
             [
-              ["add", editingCustomerId ? "Editar cliente" : "Agregar clientes", Plus],
-              ["list", `Listado de clientes (${customers.length})`, ListChecks],
-              ["debts", `Deuda de clientes (${customersWithBalance.length})`, Wallet],
+              ["add", editingCustomerId ? "Editar cliente" : "Agregar clientes", Plus, 0],
+              ["list", `Listado de clientes (${customers.length})`, ListChecks, 0],
+              [
+                "debts",
+                `Deuda de clientes (${customersWithBalance.length})`,
+                Wallet,
+                customerAlerts.totalAlertsCount,
+              ],
+              ["credit_notes", `Notas de Crédito (${creditNotes.length})`, FileText, 0],
             ] as const
-          ).map(([id, label, Icon]) => {
+          ).map(([id, label, Icon, alertBadge]) => {
             const active = activeSubTab === id;
             return (
               <button
@@ -380,10 +713,30 @@ export default function CustomersView({
               >
                 <Icon className="w-3.5 h-3.5" />
                 <span>{label}</span>
+                {alertBadge > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono tabular-nums ${
+                      active
+                        ? "bg-white/20 text-white"
+                        : "bg-[#FFFBEB] border border-[#FDE68A] text-[#9A5B13]"
+                    }`}
+                  >
+                    {alertBadge}
+                  </span>
+                )}
               </button>
             );
           })}
         </div>
+
+        {showAlertConfig && onSaveAlertConfig && (
+          <ErpAlertSettingsPanel
+            scope="customers"
+            config={alertConfig}
+            onSaveConfig={onSaveAlertConfig}
+            onClose={() => setShowAlertConfig(false)}
+          />
+        )}
       </div>
 
       {notice && (
@@ -589,10 +942,18 @@ export default function CustomersView({
                 const st = customerStatsMap.get(c.id);
                 const debt = st?.currentDebt ?? 0;
                 const confirmingDel = confirmDeleteCustomerId === c.id;
+                const alertSum = customerAlerts.customerAlertSummaryMap.get(c.id);
+                const hasAlerts = (alertSum?.totalAlertsCount ?? 0) > 0;
                 return (
                   <div
                     key={c.id}
-                    className="py-3.5 flex flex-wrap items-center justify-between gap-3"
+                    className={`py-3.5 flex flex-wrap items-center justify-between gap-3 ${
+                      alertSum && alertSum.overdueDebtsCount > 0
+                        ? "border-l-4 border-l-[#B91C1C] bg-[#FEF2F2]/40 pl-3 rounded-r-xl"
+                        : hasAlerts
+                          ? "border-l-4 border-l-[#D97706] bg-[#FFFBEB]/50 pl-3 rounded-r-xl"
+                          : ""
+                    }`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
@@ -602,6 +963,23 @@ export default function CustomersView({
                         {c.taxId && (
                           <span className="text-[11px] px-2 py-0.5 rounded-md bg-[#FAF8F5] border border-[#E6DFD5] font-mono text-[#6E655F]">
                             {c.taxId}
+                          </span>
+                        )}
+                        {alertSum && alertSum.overdueDebtsCount > 0 && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-md bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] font-semibold inline-flex items-center gap-1">
+                            <AlertTriangle className="w-3 h-3" />
+                            {alertSum.overdueDebtsCount} vencida(s)
+                          </span>
+                        )}
+                        {alertSum && alertSum.upcomingDebtsCount > 0 && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-md bg-[#FFFBEB] border border-[#FDE68A] text-[#9A5B13] font-semibold inline-flex items-center gap-1">
+                            <BellRing className="w-3 h-3" />
+                            {alertSum.upcomingDebtsCount} próx. vencer
+                          </span>
+                        )}
+                        {alertSum && alertSum.upcomingChecksCount > 0 && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-md bg-[#FFFBEB] border border-[#FDE68A] text-[#9A5B13] font-semibold">
+                            {alertSum.upcomingChecksCount} cheque(s) próx.
                           </span>
                         )}
                       </div>
@@ -693,7 +1071,7 @@ export default function CustomersView({
       {/* SUBTAB 3: Deuda de Clientes */}
       {activeSubTab === "debts" && (
         <div className="flex flex-col gap-4">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="bg-white border border-[#E6DFD5] rounded-2xl p-4">
               <span className="text-[11px] font-medium text-[#6E655F]">
                 Deuda total pendiente
@@ -711,6 +1089,23 @@ export default function CustomersView({
               </p>
             </div>
             <div className="bg-white border border-[#E6DFD5] rounded-2xl p-4">
+              <span className="text-[11px] font-medium text-[#9A5B13]">
+                Vence próx. {alertConfig.customersDebtsDays} d / cheques
+              </span>
+              <p className="text-2xl font-mono tabular-nums font-bold text-[#9A5B13] mt-1">
+                {formatARS(
+                  customerAlerts.overdueDebtsAmount +
+                    customerAlerts.upcomingDebtsAmount +
+                    customerAlerts.upcomingChecksAmount
+                )}
+              </p>
+              {customerAlerts.totalAlertsCount > 0 && (
+                <p className="text-[11px] text-[#6E655F] mt-0.5 font-mono">
+                  {customerAlerts.urgentDebts.length} deuda(s) · {customerAlerts.urgentChecks.length} cheque(s)
+                </p>
+              )}
+            </div>
+            <div className="bg-white border border-[#E6DFD5] rounded-2xl p-4">
               <span className="text-[11px] font-medium text-[#1E6B43]">
                 Total cobrado en cuenta corriente
               </span>
@@ -719,6 +1114,185 @@ export default function CustomersView({
               </p>
             </div>
           </div>
+
+          {(customerAlerts.urgentDebts.length > 0 ||
+            customerAlerts.urgentChecks.length > 0) && (
+            <div className="bg-white border border-[#FDE68A] rounded-2xl p-4 sm:p-5 flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="w-8 h-8 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] text-[#9A5B13] flex items-center justify-center shrink-0">
+                    <BellRing className="w-4 h-4" />
+                  </span>
+                  <div>
+                    <h2 className="text-sm font-semibold text-[#171412]">
+                      Alertas próximas en cobros y cheques diferidos
+                    </h2>
+                    <p className="text-[11px] text-[#6E655F]">
+                      Deudas con vencimiento dentro de {alertConfig.customersDebtsDays} días y cheques diferidos dentro de {alertConfig.customersChecksDays} días.
+                    </p>
+                  </div>
+                </div>
+                {onSaveAlertConfig && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAlertConfig(true)}
+                    className="min-h-[30px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-[11px] font-semibold text-[#171412] hover:bg-[#F2EEE8]"
+                  >
+                    Configurar días
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                {customerAlerts.urgentDebts.length > 0 && (
+                  <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3 flex flex-col gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#171412]">
+                        Deudas próximas / vencidas ({customerAlerts.urgentDebts.length})
+                      </span>
+                      <span className="text-[11px] font-mono font-bold text-[#7A1C2E]">
+                        {formatARS(
+                          customerAlerts.overdueDebtsAmount +
+                            customerAlerts.upcomingDebtsAmount
+                        )}
+                      </span>
+                    </div>
+                    <div className="flex flex-col gap-1.5 max-h-56 overflow-y-auto pr-0.5">
+                      {customerAlerts.urgentDebts.map(
+                        ({ movement, remainingAmount, alert }) => {
+                          const isOver = alert.status === "overdue";
+                          return (
+                            <div
+                              key={movement.id}
+                              className={`rounded-xl border p-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                                isOver
+                                  ? "border-[#FECACA] bg-[#FEF2F2]"
+                                  : "border-[#FDE68A] bg-[#FFFBEB]"
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-xs font-semibold text-[#171412] truncate">
+                                    {movement.customerName}
+                                  </span>
+                                  <span
+                                    className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${
+                                      isOver
+                                        ? "bg-[#B91C1C] text-white"
+                                        : "bg-[#9A5B13] text-white"
+                                    }`}
+                                  >
+                                    {alert.label}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] font-mono text-[#6E655F] mt-0.5">
+                                  {movement.ticketLabel || "Deuda"} · Vence{" "}
+                                  {movement.dueDate || "—"}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-xs font-mono tabular-nums font-bold text-[#171412]">
+                                  {formatARS(remainingAmount)}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openMovementFor(
+                                      movement.customerId,
+                                      "payment",
+                                      remainingAmount
+                                    )
+                                  }
+                                  className="min-h-[28px] px-2.5 rounded-lg bg-[#1E6B43] text-white text-[11px] font-semibold hover:bg-[#175434]"
+                                >
+                                  Cobrar
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        }
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {customerAlerts.urgentChecks.length > 0 && (
+                  <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3 flex flex-col gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#171412]">
+                        Cheques diferidos próximos ({customerAlerts.urgentChecks.length})
+                      </span>
+                      <span className="text-[11px] font-mono font-bold text-[#9A5B13]">
+                        {formatARS(customerAlerts.upcomingChecksAmount)}
+                      </span>
+                    </div>
+                    <div className="flex flex-col gap-1.5 max-h-56 overflow-y-auto pr-0.5">
+                      {customerAlerts.urgentChecks.map(
+                        ({ movement, checkDueDate, alert }) => {
+                          const isOver = alert.status === "overdue";
+                          const busy = updatingCheckId === movement.id;
+                          return (
+                            <div
+                              key={movement.id}
+                              className={`rounded-xl border p-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                                isOver
+                                  ? "border-[#FECACA] bg-[#FEF2F2]"
+                                  : "border-[#FDE68A] bg-[#FFFBEB]"
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-xs font-semibold text-[#171412] truncate">
+                                    {movement.customerName}
+                                  </span>
+                                  <span
+                                    className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${
+                                      isOver
+                                        ? "bg-[#B91C1C] text-white"
+                                        : "bg-[#9A5B13] text-white"
+                                    }`}
+                                  >
+                                    {alert.label}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] font-mono text-[#6E655F] mt-0.5">
+                                  {movement.checkNumber
+                                    ? `Ch. #${movement.checkNumber}`
+                                    : "Cheque"}{" "}
+                                  {movement.checkBank ? `(${movement.checkBank})` : ""} ·
+                                  Cobro {checkDueDate}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-xs font-mono tabular-nums font-bold text-[#171412]">
+                                  {formatARS(movement.amount)}
+                                </span>
+                                {onUpdateDebtCheckStatus && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void handleCustomerCheckAction(
+                                        movement,
+                                        "cleared"
+                                      )
+                                    }
+                                    className="min-h-[28px] px-2.5 rounded-lg bg-[#1E6B43] text-white text-[11px] font-semibold hover:bg-[#175434] disabled:opacity-50"
+                                  >
+                                    Cobrar hoy
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        }
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 lg:grid-cols-[400px_1fr] gap-5 items-start">
             {/* Registrar cobro o deuda manual */}
@@ -779,9 +1353,16 @@ export default function CustomersView({
                   <option value="">Seleccionar cliente...</option>
                   {customers.map((c) => {
                     const bal = customerStatsMap.get(c.id)?.currentDebt ?? 0;
+                    const alertSum = customerAlerts.customerAlertSummaryMap.get(c.id);
+                    const alertTag =
+                      alertSum && alertSum.overdueDebtsCount > 0
+                        ? " · [VENCIDA]"
+                        : alertSum && alertSum.totalAlertsCount > 0
+                          ? " · [PRÓX. VENC.]"
+                          : "";
                     return (
                       <option key={c.id} value={c.id}>
-                        {c.name} {bal > 0 ? `(Debe ${formatARS(bal)})` : "(Sin deuda)"}
+                        {c.name} {bal > 0 ? `(Debe ${formatARS(bal)})` : "(Sin deuda)"}{alertTag}
                       </option>
                     );
                   })}
@@ -818,24 +1399,76 @@ export default function CustomersView({
               </div>
 
               {movKind === "payment" ? (
-                <label className="flex flex-col gap-1">
-                  <span className="text-xs font-medium text-[#6E655F]">
-                    Medio de cobro
-                  </span>
-                  <select
-                    value={movMethod}
-                    onChange={(e) =>
-                      setMovMethod(e.target.value as CustomerMovementPaymentMethod)
-                    }
-                    className="min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412]"
-                  >
-                    {CUSTOMER_PAYMENT_METHODS.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-xs font-medium text-[#6E655F]">
+                      Medio de cobro
+                    </span>
+                    <select
+                      value={movMethod}
+                      onChange={(e) =>
+                        setMovMethod(e.target.value as CustomerMovementPaymentMethod)
+                      }
+                      className="min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412]"
+                    >
+                      {CUSTOMER_PAYMENT_METHODS.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {movMethod === "Cheque" && (
+                    <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3 flex flex-col gap-2.5">
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="flex flex-col gap-1">
+                          <span className="text-[11px] font-medium text-[#6E655F]">
+                            N° de Cheque
+                          </span>
+                          <input
+                            type="text"
+                            maxLength={64}
+                            value={movCheckNumber}
+                            onChange={(e) => setMovCheckNumber(e.target.value)}
+                            placeholder="Ej. 00091234"
+                            className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white font-mono text-xs text-[#171412]"
+                          />
+                        </label>
+                        <label className="flex flex-col gap-1">
+                          <span className="text-[11px] font-medium text-[#6E655F]">
+                            Banco
+                          </span>
+                          <input
+                            type="text"
+                            maxLength={100}
+                            value={movCheckBank}
+                            onChange={(e) => setMovCheckBank(e.target.value)}
+                            placeholder="Ej. Macro / Santander"
+                            className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412]"
+                          />
+                        </label>
+                      </div>
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[11px] font-semibold text-[#171412]">
+                          Fecha de cobro / vencimiento
+                        </span>
+                        <input
+                          type="date"
+                          required
+                          value={movCheckDueDate}
+                          onChange={(e) => setMovCheckDueDate(e.target.value)}
+                          className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white font-mono text-xs text-[#171412]"
+                        />
+                      </label>
+                      <p className="text-[11px] text-[#9A5B13]">
+                        {(movCheckDueDate || movDate) > getTodayIsoDate()
+                          ? "Cheque diferido: queda en cartera pendiente y descuenta la deuda al acreditarse."
+                          : "Fecha igual o anterior a hoy: acredita el pago de inmediato."}
+                      </p>
+                    </div>
+                  )}
+                </>
               ) : (
                 <label className="flex flex-col gap-1">
                   <span className="text-xs font-medium text-[#6E655F]">
@@ -896,7 +1529,7 @@ export default function CustomersView({
               </button>
             </form>
 
-            {/* Right column: clients with debt + ledger */}
+            {/* Right column: clients with debt + checks + ledger */}
             <div className="flex flex-col gap-4">
               <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3">
                 <h3 className="text-sm font-semibold text-[#171412]">
@@ -913,18 +1546,59 @@ export default function CustomersView({
                   <div className="divide-y divide-[#F2EEE8]">
                     {customersWithBalance.map(({ customer, stats }) => {
                       const bal = stats?.currentDebt ?? 0;
+                      const pendingCh = stats?.pendingChecksAmount ?? 0;
+                      const alertSum = customerAlerts.customerAlertSummaryMap.get(customer.id);
+                      const urgentBadge =
+                        alertSum?.mostUrgentDebtAlert ?? alertSum?.mostUrgentCheckAlert;
+                      const isOver = Boolean(
+                        urgentBadge?.isAlert && urgentBadge.status === "overdue"
+                      );
+                      const isUrgent = Boolean(urgentBadge?.isAlert);
                       return (
                         <div
                           key={customer.id}
-                          className="py-2.5 flex flex-wrap items-center justify-between gap-2"
+                          className={`py-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                            isOver
+                              ? "border-l-4 border-l-[#B91C1C] bg-[#FEF2F2]/60 px-3 rounded-r-xl"
+                              : isUrgent
+                                ? "border-l-4 border-l-[#D97706] bg-[#FFFBEB]/70 px-3 rounded-r-xl"
+                                : ""
+                          }`}
                         >
                           <div>
-                            <p className="text-sm font-semibold text-[#171412]">
-                              {customer.name}
-                            </p>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="text-sm font-semibold text-[#171412]">
+                                {customer.name}
+                              </p>
+                              {alertSum?.mostUrgentDebtAlert?.isAlert && (
+                                <span
+                                  className={`text-[10px] px-1.5 py-0.5 rounded font-semibold border ${
+                                    alertSum.mostUrgentDebtAlert.status === "overdue"
+                                      ? "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
+                                      : "bg-[#FFFBEB] border-[#FDE68A] text-[#9A5B13]"
+                                  }`}
+                                >
+                                  {alertSum.mostUrgentDebtAlert.label}
+                                </span>
+                              )}
+                              {alertSum?.mostUrgentCheckAlert?.isAlert && (
+                                <span
+                                  className={`text-[10px] px-1.5 py-0.5 rounded font-semibold border ${
+                                    alertSum.mostUrgentCheckAlert.status === "overdue"
+                                      ? "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
+                                      : "bg-[#FFFBEB] border-[#FDE68A] text-[#9A5B13]"
+                                  }`}
+                                >
+                                  {alertSum.mostUrgentCheckAlert.label}
+                                </span>
+                              )}
+                            </div>
                             <p className="text-[11px] font-mono text-[#6E655F]">
-                              Cargado: {formatARS(stats?.totalDebtCharged ?? 0)} · Pagado:{" "}
+                              Cargado: {formatARS(stats?.totalDebtCharged ?? 0)} · Acreditado:{" "}
                               {formatARS(stats?.totalPaid ?? 0)}
+                              {pendingCh > 0
+                                ? ` · Cheques en cartera: ${formatARS(pendingCh)}`
+                                : ""}
                             </p>
                           </div>
                           <div className="flex items-center gap-2.5">
@@ -945,6 +1619,173 @@ export default function CustomersView({
                   </div>
                 )}
               </div>
+
+              {customerChecksPortfolio.length > 0 && (
+                <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-[#171412]">
+                        Cartera de cheques de clientes
+                      </h3>
+                      <p className="text-[11px] text-[#6E655F]">
+                        Acreditación automática en la fecha de cobro. Si un cheque es rechazado, la deuda del cliente se reactiva automáticamente.
+                      </p>
+                    </div>
+                    {pendingCustomerChecksTotal > 0 && (
+                      <span className="text-xs font-mono tabular-nums font-semibold px-2.5 py-1 rounded-lg bg-[#FFFBEB] border border-[#FDE68A] text-[#9A5B13]">
+                        En cartera diferida: {formatARS(pendingCustomerChecksTotal)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="divide-y divide-[#F2EEE8]">
+                    {customerChecksPortfolio.map(({ movement, effectiveStatus }) => {
+                      const isRejecting = rejectingCheckId === movement.id;
+                      const busy = updatingCheckId === movement.id;
+                      const checkAlert =
+                        effectiveStatus === "pending"
+                          ? customerAlerts.checkAlertMap.get(movement.id)
+                          : undefined;
+                      const isUrgentCheck = Boolean(checkAlert?.isAlert);
+                      const isOverdueCheck = Boolean(
+                        checkAlert?.isAlert && checkAlert.status === "overdue"
+                      );
+                      return (
+                        <div
+                          key={movement.id}
+                          className={`py-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                            isOverdueCheck
+                              ? "border-l-4 border-l-[#B91C1C] bg-[#FEF2F2]/60 px-3 rounded-r-xl"
+                              : isUrgentCheck
+                                ? "border-l-4 border-l-[#D97706] bg-[#FFFBEB]/70 px-3 rounded-r-xl"
+                                : ""
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-semibold text-[#171412]">
+                                {movement.customerName}
+                              </span>
+                              <span
+                                className={`text-[10px] px-2 py-0.5 rounded font-semibold border ${
+                                  effectiveStatus === "cleared"
+                                    ? "bg-[#ECFDF5] border-[#A7F3D0] text-[#1E6B43]"
+                                    : effectiveStatus === "rejected"
+                                      ? "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
+                                      : "bg-[#FFFBEB] border-[#FDE68A] text-[#9A5B13]"
+                                }`}
+                              >
+                                {effectiveStatus === "cleared"
+                                  ? "Cobrado"
+                                  : effectiveStatus === "rejected"
+                                    ? "Rechazado"
+                                    : "Pendiente"}
+                              </span>
+                              {isUrgentCheck && checkAlert && (
+                                <span
+                                  className={`text-[10px] px-2 py-0.5 rounded font-semibold border inline-flex items-center gap-1 ${
+                                    isOverdueCheck
+                                      ? "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
+                                      : "bg-[#FFFBEB] border-[#FDE68A] text-[#9A5B13]"
+                                  }`}
+                                >
+                                  <BellRing className="w-3 h-3" />
+                                  {checkAlert.label}
+                                </span>
+                              )}
+                              {movement.checkNumber && (
+                                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[#FAF8F5] border border-[#E6DFD5]">
+                                  Ch. #{movement.checkNumber}
+                                </span>
+                              )}
+                              {movement.checkBank && (
+                                <span className="text-[11px] text-[#6E655F]">
+                                  {movement.checkBank}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] font-mono text-[#6E655F] mt-0.5">
+                              Recibido: {movement.movementDate} · Cobro:{" "}
+                              {movement.checkDueDate || movement.movementDate}
+                              {movement.checkRejectionReason
+                                ? ` · Motivo: ${movement.checkRejectionReason}`
+                                : ""}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <span className="text-sm font-mono tabular-nums font-bold text-[#171412]">
+                              {formatARS(movement.amount)}
+                            </span>
+                            {onUpdateDebtCheckStatus && effectiveStatus !== "cleared" && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleCustomerCheckAction(movement, "cleared")
+                                }
+                                className="min-h-[28px] px-2.5 rounded-lg bg-[#1E6B43] text-white text-[11px] font-semibold hover:bg-[#175434]"
+                              >
+                                Cobrar hoy
+                              </button>
+                            )}
+                            {onUpdateDebtCheckStatus &&
+                              effectiveStatus !== "rejected" &&
+                              (isRejecting ? (
+                                <div className="inline-flex flex-wrap items-center gap-1">
+                                  <input
+                                    type="text"
+                                    maxLength={160}
+                                    value={rejectReasonInput}
+                                    onChange={(e) => setRejectReasonInput(e.target.value)}
+                                    placeholder="Motivo rechazo"
+                                    className="min-h-[28px] px-2 rounded border border-[#E6DFD5] bg-[#FAF8F5] text-[11px] w-32"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void handleCustomerCheckAction(
+                                        movement,
+                                        "rejected",
+                                        rejectReasonInput.trim()
+                                      )
+                                    }
+                                    className="min-h-[28px] px-2 rounded bg-[#B91C1C] text-white text-[11px] font-semibold"
+                                  >
+                                    Confirmar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRejectingCheckId(null);
+                                      setRejectReasonInput("");
+                                    }}
+                                    className="min-h-[28px] px-1.5 rounded border border-[#E6DFD5] text-[11px] text-[#6E655F]"
+                                  >
+                                    No
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setRejectingCheckId(movement.id);
+                                    setRejectReasonInput("");
+                                  }}
+                                  className="min-h-[28px] px-2.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C] text-[11px] font-semibold"
+                                >
+                                  Rechazar cheque
+                                </button>
+                              ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -973,10 +1814,35 @@ export default function CustomersView({
                   <div className="divide-y divide-[#F2EEE8]">
                     {visibleMovements.map((m) => {
                       const confirmingDel = confirmDeleteMovId === m.id;
+                      const isCheck =
+                        m.kind === "payment" && m.paymentMethod === "Cheque";
+                      const checkEff = isCheck
+                        ? getEffectiveCheckStatus({
+                            paymentMethod: m.paymentMethod,
+                            checkDueDate: m.checkDueDate,
+                            checkStatus: m.checkStatus,
+                          })
+                        : null;
+                      const movAlert =
+                        m.kind === "debt"
+                          ? customerAlerts.debtAlertMap.get(m.id)
+                          : checkEff === "pending"
+                            ? customerAlerts.checkAlertMap.get(m.id)
+                            : undefined;
+                      const isUrgentMov = Boolean(movAlert?.isAlert);
+                      const isOverMov = Boolean(
+                        movAlert?.isAlert && movAlert.status === "overdue"
+                      );
                       return (
                         <div
                           key={m.id}
-                          className="py-2.5 flex flex-wrap items-center justify-between gap-2"
+                          className={`py-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                            isOverMov
+                              ? "border-l-4 border-l-[#B91C1C] bg-[#FEF2F2]/60 px-3 rounded-r-xl"
+                              : isUrgentMov
+                                ? "border-l-4 border-l-[#D97706] bg-[#FFFBEB]/70 px-3 rounded-r-xl"
+                                : ""
+                          }`}
                         >
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-2">
@@ -986,19 +1852,56 @@ export default function CustomersView({
                               <span
                                 className={`text-[10px] px-2 py-0.5 rounded font-semibold ${
                                   m.kind === "payment"
-                                    ? "bg-[#ECFDF5] text-[#1E6B43]"
+                                    ? m.paymentMethod === "Nota de Credito"
+                                      ? "bg-[#EFF6FF] text-[#1D4ED8]"
+                                      : "bg-[#ECFDF5] text-[#1E6B43]"
                                     : "bg-[#FEF2F2] text-[#B91C1C]"
                                 }`}
                               >
-                                {m.kind === "payment" ? "Cobro / Entrega" : "Deuda"}
+                                {m.kind === "payment"
+                                  ? m.paymentMethod === "Nota de Credito"
+                                    ? "Nota de Crédito"
+                                    : "Cobro / Entrega"
+                                  : "Deuda"}
                               </span>
                               <span className="text-[11px] text-[#6E655F]">
                                 {m.ticketLabel || m.paymentMethod}
                               </span>
+                              {checkEff && (
+                                <span
+                                  className={`text-[10px] px-2 py-0.5 rounded font-semibold border ${
+                                    checkEff === "cleared"
+                                      ? "bg-[#ECFDF5] border-[#A7F3D0] text-[#1E6B43]"
+                                      : checkEff === "rejected"
+                                        ? "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
+                                        : "bg-[#FFFBEB] border-[#FDE68A] text-[#9A5B13]"
+                                  }`}
+                                >
+                                  {checkEff === "cleared"
+                                    ? "Cheque cobrado"
+                                    : checkEff === "rejected"
+                                      ? "Cheque rechazado"
+                                      : "Cheque pendiente"}
+                                </span>
+                              )}
+                              {isUrgentMov && movAlert && (
+                                <span
+                                  className={`text-[10px] px-2 py-0.5 rounded font-semibold border inline-flex items-center gap-1 ${
+                                    isOverMov
+                                      ? "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
+                                      : "bg-[#FFFBEB] border-[#FDE68A] text-[#9A5B13]"
+                                  }`}
+                                >
+                                  <BellRing className="w-3 h-3" />
+                                  {movAlert.label}
+                                </span>
+                              )}
                             </div>
                             <p className="text-[11px] font-mono text-[#6E655F] mt-0.5">
                               {m.movementDate}
                               {m.dueDate ? ` · Vence ${m.dueDate}` : ""}
+                              {isCheck && m.checkNumber ? ` · Ch. #${m.checkNumber}` : ""}
+                              {isCheck && m.checkDueDate ? ` · Cobro ${m.checkDueDate}` : ""}
                               {m.notes ? ` · ${m.notes}` : ""}
                             </p>
                           </div>
@@ -1006,9 +1909,13 @@ export default function CustomersView({
                           <div className="flex items-center gap-2 shrink-0">
                             <span
                               className={`text-sm font-mono tabular-nums font-bold ${
-                                m.kind === "payment"
-                                  ? "text-[#1E6B43]"
-                                  : "text-[#B91C1C]"
+                                checkEff === "rejected"
+                                  ? "text-[#B91C1C] line-through"
+                                  : checkEff === "pending"
+                                    ? "text-[#9A5B13]"
+                                    : m.kind === "payment"
+                                      ? "text-[#1E6B43]"
+                                      : "text-[#B91C1C]"
                               }`}
                             >
                               {m.kind === "payment" ? "-" : "+"}
@@ -1052,6 +1959,316 @@ export default function CustomersView({
                 )}
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* SUBTAB 4: Notas de Crédito */}
+      {activeSubTab === "credit_notes" && (
+        <div className="grid grid-cols-1 lg:grid-cols-[440px_1fr] gap-5 items-start">
+          <form
+            onSubmit={(e) => void handleSubmitCreditNote(e)}
+            className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3.5"
+          >
+            <div>
+              <h2 className="text-base font-semibold text-[#171412] flex items-center gap-2">
+                <FileText className="w-4 h-4 text-[#7A1C2E]" />
+                <span>Emitir Nota de Crédito</span>
+              </h2>
+              <p className="text-xs text-[#6E655F] mt-0.5">
+                Seleccioná el ticket de venta, elegí los artículos devueltos y el sistema repondrá el stock automáticamente.
+              </p>
+            </div>
+
+            {lastCreatedNote && onPrintCreditNote && (
+              <div className="rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] p-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-[#1E6B43]">
+                  <p className="font-semibold">
+                    NC #{String(lastCreatedNote.noteNumber).padStart(5, "0")} emitida
+                  </p>
+                  <p className="font-mono">
+                    {formatARS(lastCreatedNote.total)} · Stock repuesto
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onPrintCreditNote(lastCreatedNote)}
+                  className="min-h-[34px] px-3 rounded-lg bg-[#1E6B43] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#175434]"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Imprimir NC</span>
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="flex flex-col gap-1">
+                <span className="text-xs font-medium text-[#6E655F]">
+                  Filtrar por cliente
+                </span>
+                <select
+                  value={ncCustomerFilter}
+                  onChange={(e) => {
+                    setNcCustomerFilter(e.target.value);
+                    setNcSelectedSaleId("");
+                    setNcReturnQtyByIdx({});
+                  }}
+                  className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412]"
+                >
+                  <option value="all">Todos / Consumidor Final</option>
+                  {customers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="flex flex-col gap-1">
+                <span className="text-xs font-medium text-[#6E655F]">Fecha</span>
+                <input
+                  type="date"
+                  required
+                  value={ncDate}
+                  onChange={(e) => setNcDate(e.target.value)}
+                  className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] font-mono text-xs text-[#171412]"
+                />
+              </label>
+            </div>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-xs font-semibold text-[#171412]">
+                Ticket de venta de origen *
+              </span>
+              <select
+                required
+                value={ncSelectedSaleId}
+                onChange={(e) => {
+                  setNcSelectedSaleId(e.target.value);
+                  setNcReturnQtyByIdx({});
+                }}
+                className="min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412]"
+              >
+                <option value="">Seleccionar venta...</option>
+                {eligibleSalesForCreditNote.slice(0, 80).map((s) => (
+                  <option key={s.id} value={s.id}>
+                    #{String(s.ticketNumber).padStart(5, "0")} ·{" "}
+                    {new Date(s.createdAt).toLocaleDateString("es-AR")} ·{" "}
+                    {s.customerName || "Consumidor Final"} · {formatARS(s.total)}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {selectedSaleForNc && (
+              <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3 flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#171412]">
+                    Artículos del ticket #{String(selectedSaleForNc.ticketNumber).padStart(5, "0")}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next: Record<number, number> = {};
+                      for (const line of ncDraftLines) {
+                        if (line.maxReturnable > 0) next[line.idx] = line.maxReturnable;
+                      }
+                      setNcReturnQtyByIdx(next);
+                    }}
+                    className="text-[11px] font-semibold text-[#7A1C2E] hover:underline"
+                  >
+                    Devolver todo
+                  </button>
+                </div>
+
+                <div className="divide-y divide-[#E6DFD5] max-h-60 overflow-y-auto">
+                  {ncDraftLines.map((line) => (
+                    <div
+                      key={`${line.item.wineId}_${line.idx}`}
+                      className="py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="font-semibold text-[#171412] truncate">
+                          {line.item.nombre}
+                          {line.item.variantLabel ? ` (${line.item.variantLabel})` : ""}
+                        </p>
+                        <p className="text-[11px] font-mono text-[#6E655F]">
+                          Vendido: {line.item.qty}
+                          {line.alreadyReturned > 0
+                            ? ` · Ya devuelto: ${line.alreadyReturned}`
+                            : ""}{" "}
+                          · {formatARS(line.effectiveUnitPrice)} c/u
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <input
+                          type="number"
+                          min={0}
+                          max={line.maxReturnable}
+                          disabled={line.maxReturnable === 0}
+                          value={line.returnQty}
+                          onChange={(e) => {
+                            const val = Math.max(
+                              0,
+                              Math.min(
+                                line.maxReturnable,
+                                Math.round(Number(e.target.value) || 0)
+                              )
+                            );
+                            setNcReturnQtyByIdx((prev) => ({
+                              ...prev,
+                              [line.idx]: val,
+                            }));
+                          }}
+                          className="w-16 min-h-[34px] px-2 rounded-lg border border-[#E6DFD5] bg-white font-mono text-center text-xs font-bold text-[#171412] disabled:opacity-40"
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="pt-2 border-t border-[#E6DFD5] flex items-center justify-between text-xs">
+                  <span className="font-medium text-[#6E655F]">Total Nota de Crédito</span>
+                  <span className="text-base font-mono tabular-nums font-bold text-[#7A1C2E]">
+                    {formatARS(ncDraftTotal)}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <label
+              className={`flex items-start gap-2.5 p-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs ${
+                selectedSaleForNc && !selectedSaleForNc.customerId
+                  ? "opacity-55 cursor-not-allowed"
+                  : "cursor-pointer"
+              }`}
+            >
+              <input
+                type="checkbox"
+                checked={
+                  selectedSaleForNc
+                    ? Boolean(selectedSaleForNc.customerId && ncCreditToAccount)
+                    : ncCreditToAccount
+                }
+                disabled={Boolean(selectedSaleForNc && !selectedSaleForNc.customerId)}
+                onChange={(e) => setNcCreditToAccount(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-[#7A1C2E] shrink-0"
+              />
+              <div>
+                <span className="font-semibold text-[#171412] block">
+                  Acreditar saldo a Cuenta Corriente del cliente
+                </span>
+                <span className="text-[11px] text-[#6E655F]">
+                  {selectedSaleForNc && !selectedSaleForNc.customerId
+                    ? "Este ticket fue a Consumidor Final sin cliente asignado (solo reintegra stock)."
+                    : "Descuenta deuda en Cuenta Corriente o deja saldo a favor del cliente."}
+                </span>
+              </div>
+            </label>
+
+            <label className="flex flex-col gap-1">
+              <span className="text-xs font-medium text-[#6E655F]">
+                Motivo / Observaciones
+              </span>
+              <input
+                type="text"
+                maxLength={500}
+                value={ncNotes}
+                onChange={(e) => setNcNotes(e.target.value)}
+                placeholder="Ej. Cambio de cosecha, botella defectuosa..."
+                className="min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412]"
+              />
+            </label>
+
+            <button
+              type="submit"
+              disabled={savingNc || !selectedSaleForNc || ncDraftTotal <= 0 || !onCreateCreditNote}
+              className="min-h-[44px] px-5 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] inline-flex items-center justify-center gap-2 disabled:opacity-45"
+            >
+              {savingNc ? (
+                <RefreshCw className="w-4 h-4 animate-spin" />
+              ) : (
+                <Check className="w-4 h-4" />
+              )}
+              <span>Emitir Nota de Crédito y reponer stock</span>
+            </button>
+          </form>
+
+          {/* Emitted Credit Notes history */}
+          <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-semibold text-[#171412]">
+                Historial de Notas de Crédito emitidas
+              </h3>
+              <span className="text-xs font-mono tabular-nums text-[#6E655F]">
+                {creditNotes.length} comprobante(s)
+              </span>
+            </div>
+
+            {creditNotes.length === 0 ? (
+              <p className="text-xs text-[#6E655F] py-8 text-center">
+                Aún no se emitieron Notas de Crédito. Podés emitir una desde un ticket de venta existente.
+              </p>
+            ) : (
+              <div className="divide-y divide-[#F2EEE8]">
+                {creditNotes.map((cn) => (
+                  <div
+                    key={cn.id}
+                    className="py-3.5 flex flex-wrap items-start justify-between gap-3"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-mono font-bold text-[#171412]">
+                          NC #{String(cn.noteNumber).padStart(5, "0")}
+                        </span>
+                        <span className="text-xs font-semibold text-[#171412]">
+                          {cn.customerName}
+                        </span>
+                        <span
+                          className={`text-[10px] px-2 py-0.5 rounded-md font-semibold ${
+                            cn.creditToAccount
+                              ? "bg-[#ECFDF5] text-[#1E6B43]"
+                              : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#6E655F]"
+                          }`}
+                        >
+                          {cn.creditToAccount ? "Acreditado en Cta. Cte." : "Devolución"}
+                        </span>
+                      </div>
+                      <p className="text-[11px] font-mono text-[#6E655F] mt-0.5">
+                        {cn.movementDate} · Ref. Ticket #{String(cn.saleTicketNumber).padStart(5, "0")}
+                        {cn.notes ? ` · ${cn.notes}` : ""}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5 mt-1.5">
+                        {cn.items.map((it, i) => (
+                          <span
+                            key={`${it.wineId}_${i}`}
+                            className="text-[11px] px-2 py-0.5 rounded bg-[#FAF8F5] border border-[#E6DFD5] text-[#171412]"
+                          >
+                            {it.qty}x {it.nombre}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <span className="text-sm font-mono tabular-nums font-bold text-[#1E6B43]">
+                        {formatARS(cn.total)}
+                      </span>
+                      {onPrintCreditNote && (
+                        <button
+                          type="button"
+                          onClick={() => onPrintCreditNote(cn)}
+                          className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Imprimir</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -337,13 +337,13 @@ export function inferBeverageCategory(
   if (/\b(destilado|destilados|grappa|pisco|spirit|spirits)\b/.test(combined)) return "Destilado";
   if (/\b(gaseosa|gaseosas|coca|pepsi|sprite|fanta|seven up|7up|pomelo|tonica)\b/.test(combined)) return "Gaseosas";
   if (/\b(agua|aguas|mineral|soda|villavicencio|eco de los andes)\b/.test(combined)) return "Aguas";
+  if (/\b(galletita|galletitas|galleta|galletas|cracker|crackers|biscotti|cantuccini|grissini|grisines|cremoso|oreo|pepitos|tostadas|bizcocho)\b/.test(combined)) return "Galletitas";
+  if (/\b(alfajor|alfajores)\b/.test(combined)) return "Alfajores";
+  if (/\b(chocolate|chocolates|bombon|bombones|tableta)\b/.test(combined)) return "Chocolates";
   if (/\b(snack|snacks|papas|lays|doritos|cheetos|mani|nachos|palitos|chizitos)\b/.test(combined)) return "Snacks";
   if (/\b(queso|quesos|provoleta|parmesano|reggianito|rodambo|roquefort|brie|camembert)\b/.test(combined)) return "Quesos";
   if (/\b(salame|salames|salamin|salamines|longaniza|fuet|bondiola|jamon|fiambre)\b/.test(combined)) return "Salames";
-  if (/\b(galletita|galletitas|cracker|oreo|pepitos|tostadas|bizcocho)\b/.test(combined)) return "Galletitas";
-  if (/\b(alfajor|alfajores)\b/.test(combined)) return "Alfajores";
-  if (/\b(chocolate|chocolates|bombon|bombones|tableta)\b/.test(combined)) return "Chocolates";
-  if (/\b(conserva|conservas|aceitunas|escabeche|pickles|berberechos|atun|pate)\b/.test(combined)) return "Conservas";
+  if (/\b(conserva|conservas|aceitunas|escabeche|pickles|berberechos|atun|pate|pasta|pastas|spaghetti|penne|fusilli|paccheri|fideo|fideos|salsa|salsas|pesto|passata|pomodoro|bolognesa|napoletana|aceite|oliva|aceto|vinagre)\b/.test(combined)) return "Conservas";
   if (/\b(hielo|rolito)\b/.test(combined)) return "Hielo";
   if (/\b(congelado|congelados|freezer|hamburguesa|nuggets|empanada)\b/.test(combined)) return "Congelados";
   if (/\b(tabaco|tabacos|cerrito|pueblo|sasso)\b/.test(combined)) return "Tabacos";
@@ -352,13 +352,13 @@ export function inferBeverageCategory(
   if (/\b(habano|habanos|puro|puros|cigarro|cigarros)\b/.test(combined)) return "Habanos";
   if (exact) return exact;
   if (cleanRaw && cleanRaw !== "Otro") return cleanRaw;
-  if (/\b(espumante|champagne|champana|brut nature|extra brut|demi sec|prosecco|cava|sparkling)\b/.test(combined)) return "Espumante";
-  if (/\b(rose|rosado|rosada)\b/.test(combined)) return "Rosado";
-  if (/\b(tardio|dulce|sweet|cosecha tardia|oporto|port|jerez|sherry)\b/.test(combined)) return "Dulce";
-  if (/\b(blanco|chardonnay|sauvignon blanc|torrontes|viognier|semillon|pinot grigio|chenin|riesling|gewurztraminer|moscatel)\b/.test(combined)) return "Blanco";
-  if (/\b(tinto|malbec|cabernet|merlot|syrah|pinot noir|bonarda|tempranillo|tannat|petit verdot|sangiovese|carmenere|criolla)\b/.test(combined)) return "Tinto";
+  if (/\b(espumante|champagne|champana|brut nature|extra brut|demi sec|prosecco|spumante|spritz|cava|sparkling)\b/.test(combined)) return "Espumante";
+  if (/\b(rose|rosado|rosada|rosato)\b/.test(combined)) return "Rosado";
+  if (/\b(tardio|dulce|sweet|cosecha tardia|oporto|port|jerez|sherry|moscato)\b/.test(combined)) return "Dulce";
+  if (/\b(blanco|chardonnay|sauvignon blanc|torrontes|viognier|semillon|pinot grigio|chenin|riesling|gewurztraminer|moscatel|trebbiano|pecorino)\b/.test(combined)) return "Blanco";
+  if (/\b(tinto|malbec|cabernet|merlot|syrah|pinot noir|bonarda|tempranillo|tannat|petit verdot|sangiovese|montepulciano|carmenere|criolla)\b/.test(combined)) return "Tinto";
 
-  return "Tinto";
+  return /\b(vino|wine|bodega|cosecha|doc|igt|cc|750 ml|375 ml)\b/.test(combined) ? "Tinto" : "Otro";
 }
 
 export type ActiveImagePreference = 'scanned' | 'store';
@@ -392,6 +392,25 @@ export function computePriceFromCostAndMarkup(
     return Math.round(cost + value);
   }
   return Math.round(cost * (1 + value / 100));
+}
+
+export function computeCostFromPriceAndMarkup(
+  price: number | null | undefined,
+  mode: PriceMarkupMode | undefined,
+  value: number | null | undefined
+): number | null {
+  if (price === null || price === undefined || !Number.isFinite(price) || price < 0) {
+    return null;
+  }
+  if (value === null || value === undefined || !Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  if (mode === 'fixed') {
+    return Math.max(0, Math.round((price - value) * 100) / 100);
+  }
+  const divisor = 1 + value / 100;
+  if (divisor <= 0) return null;
+  return Math.max(0, Math.round((price / divisor) * 100) / 100);
 }
 
 export function appendWinePriceHistoryIfChanged(
@@ -540,6 +559,7 @@ export interface WineItem {
   wholesaleMarkupMode?: PriceMarkupMode;
   wholesaleMarkupValue?: number | null;
   precioMayorista?: number | null;
+  precioSugeridoBodega?: number | null;
   precioEtiqueta: number | null;
   cantidad: number;
   fuentePrecio: string;
@@ -554,10 +574,144 @@ export interface WineItem {
   enriched: boolean;
   outOfStock?: boolean;
   codigoBarra?: string;
+  codigoBarraCaja?: string;
+  unidadesPorCaja?: number;
   variants?: WineVariant[];
   supplierIds?: string[];
   supplierNames?: string[];
   priceHistory?: WinePriceHistoryEntry[];
+}
+
+function escapeRegExpForWineName(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function buildIndependentVariantName(
+  baseName: string,
+  baseVarietal: string,
+  variantLabel: string
+): string {
+  const cleanBase = baseName.trim();
+  const cleanVariant = variantLabel.trim();
+  if (!cleanVariant) return cleanBase;
+  if (!cleanBase) return cleanVariant;
+
+  const cleanBaseVar = baseVarietal.trim();
+  if (cleanBaseVar) {
+    const regex = new RegExp(`\\b${escapeRegExpForWineName(cleanBaseVar)}\\b`, 'i');
+    if (regex.test(cleanBase)) {
+      return cleanBase.replace(regex, cleanVariant).replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  const alreadyRegex = new RegExp(`\\b${escapeRegExpForWineName(cleanVariant)}\\b`, 'i');
+  if (alreadyRegex.test(cleanBase)) return cleanBase;
+  return `${cleanBase} ${cleanVariant}`.replace(/\s+/g, ' ').trim();
+}
+
+export function migrateLegacyWineVariantsToIndependentArticles(wines: WineItem[]): {
+  nextWines: WineItem[];
+  changedWines: WineItem[];
+  createdArticles: WineItem[];
+  didMigrate: boolean;
+} {
+  const existingIds = new Set(wines.map((w) => w.id));
+  const nextWines: WineItem[] = [];
+  const changedWines: WineItem[] = [];
+  const createdArticles: WineItem[] = [];
+  let didMigrate = false;
+  const nowIso = new Date().toISOString();
+
+  for (const parent of wines) {
+    const rawVariants = Array.isArray(parent.variants) ? parent.variants : [];
+    if (rawVariants.length === 0) {
+      nextWines.push(parent);
+      continue;
+    }
+
+    didMigrate = true;
+    const parentVarNorm = (parent.varietal || '').trim().toLowerCase();
+    let matchedParentIdx = rawVariants.findIndex(
+      (v) => v.label.trim().toLowerCase() === parentVarNorm && parentVarNorm.length > 0
+    );
+    if (matchedParentIdx < 0) matchedParentIdx = 0;
+
+    const primaryVariant = rawVariants[matchedParentIdx];
+    const updatedParent: WineItem = {
+      ...parent,
+      varietal: parent.varietal.trim() || primaryVariant?.label.trim() || parent.varietal,
+      codigoBarra: parent.codigoBarra || primaryVariant?.codigoBarra || '',
+      precio: parent.precio ?? primaryVariant?.precio ?? null,
+      variants: undefined,
+      updatedAt: nowIso,
+    };
+    delete updatedParent.variants;
+    nextWines.push(updatedParent);
+    changedWines.push(updatedParent);
+
+    for (let i = 0; i < rawVariants.length; i++) {
+      if (i === matchedParentIdx) continue;
+      const v = rawVariants[i];
+      const cleanLabel = (v.label || '').trim();
+      if (!cleanLabel) continue;
+
+      const rawDetId = `var_${parent.id}_${v.id || i}`
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .slice(0, 128);
+      if (existingIds.has(rawDetId)) {
+        continue;
+      }
+      existingIds.add(rawDetId);
+
+      const variantOutOfStock = Boolean(v.outOfStock) || parent.cantidad === 0;
+      const hasVariantImage = Boolean(
+        (v.imageDataUrl && v.imageDataUrl.trim()) || (v.imageUrl && v.imageUrl.trim())
+      );
+
+      const newArticle: WineItem = {
+        ...parent,
+        id: rawDetId,
+        nombre: buildIndependentVariantName(parent.nombre, parent.varietal, cleanLabel),
+        varietal: cleanLabel,
+        tipo: v.tipo || parent.tipo,
+        cosecha: (v.cosecha || parent.cosecha || '').trim(),
+        precio: v.precio ?? parent.precio,
+        codigoBarra: (v.codigoBarra || '').trim(),
+        codigoBarraCaja: '',
+        cantidad: variantOutOfStock ? 0 : Math.max(0, parent.cantidad),
+        outOfStock: variantOutOfStock,
+        scannedImageDataUrl: hasVariantImage
+          ? ''
+          : parent.scannedImageDataUrl,
+        storeImageDataUrl: hasVariantImage
+          ? v.imageDataUrl || ''
+          : parent.storeImageDataUrl,
+        storeImageUrl: hasVariantImage ? v.imageUrl || '' : parent.storeImageUrl,
+        activeImage: hasVariantImage ? 'store' : parent.activeImage,
+        variants: undefined,
+        scannedAt: nowIso,
+        updatedAt: nowIso,
+        priceHistory: [],
+      };
+      delete newArticle.variants;
+
+      const withHistory = appendWinePriceHistoryIfChanged(
+        null,
+        newArticle,
+        'Conversión de variante independiente'
+      );
+      nextWines.push(withHistory);
+      createdArticles.push(withHistory);
+      changedWines.push(withHistory);
+    }
+  }
+
+  return {
+    nextWines,
+    changedWines,
+    createdArticles,
+    didMigrate,
+  };
 }
 
 export interface ScanApiResponse {
@@ -581,6 +735,7 @@ export interface ScanApiResponse {
 
 export type AppTab =
   | 'articles'
+  | 'promotions'
   | 'suppliers'
   | 'customers'
   | 'purchases'
@@ -671,7 +826,12 @@ export interface ExtractedListItem {
   cosecha: string;
   region: string;
   volumen: string;
+  costo?: number | null;
+  costoCaja?: number | null;
   precio: number | null;
+  precioSugeridoBodega?: number | null;
+  codigoBarra?: string;
+  unidadesPorCaja?: number;
   cantidad: number;
   notas: string;
   imageBox?: ExtractedImageBox | null;
@@ -687,11 +847,20 @@ export type ImportItemStatus =
   | 'searching_image'
   | 'importing'
   | 'done'
-  | 'error';
+  | 'error'
+  | 'skipped';
 
 export interface ListImportItem {
   id: string;
   extracted: ExtractedListItem;
+  selected: boolean;
+  isDuplicateInInventory?: boolean;
+  isDuplicateInBatch?: boolean;
+  duplicateWineId?: string;
+  duplicateWineName?: string;
+  globalMatchId?: string;
+  globalImageDataUrl?: string;
+  globalImageUrl?: string;
   croppedImageDataUrl?: string;
   foundImageDataUrl?: string;
   foundImageUrl?: string;
@@ -751,6 +920,15 @@ export interface PublicCatalogSummary {
   whatsappNumber: string;
   shortUrl?: string;
   shortUrlAlias?: string;
+  logoDataUrl?: string;
+  logoUrl?: string;
+  storeAddress?: string;
+  googleMapsUrl?: string;
+  instagramUrl?: string;
+  storeInfoText?: string;
+  defaultShippingCost?: number;
+  freeShippingEnabled?: boolean;
+  freeShippingThreshold?: number;
   shippingZones?: ShippingZone[];
   sourceListId: string;
   sourceListName: string;
@@ -762,7 +940,25 @@ export interface PublicCatalogSummary {
 
 export type WebOrderDeliveryMode = 'pickup' | 'delivery';
 
-export type WebOrderStatus = 'Pendiente' | 'Confirmado' | 'Completado' | 'Cancelado';
+export type WebOrderStatus =
+  | 'recibido'
+  | 'preparado'
+  | 'facturado'
+  | 'cobrado'
+  | 'entregado'
+  | 'finalizado'
+  | 'Pendiente'
+  | 'Confirmado'
+  | 'Completado'
+  | 'Cancelado';
+
+export interface OrderComboComponent {
+  wineId: string;
+  variantId: string;
+  nombre: string;
+  variantLabel: string;
+  qty: number;
+}
 
 export interface WebOrderItem {
   wineId: string;
@@ -772,6 +968,10 @@ export interface WebOrderItem {
   qty: number;
   unitPrice: number;
   lineTotal: number;
+  promoId?: string;
+  promoName?: string;
+  promoType?: 'combo' | 'product_qty' | 'winery_qty' | 'category_qty';
+  comboComponents?: OrderComboComponent[];
 }
 
 export interface WebOrder {
@@ -792,6 +992,7 @@ export interface WebOrder {
   subtotal: number;
   total: number;
   totalUnits: number;
+  paymentMethod?: string;
   status: WebOrderStatus;
   stockDeducted: boolean;
   posSaleId: string;
@@ -811,6 +1012,7 @@ export interface PublicCatalogItem {
   imageDataUrl: string;
   imageUrl: string;
   orderIndex: number;
+  stock?: number;
   outOfStock?: boolean;
   variants?: WineVariant[];
 }
@@ -845,6 +1047,10 @@ export interface PosSaleItem {
   discountValue?: number;
   discountAmount?: number;
   lineTotal: number;
+  promoId?: string;
+  promoName?: string;
+  promoType?: 'combo' | 'product_qty' | 'winery_qty' | 'category_qty';
+  comboComponents?: OrderComboComponent[];
 }
 
 export function computePosItemLineTotals(
