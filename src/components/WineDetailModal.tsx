@@ -255,6 +255,8 @@ export default function WineDetailModal({
   const [applyingImageId, setApplyingImageId] = useState<string | null>(null);
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
   const [brokenImageIds, setBrokenImageIds] = useState<Record<string, boolean>>({});
+  const [pastedImageUrl, setPastedImageUrl] = useState("");
+  const [applyingPastedUrl, setApplyingPastedUrl] = useState(false);
   const [newVariantLabel, setNewVariantLabel] = useState("");
   const [variantDraft, setVariantDraft] = useState<IndependentVariantDraft | null>(null);
   const [variantFeedback, setVariantFeedback] = useState<string | null>(null);
@@ -532,6 +534,51 @@ export default function WineDetailModal({
       setImageAppliedFeedback("Foto aplicada al producto principal.");
     }
     setApplyingImageId(null);
+  };
+
+  const handleApplyPastedImageUrl = async () => {
+    const cleanUrl = pastedImageUrl.trim();
+    if (!cleanUrl || !cleanUrl.startsWith("http")) {
+      setImageSearchError("Pegá un enlace válido que empiece con https:// o http://.");
+      return;
+    }
+    setApplyingPastedUrl(true);
+    setImageSearchError(null);
+    setImageAppliedFeedback(null);
+    const downloaded = await fetchProxiedImageAsDataUrl(cleanUrl, 8000);
+    if (!downloaded) {
+      setImageSearchError(
+        "No se pudo descargar la imagen desde ese enlace. Probá abriendo la imagen en una pestaña o eligiendo otra."
+      );
+      setApplyingPastedUrl(false);
+      return;
+    }
+    if (imageTargetVariantDraft && variantDraft) {
+      setVariantDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              imageUrl: cleanUrl,
+              imageDataUrl: downloaded,
+              useBasePhoto: false,
+            }
+          : prev
+      );
+      setImageAppliedFeedback(
+        `Foto pegada aplicada a la nueva variante «${variantDraft.nombre || variantDraft.label}».`
+      );
+    } else {
+      setForm((prev) => ({
+        ...prev,
+        storeImageUrl: cleanUrl,
+        storeImageDataUrl: downloaded,
+        activeImage: "store",
+        updatedAt: new Date().toISOString(),
+      }));
+      setImageAppliedFeedback("Foto pegada aplicada al producto principal.");
+    }
+    setPastedImageUrl("");
+    setApplyingPastedUrl(false);
   };
 
   const handlePrepareVariantDraft = (labelRaw: string) => {
@@ -1874,7 +1921,8 @@ export default function WineDetailModal({
                     const base = (
                       imageQuery || [form.bodega, form.nombre, form.varietal].filter(Boolean).join(" ")
                     ).trim();
-                    if (!base) return "vino";
+                    if (!base) return profile.isWine ? "vino" : "producto";
+                    if (!profile.isWine) return base;
                     return /\b(vino|wine|espumante|champagne)\b/i.test(base)
                       ? base
                       : `${base} vino`;
@@ -1940,8 +1988,12 @@ export default function WineDetailModal({
                     );
                   }
                 }}
-                aria-label="Consulta para buscar imágenes del vino"
-                placeholder="Ej: Catena Zapata Malbec vino..."
+                aria-label="Consulta para buscar imágenes del producto"
+                placeholder={
+                  profile.isWine
+                    ? "Ej: Gimenez Riili Tío Excéntrico Corte de Tintas..."
+                    : "Ej: Cerveza Patagonia Amber Lager 473 ml..."
+                }
                 className="flex-1 min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
               />
               <button
@@ -1962,6 +2014,75 @@ export default function WineDetailModal({
                   <ImageIcon className="w-3.5 h-3.5" />
                 )}
                 <span>{searchingImages ? "Buscando 10 fotos..." : "Buscar 10 imágenes"}</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                {
+                  label: "Bodega/Marca + Nombre",
+                  q: dedupeQueryWords([form.bodega, form.nombre].filter(Boolean).join(" ")),
+                },
+                {
+                  label: "Solo Nombre",
+                  q: form.nombre.trim(),
+                },
+                ...(form.varietal.trim()
+                  ? [
+                      {
+                        label: "+ Varietal",
+                        q: dedupeQueryWords(
+                          [form.bodega, form.nombre, form.varietal].filter(Boolean).join(" ")
+                        ),
+                      },
+                    ]
+                  : []),
+              ]
+                .filter((preset) => Boolean(preset.q))
+                .map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    disabled={searchingImages}
+                    onClick={() => {
+                      setHasEditedImageQuery(true);
+                      setImageQuery(preset.q);
+                      void handleImageSearch(
+                        preset.q,
+                        imageTargetVariantDraft && variantDraft ? variantDraft.label : undefined,
+                        imageTargetVariantDraft && variantDraft ? variantDraft.tipo : undefined
+                      );
+                    }}
+                    className="min-h-[28px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-[11px] font-medium text-[#564243] transition-colors"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2 pt-1 border-t border-[#F2EEE8]">
+              <input
+                type="url"
+                value={pastedImageUrl}
+                onChange={(e) => setPastedImageUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleApplyPastedImageUrl();
+                  }
+                }}
+                aria-label="Pegar enlace directo de imagen"
+                placeholder="¿Encontraste la foto en Google Imágenes? Pegá acá la URL de la imagen..."
+                className="flex-1 min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+              />
+              <button
+                type="button"
+                disabled={applyingPastedUrl || !pastedImageUrl.trim()}
+                onClick={() => void handleApplyPastedImageUrl()}
+                className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] whitespace-nowrap shrink-0 disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+              >
+                {applyingPastedUrl && <RefreshCw className="w-3 h-3 animate-spin" />}
+                <span>{applyingPastedUrl ? "Cargando..." : "Usar enlace"}</span>
               </button>
             </div>
 

@@ -332,7 +332,7 @@ export async function exportToPDF(
   doc.save(`CavaScan_Inventario_${getDateSlug()}.pdf`);
 }
 
-const HERMELINDA_LOGO_PATH = "/assets/aistudio/a94add68-e85e-40dd-bfa5-121bd3423228_77cb7681.png";
+const HERMELINDA_LOGO_PATH = "/hermelinda-logo.png";
 
 function normalizeForTagMatch(text: string): string {
   return text

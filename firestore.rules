@@ -1269,10 +1269,13 @@ service cloud.firestore {
         && incoming().id == existing().id
         && incoming().ownerId == existing().ownerId
         && (
-          ('createdAt' in existing() && incoming().createdAt == existing().createdAt)
-          || (!('createdAt' in existing()) && incoming().createdAt == request.time)
+          ('createdAt' in existing() && existing().createdAt is timestamp && incoming().createdAt == existing().createdAt)
+          || ((!('createdAt' in existing()) || !(existing().createdAt is timestamp)) && incoming().createdAt == request.time)
         )
-        && (!('scannedAt' in existing()) || incoming().scannedAt == existing().scannedAt)
+        && (
+          ('scannedAt' in existing() && existing().scannedAt is string && existing().scannedAt.size() >= 1 && existing().scannedAt.size() <= 64 && incoming().scannedAt == existing().scannedAt)
+          || (!('scannedAt' in existing()) || !(existing().scannedAt is string) || existing().scannedAt.size() == 0 || existing().scannedAt.size() > 64)
+        )
         && incoming().updatedAt == request.time
         && (
           (

@@ -163,7 +163,7 @@ export function getCategoryFieldProfile(rawTipo: string): CategoryFieldProfile {
       showRegion: false,
       showStoreEnrich: true,
       showVariants: true,
-      brandLabel: "Marca / Destilería / Cervecería",
+      brandLabel: "Marca",
       brandPlaceholder: "Ej. Patagonia, Beefeater, Branca...",
       varietalLabel: "Estilo / Variedad",
       varietalPlaceholder: "Ej. Amber Ale, London Dry, Single Malt...",
@@ -222,7 +222,7 @@ export function getCategoryFieldProfile(rawTipo: string): CategoryFieldProfile {
     showRegion: false,
     showStoreEnrich: false,
     showVariants: true,
-    brandLabel: "Marca / Fabricante",
+    brandLabel: "Marca",
     brandPlaceholder,
     varietalLabel: "Variante",
     varietalPlaceholder: "",
@@ -343,7 +343,7 @@ export function inferBeverageCategory(
   if (/\b(snack|snacks|papas|lays|doritos|cheetos|mani|nachos|palitos|chizitos)\b/.test(combined)) return "Snacks";
   if (/\b(queso|quesos|provoleta|parmesano|reggianito|rodambo|roquefort|brie|camembert)\b/.test(combined)) return "Quesos";
   if (/\b(salame|salames|salamin|salamines|longaniza|fuet|bondiola|jamon|fiambre)\b/.test(combined)) return "Salames";
-  if (/\b(conserva|conservas|aceitunas|escabeche|pickles|berberechos|atun|pate|pasta|pastas|spaghetti|penne|fusilli|paccheri|fideo|fideos|salsa|salsas|pesto|passata|pomodoro|bolognesa|napoletana|aceite|oliva|aceto|vinagre)\b/.test(combined)) return "Conservas";
+  if (/\b(conserva|conservas|aceitunas|escabeche|pickles|berberechos|atun|pate|pasta|pastas|spaghetti|penne|fusilli|paccheri|fideo|fideos|polenta|porotos|lentejas|arroz|harina|yerba|salsa|salsas|pesto|passata|pomodoro|bolognesa|napoletana|aceite|oliva|aceto|vinagre|almacen)\b/.test(combined)) return "Conservas";
   if (/\b(hielo|rolito)\b/.test(combined)) return "Hielo";
   if (/\b(congelado|congelados|freezer|hamburguesa|nuggets|empanada)\b/.test(combined)) return "Congelados";
   if (/\b(tabaco|tabacos|cerrito|pueblo|sasso)\b/.test(combined)) return "Tabacos";
@@ -355,10 +355,10 @@ export function inferBeverageCategory(
   if (/\b(espumante|champagne|champana|brut nature|extra brut|demi sec|prosecco|spumante|spritz|cava|sparkling)\b/.test(combined)) return "Espumante";
   if (/\b(rose|rosado|rosada|rosato)\b/.test(combined)) return "Rosado";
   if (/\b(tardio|dulce|sweet|cosecha tardia|oporto|port|jerez|sherry|moscato)\b/.test(combined)) return "Dulce";
-  if (/\b(blanco|chardonnay|sauvignon blanc|torrontes|viognier|semillon|pinot grigio|chenin|riesling|gewurztraminer|moscatel|trebbiano|pecorino)\b/.test(combined)) return "Blanco";
-  if (/\b(tinto|malbec|cabernet|merlot|syrah|pinot noir|bonarda|tempranillo|tannat|petit verdot|sangiovese|montepulciano|carmenere|criolla)\b/.test(combined)) return "Tinto";
+  if (/\b(blanco|chardonnay|sauvignon blanc|torrontes|viognier|semillon|pinot grigio|chenin|riesling|gewurztraminer|moscatel|trebbiano|pecorino|blanc de blancs)\b/.test(combined)) return "Blanco";
+  if (/\b(tinto|malbec|cabernet|merlot|syrah|pinot noir|bonarda|tempranillo|tannat|petit verdot|sangiovese|montepulciano|carmenere|criolla|corte de tintas)\b/.test(combined)) return "Tinto";
 
-  return /\b(vino|wine|bodega|cosecha|doc|igt|cc|750 ml|375 ml)\b/.test(combined) ? "Tinto" : "Otro";
+  return /\b(vino|wine|bodega|cosecha|doc|igt|750 ml|375 ml)\b/.test(combined) ? "Tinto" : "Otro";
 }
 
 export type ActiveImagePreference = 'scanned' | 'store';
@@ -734,6 +734,7 @@ export interface ScanApiResponse {
 }
 
 export type AppTab =
+  | 'dashboard'
   | 'articles'
   | 'promotions'
   | 'suppliers'
@@ -818,6 +819,14 @@ export interface ExtractedImageBox {
   xmax: number;
 }
 
+export type ExtractedPriceBasis =
+  | 'costo_unitario'
+  | 'costo_caja'
+  | 'sugerido'
+  | 'ambos_costo_sugerido'
+  | 'venta'
+  | 'consultar';
+
 export interface ExtractedListItem {
   nombre: string;
   bodega: string;
@@ -831,8 +840,12 @@ export interface ExtractedListItem {
   precio: number | null;
   precioSugeridoBodega?: number | null;
   codigoBarra?: string;
+  codigoProveedor?: string;
   unidadesPorCaja?: number;
   cantidad: number;
+  outOfStock?: boolean;
+  discountPct?: number | null;
+  priceBasis?: ExtractedPriceBasis;
   notas: string;
   imageBox?: ExtractedImageBox | null;
 }
@@ -1021,6 +1034,10 @@ export type PosSinglePaymentMethod =
   | 'Efectivo'
   | 'Transferencia'
   | 'QR'
+  | 'QR Mercado Pago'
+  | 'QR Cuenta DNI'
+  | 'QR MODO'
+  | 'QR Otros'
   | 'Posnet Debito'
   | 'Posnet Credito'
   | 'Cuenta Corriente';
@@ -1103,6 +1120,9 @@ export interface PosSale {
   ticketNumber: number;
   customerId?: string;
   customerName: string;
+  customerCuitOrDni?: string;
+  customerTaxStatus?: string;
+  customerAddress?: string;
   notes: string;
   items: PosSaleItem[];
   subtotal: number;

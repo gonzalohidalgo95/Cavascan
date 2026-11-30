@@ -1295,10 +1295,11 @@ async function fetchBingImageCandidates(query: string): Promise<ImageSearchCandi
       const width = typeof data.w === "number" ? data.w : expwMatch ? Number(expwMatch[1]) : undefined;
       const height = typeof data.h === "number" ? data.h : exphMatch ? Number(exphMatch[1]) : undefined;
 
-      if (width && width < 160) return;
-      if (height && height < 160) return;
+      if (width && width < 70) return;
+      if (height && height < 110) return;
+      if (width && height && width * height < 20000) return;
       // Reject ultra-wide horizontal editorial/collage banners
-      if (width && height && width > height * 2.15) return;
+      if (width && height && width > height * 2.3) return;
 
       const isFbsbx = rawImageUrl.includes("lookaside.fbsbx.com");
       const imageUrl = isFbsbx && rawThumbUrl.startsWith("http") ? rawThumbUrl : rawImageUrl;
@@ -1377,12 +1378,14 @@ async function fetchDuckDuckGoImageCandidates(query: string): Promise<ImageSearc
       const rawImageUrl = (item.image || "").trim();
       const rawThumbUrl = (item.thumbnail || rawImageUrl).trim();
       if (!rawImageUrl.startsWith("http") || isDisallowedStockImage(rawImageUrl)) continue;
-      if (typeof item.width === "number" && item.width > 0 && item.width < 160) continue;
-      if (typeof item.height === "number" && item.height > 0 && item.height < 160) continue;
+      if (typeof item.width === "number" && item.width > 0 && item.width < 70) continue;
+      if (typeof item.height === "number" && item.height > 0 && item.height < 110) continue;
       if (
         typeof item.width === "number" &&
         typeof item.height === "number" &&
-        item.width > item.height * 2.15
+        item.width > 0 &&
+        item.height > 0 &&
+        (item.width * item.height < 20000 || item.width > item.height * 2.3)
       ) {
         continue;
       }
@@ -1400,7 +1403,7 @@ async function fetchDuckDuckGoImageCandidates(query: string): Promise<ImageSearc
         width: item.width,
         height: item.height,
       });
-      if (out.length >= 25) break;
+      if (out.length >= 35) break;
     }
     return out;
   } catch {
@@ -1408,15 +1411,106 @@ async function fetchDuckDuckGoImageCandidates(query: string): Promise<ImageSearc
   }
 }
 
-async function fetchGoogleGroundedProductImages(query: string): Promise<ImageSearchCandidate[]> {
+function extractImagesFromHtmlPage(
+  html: string,
+  baseUrl: string,
+  fallbackTitle: string
+): Array<{ imageUrl: string; title: string }> {
+  const $ = cheerio.load(html);
+  const origin = new URL(baseUrl).origin;
+  const pageTitle =
+    $('meta[property="og:title"]').attr("content")?.trim() ||
+    $("title").text().trim() ||
+    fallbackTitle;
+
+  const urls: string[] = [];
+  const pushUrl = (raw?: string | null) => {
+    if (!raw) return;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("data:")) return;
+    const abs = absolutizeUrl(trimmed, origin);
+    if (abs.startsWith("http") && !isDisallowedStockImage(abs)) {
+      urls.push(abs);
+    }
+  };
+
+  pushUrl($('meta[property="og:image:secure_url"]').attr("content"));
+  pushUrl($('meta[property="og:image"]').attr("content"));
+  pushUrl($('meta[name="twitter:image"]').attr("content"));
+  pushUrl($('link[rel="image_src"]').attr("href"));
+
+  $('script[type="application/ld+json"]').each((_, el) => {
+    const raw = $(el).html();
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      const walk = (node: unknown) => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+          node.forEach(walk);
+          return;
+        }
+        const obj = node as Record<string, unknown>;
+        if (typeof obj.image === "string") pushUrl(obj.image);
+        else if (Array.isArray(obj.image)) {
+          obj.image.forEach((im) => {
+            if (typeof im === "string") pushUrl(im);
+            else if (im && typeof im === "object" && typeof (im as { url?: unknown }).url === "string") {
+              pushUrl((im as { url: string }).url);
+            }
+          });
+        } else if (obj.image && typeof obj.image === "object" && typeof (obj.image as { url?: unknown }).url === "string") {
+          pushUrl((obj.image as { url: string }).url);
+        }
+        if (obj["@graph"]) walk(obj["@graph"]);
+      };
+      walk(parsed);
+    } catch {
+      // Ignore malformed JSON-LD
+    }
+  });
+
+  $("img").each((_, el) => {
+    if (urls.length >= 6) return;
+    const src =
+      $(el).attr("data-zoom-image") ||
+      $(el).attr("data-src") ||
+      $(el).attr("src") ||
+      "";
+    if (!src) return;
+    if (/logo|icon|sprite|avatar|banner|payment|mercadopago|visa|mastercard|placeholder/i.test(src)) {
+      return;
+    }
+    pushUrl(src);
+  });
+
+  const seen = new Set<string>();
+  const out: Array<{ imageUrl: string; title: string }> = [];
+  for (const u of urls) {
+    const key = u.split("?")[0].toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ imageUrl: u, title: pageTitle });
+  }
+  return out.slice(0, 3);
+}
+
+async function fetchGoogleGroundedProductImages(
+  query: string,
+  searchMode: "wine" | "beer" | "spirit" | "general" = "wine"
+): Promise<ImageSearchCandidate[]> {
   if (!process.env.GEMINI_API_KEY || Date.now() < googleGroundingCooldownUntil) {
     return [];
   }
   try {
     const ai = getAiClient();
+    const promptHint =
+      searchMode === "wine"
+        ? `Tiendas o fichas con foto del vino "${query}".`
+        : `Tiendas o fichas con foto del producto "${query}".`;
     const resp = await ai.models.generateContent({
       model: "gemini-3.1-flash-lite",
-      contents: `URLs producto vino "${query}".`,
+      contents: promptHint,
       config: {
         tools: [{ googleSearch: {} }],
         thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
@@ -1428,38 +1522,33 @@ async function fetchGoogleGroundedProductImages(query: string): Promise<ImageSea
       | undefined;
     const chunks = (metadata?.groundingChunks || [])
       .filter((c) => c.web?.uri && c.web.uri.startsWith("http"))
-      .slice(0, 4);
+      .slice(0, 8);
 
     if (chunks.length === 0) return [];
 
     const fetched = await Promise.all(
-      chunks.map(async (chunk, idx): Promise<ImageSearchCandidate | null> => {
+      chunks.map(async (chunk, idx): Promise<ImageSearchCandidate[]> => {
         const pageUrl = chunk.web?.uri || "";
-        const outcome = await fetchHtmlWithStatus(pageUrl, 4000);
-        if (!outcome.ok || !outcome.html) return null;
-        const $ = cheerio.load(outcome.html);
-        const ogImg =
-          $('meta[property="og:image"]').attr("content") ||
-          $('meta[name="twitter:image"]').attr("content") ||
-          "";
-        const resolvedUrl = absolutizeUrl(ogImg.trim(), new URL(outcome.finalUrl || pageUrl).origin);
-        if (!resolvedUrl.startsWith("http") || isDisallowedStockImage(resolvedUrl)) return null;
-        const title =
-          $('meta[property="og:title"]').attr("content")?.trim() ||
-          chunk.web?.title ||
-          query;
-        return {
-          id: `gg-${idx}`,
-          title: title.replace(/\s+/g, " ").slice(0, 120),
-          imageUrl: resolvedUrl,
-          thumbUrl: resolvedUrl,
-          pageUrl: outcome.finalUrl || pageUrl,
-          sourceHost: extractHost(outcome.finalUrl || pageUrl),
-        };
+        const outcome = await fetchHtmlWithStatus(pageUrl, 4500);
+        if (!outcome.ok || !outcome.html) return [];
+        const finalUrl = outcome.finalUrl || pageUrl;
+        const extracted = extractImagesFromHtmlPage(
+          outcome.html,
+          finalUrl,
+          chunk.web?.title || query
+        );
+        return extracted.map((img, subIdx) => ({
+          id: `gg-${idx}-${subIdx}`,
+          title: img.title.replace(/\s+/g, " ").slice(0, 120),
+          imageUrl: img.imageUrl,
+          thumbUrl: img.imageUrl,
+          pageUrl: finalUrl,
+          sourceHost: extractHost(finalUrl),
+        }));
       })
     );
 
-    return fetched.filter((x): x is ImageSearchCandidate => Boolean(x));
+    return fetched.flat();
   } catch (err) {
     const info = isQuotaOrModelError(err);
     if (info.isQuota) {
@@ -1517,8 +1606,16 @@ const VALID_BEVERAGE_TYPES = [
   "Otro",
 ] as const;
 
-const NON_WINE_CATEGORY_SET = new Set<string>([
+const WINE_ONLY_CATEGORY_SET = new Set<string>([
+  "Tinto",
+  "Blanco",
+  "Rosado",
+  "Espumante",
+  "Dulce",
   "Vermut",
+]);
+
+const SPIRIT_BEER_CATEGORY_SET = new Set<string>([
   "Aperitivo",
   "Cerveza",
   "Whisky",
@@ -1530,6 +1627,54 @@ const NON_WINE_CATEGORY_SET = new Set<string>([
   "Licor",
   "Destilado",
 ]);
+
+const NON_WINE_CATEGORY_SET = new Set<string>([
+  ...SPIRIT_BEER_CATEGORY_SET,
+  "Gaseosas",
+  "Aguas",
+  "Snacks",
+  "Quesos",
+  "Salames",
+  "Galletitas",
+  "Alfajores",
+  "Chocolates",
+  "Conservas",
+  "Hielo",
+  "Congelados",
+  "Tabacos",
+  "Filtros",
+  "Papelillos",
+  "Habanos",
+  "Otro",
+]);
+
+function resolveImageSearchMode(
+  tipo: string,
+  textHint: string
+): "wine" | "beer" | "spirit" | "general" {
+  const cleanTipo = (tipo || "").trim();
+  if (cleanTipo === "Cerveza" || BEER_CONFLICT_REGEX.test(textHint)) {
+    return "beer";
+  }
+  if (SPIRIT_BEER_CATEGORY_SET.has(cleanTipo) || SPIRIT_BEVERAGE_REGEX.test(textHint)) {
+    return "spirit";
+  }
+  if (WINE_ONLY_CATEGORY_SET.has(cleanTipo)) {
+    return "wine";
+  }
+  if (cleanTipo && NON_WINE_CATEGORY_SET.has(cleanTipo)) {
+    return "general";
+  }
+  // Custom non-wine categories when no explicit wine keywords appear
+  if (
+    cleanTipo &&
+    !WINE_ONLY_CATEGORY_SET.has(cleanTipo) &&
+    !WINE_CONTEXT_REGEX.test(textHint)
+  ) {
+    return "general";
+  }
+  return "wine";
+}
 
 function normalizeBeverageCategory(rawTipo: string, contextText = ""): string {
   const cleanRaw = (rawTipo || "").trim();
@@ -1588,119 +1733,191 @@ function normalizeBeverageCategory(rawTipo: string, contextText = ""): string {
   return /\b(vino|wine|bodega|cosecha|doc|igt|750 ml|375 ml)\b/.test(combined) ? "Tinto" : "Otro";
 }
 
+const VARIETAL_CONFLICT_TERMS = [
+  "malbec",
+  "cabernet",
+  "merlot",
+  "syrah",
+  "pinot",
+  "bonarda",
+  "chardonnay",
+  "sauvignon",
+  "torrontes",
+  "rosado",
+  "rose",
+  "blancas",
+  "blanco",
+  "tintas",
+  "tinto",
+  "espumante",
+];
+
 function filterAndRankImageCandidates(
   candidates: ImageSearchCandidate[],
   rawQuery: string,
   extraIdentityText: string,
-  options: { allowSpirits?: boolean; allowBeer?: boolean } = {}
+  options: {
+    mode?: "wine" | "beer" | "spirit" | "general";
+    allowSpirits?: boolean;
+    allowBeer?: boolean;
+  } = {}
 ): ImageSearchCandidate[] {
+  const searchMode = options.mode || "wine";
   const queryCoreTokens = extractCoreIdentityTokens(rawQuery);
   const extraCoreTokens = extractCoreIdentityTokens(extraIdentityText);
   const effectiveCore = queryCoreTokens.length > 0 ? queryCoreTokens : extraCoreTokens;
 
   const allQueryTokens = normalizeForImageMatch(rawQuery)
     .split(" ")
-    .filter((t) => t.length >= 2 && !SPANISH_STOPWORDS.has(t) && t !== "vino" && t !== "wine" && t !== "botella");
-
-  const allowSpirits = Boolean(options.allowSpirits || SPIRIT_BEVERAGE_REGEX.test(rawQuery));
-  const queryMentionsBeer = Boolean(options.allowBeer || BEER_CONFLICT_REGEX.test(rawQuery));
-
-  const seen = new Set<string>();
-  const prelim: Array<{
-    item: ImageSearchCandidate;
-    score: number;
-    titleCoreHits: number;
-    anyCoreHits: number;
-  }> = [];
-
-  for (const item of candidates) {
-    const dedupeKey = item.imageUrl.split("?")[0].toLowerCase();
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
-
-    if (item.sourceHost.includes("pinterest.") || item.sourceHost.includes("tiktok.com")) {
-      continue;
-    }
-
-    const titleHay = normalizeForImageMatch(item.title);
-    const urlHay = normalizeForImageMatch(item.imageUrl);
-    const fullHay = normalizeForImageMatch(`${item.title} ${item.imageUrl} ${item.pageUrl}`);
-
-    const titleCoreHits = effectiveCore.filter((t) => hasExactWord(titleHay, t)).length;
-    const urlCoreHits = effectiveCore.filter((t) => hasExactWord(urlHay, t)).length;
-    const anyCoreHits = effectiveCore.filter((t) => hasExactWord(fullHay, t)).length;
-
-    // Strictly reject unrelated images that don't match ANY identity token
-    if (effectiveCore.length > 0 && anyCoreHits === 0) {
-      continue;
-    }
-
-    const candidateText = `${item.title} ${item.imageUrl} ${item.pageUrl}`;
-    if (!queryMentionsBeer && BEER_CONFLICT_REGEX.test(candidateText)) {
-      continue;
-    }
-
-    // Reject spirits on wine-only searches unless user searched for a spirit/destilado
-    if (!allowSpirits && !queryMentionsBeer && SPIRIT_BEVERAGE_REGEX.test(candidateText)) {
-      continue;
-    }
-
-    // Require wine/beverage context so generic names don't return animals, people, or software
-    const hasBeverageSignal =
-      WINE_CONTEXT_REGEX.test(candidateText) ||
-      (allowSpirits && SPIRIT_BEVERAGE_REGEX.test(candidateText)) ||
-      (queryMentionsBeer && BEER_CONFLICT_REGEX.test(candidateText)) ||
-      WINE_STORE_BOOST_HOSTS.some((h) => item.sourceHost.includes(h));
-    if (!hasBeverageSignal && !(effectiveCore.length >= 2 && titleCoreHits >= 2)) {
-      continue;
-    }
-
-    const secondaryHits = allQueryTokens.filter((t) => hasExactWord(titleHay, t)).length;
-    const secondaryUrlHits = allQueryTokens.filter((t) => hasExactWord(urlHay, t)).length;
-    const isNewsOrSocial = NEWS_OR_SOCIAL_HOSTS.some((h) => item.sourceHost.includes(h));
-    const isWineStore = WINE_STORE_BOOST_HOSTS.some((h) => item.sourceHost.includes(h));
-    const isEcommerceUrl = /\/(producto|productos|product|products|wine|vino|item|p)\b/i.test(
-      item.pageUrl
+    .filter(
+      (t) =>
+        t.length >= 2 &&
+        !SPANISH_STOPWORDS.has(t) &&
+        t !== "vino" &&
+        t !== "wine" &&
+        t !== "botella"
     );
-    const isThumbnailCdn = item.imageUrl.includes("mm.bing.net/th");
 
-    // Bottle-friendly portrait/square proportion bonus vs wide banner penalty
-    let aspectBonus = 0;
-    if (item.width && item.height) {
-      const ratio = item.height / item.width;
-      if (ratio >= 0.85) aspectBonus = 45;
-      else if (ratio < 0.6) aspectBonus = -45;
+  const requestedVarietalTokens = allQueryTokens.filter((t) =>
+    VARIETAL_CONFLICT_TERMS.includes(t)
+  );
+
+  const allowSpirits = Boolean(
+    options.allowSpirits ||
+      searchMode === "spirit" ||
+      searchMode === "general" ||
+      SPIRIT_BEVERAGE_REGEX.test(rawQuery)
+  );
+  const queryMentionsBeer = Boolean(
+    options.allowBeer ||
+      searchMode === "beer" ||
+      searchMode === "general" ||
+      BEER_CONFLICT_REGEX.test(rawQuery)
+  );
+
+  const runPass = (strict: boolean) => {
+    const seen = new Set<string>();
+    const prelim: Array<{
+      item: ImageSearchCandidate;
+      score: number;
+      titleCoreHits: number;
+      anyCoreHits: number;
+    }> = [];
+
+    for (const item of candidates) {
+      const dedupeKey = item.imageUrl.split("?")[0].toLowerCase();
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      if (item.sourceHost.includes("pinterest.") || item.sourceHost.includes("tiktok.com")) {
+        continue;
+      }
+
+      const titleHay = normalizeForImageMatch(item.title);
+      const urlHay = normalizeForImageMatch(item.imageUrl);
+      const fullHay = normalizeForImageMatch(`${item.title} ${item.imageUrl} ${item.pageUrl}`);
+
+      const titleCoreHits = effectiveCore.filter((t) => hasExactWord(titleHay, t)).length;
+      const urlCoreHits = effectiveCore.filter((t) => hasExactWord(urlHay, t)).length;
+      const anyCoreHits = effectiveCore.filter((t) => hasExactWord(fullHay, t)).length;
+
+      if (effectiveCore.length > 0 && anyCoreHits === 0) {
+        continue;
+      }
+
+      const candidateText = `${item.title} ${item.imageUrl} ${item.pageUrl}`;
+      if (strict && searchMode === "wine") {
+        if (!queryMentionsBeer && BEER_CONFLICT_REGEX.test(candidateText)) {
+          continue;
+        }
+        if (!allowSpirits && SPIRIT_BEVERAGE_REGEX.test(candidateText)) {
+          continue;
+        }
+        const hasBeverageSignal =
+          WINE_CONTEXT_REGEX.test(candidateText) ||
+          WINE_STORE_BOOST_HOSTS.some((h) => item.sourceHost.includes(h));
+        if (!hasBeverageSignal && !(effectiveCore.length >= 2 && titleCoreHits >= 2)) {
+          continue;
+        }
+      }
+
+      const secondaryHits = allQueryTokens.filter((t) => hasExactWord(titleHay, t)).length;
+      const secondaryUrlHits = allQueryTokens.filter((t) => hasExactWord(urlHay, t)).length;
+      const isNewsOrSocial = NEWS_OR_SOCIAL_HOSTS.some((h) => item.sourceHost.includes(h));
+      const isWineStore = WINE_STORE_BOOST_HOSTS.some((h) => item.sourceHost.includes(h));
+      const isEcommerceUrl = /\/(producto|productos|product|products|wine|vino|item|p|up\/ML)\b/i.test(
+        item.pageUrl
+      );
+      const isThumbnailCdn = item.imageUrl.includes("mm.bing.net/th");
+
+      let varietalAdjust = 0;
+      if (requestedVarietalTokens.length > 0) {
+        const matchedReq = requestedVarietalTokens.filter((v) => hasExactWord(fullHay, v)).length;
+        varietalAdjust += matchedReq * 90;
+        if (matchedReq === 0) {
+          const hasConflictingVarietal = VARIETAL_CONFLICT_TERMS.some(
+            (v) => !requestedVarietalTokens.includes(v) && hasExactWord(titleHay, v)
+          );
+          if (hasConflictingVarietal) varietalAdjust -= 110;
+        }
+      }
+
+      let aspectBonus = 0;
+      if (item.width && item.height) {
+        const ratio = item.height / item.width;
+        if (ratio >= 0.85) aspectBonus = 45;
+        else if (ratio < 0.6) aspectBonus = -45;
+      }
+
+      const score =
+        titleCoreHits * 150 +
+        urlCoreHits * 65 +
+        anyCoreHits * 35 +
+        secondaryHits * 75 +
+        secondaryUrlHits * 35 +
+        varietalAdjust +
+        (isWineStore ? 55 : 0) +
+        (isEcommerceUrl ? 35 : 0) +
+        aspectBonus +
+        (isNewsOrSocial ? -75 : 15) +
+        (isThumbnailCdn ? -15 : 10);
+
+      prelim.push({ item, score, titleCoreHits, anyCoreHits });
     }
 
-    const score =
-      titleCoreHits * 150 +
-      urlCoreHits * 65 +
-      anyCoreHits * 30 +
-      secondaryHits * 65 +
-      secondaryUrlHits * 35 +
-      (isWineStore ? 55 : 0) +
-      (isEcommerceUrl ? 35 : 0) +
-      aspectBonus +
-      (isNewsOrSocial ? -75 : 15) +
-      (isThumbnailCdn ? -15 : 10);
-
-    prelim.push({ item, score, titleCoreHits, anyCoreHits });
-  }
-
-  // When query has 2+ core tokens and we have strong multi-token matches, exclude single-token coincidences
-  let finalPool = prelim;
-  if (effectiveCore.length >= 2) {
-    const multiMatches = prelim.filter((p) => p.anyCoreHits >= 2);
-    if (multiMatches.length >= 2) {
-      finalPool = multiMatches;
+    let finalPool = prelim;
+    if (strict && effectiveCore.length >= 2) {
+      const multiMatches = prelim.filter((p) => p.anyCoreHits >= 2);
+      if (multiMatches.length >= 2) {
+        finalPool = multiMatches;
+      }
     }
+
+    finalPool.sort((a, b) => b.score - a.score);
+    return finalPool.slice(0, 10).map((s, idx) => ({
+      ...s.item,
+      id: `${s.item.id}-${idx}`,
+    }));
+  };
+
+  const strictResults = runPass(true);
+  if (strictResults.length >= 3 || candidates.length === 0) {
+    return strictResults;
   }
 
-  finalPool.sort((a, b) => b.score - a.score);
-  return finalPool.slice(0, 10).map((s, idx) => ({
-    ...s.item,
-    id: `${s.item.id}-${idx}`,
-  }));
+  const relaxedResults = runPass(false);
+  if (strictResults.length === 0) return relaxedResults;
+  const seenStrict = new Set(strictResults.map((x) => x.imageUrl.split("?")[0].toLowerCase()));
+  const merged = [...strictResults];
+  for (const r of relaxedResults) {
+    const key = r.imageUrl.split("?")[0].toLowerCase();
+    if (!seenStrict.has(key)) {
+      seenStrict.add(key);
+      merged.push(r);
+    }
+    if (merged.length >= 10) break;
+  }
+  return merged;
 }
 
 async function searchProductImageOptions(
@@ -1760,12 +1977,9 @@ async function searchProductImageOptions(
   }
 
   const combinedHint = `${primaryQuery} ${options.varietal || ""} ${options.nombre || ""}`;
-  const isBeerRequest =
-    options.tipo === "Cerveza" || BEER_CONFLICT_REGEX.test(combinedHint);
-  const isSpiritRequest =
-    isBeerRequest ||
-    NON_WINE_CATEGORY_SET.has(options.tipo || "") ||
-    SPIRIT_BEVERAGE_REGEX.test(combinedHint);
+  const searchMode = resolveImageSearchMode(options.tipo || "", combinedHint);
+  const isBeerRequest = searchMode === "beer";
+  const isSpiritRequest = searchMode === "spirit" || isBeerRequest;
 
   const coreTokens = extractCoreIdentityTokens(primaryQuery);
   const allTokens = normalizeForImageMatch(primaryQuery)
@@ -1778,48 +1992,58 @@ async function searchProductImageOptions(
         t !== "wine" &&
         t !== "botella"
     );
-  const quotedCore = coreTokens
+
+  const asciiNatural = normalizeForImageMatch(primaryQuery);
+  const quotedBrand = coreTokens
     .slice(0, 2)
     .map((t) => `"${t}"`)
     .join(" ");
-  const extraStyleTokens = allTokens
+  const remainingTokens = allTokens
     .filter((t) => !coreTokens.slice(0, 2).includes(t))
-    .slice(0, 2)
+    .slice(0, 5)
     .join(" ");
+  const conciseStructured = dedupeWords(
+    [options.bodega || "", options.nombre || "", options.varietal || ""].filter(Boolean).join(" ")
+  );
 
-  const searchQueries = isSpiritRequest
-    ? Array.from(
-        new Set(
-          [
-            quotedCore ? `${quotedCore} ${extraStyleTokens} botella`.trim() : `${primaryQuery} botella`,
-            quotedCore ? `${quotedCore} ${extraStyleTokens}`.trim() : primaryQuery,
-            quotedCore ? `${quotedCore} ${extraStyleTokens} bottle`.trim() : "",
-          ].filter(Boolean)
-        )
-      )
-    : Array.from(
-        new Set(
-          [
-            quotedCore ? `${quotedCore} ${extraStyleTokens} botella vino`.trim() : `${primaryQuery} botella`,
-            quotedCore ? `${quotedCore} ${extraStyleTokens} vino`.trim() : primaryQuery,
-            quotedCore ? `${quotedCore} ${extraStyleTokens} wine bottle`.trim() : "",
-          ].filter(Boolean)
-        )
-      );
+  const modeSuffix =
+    searchMode === "wine" ? "vino" : searchMode === "spirit" ? "botella" : "";
+
+  const searchQueries = Array.from(
+    new Set(
+      [
+        primaryQuery.trim(),
+        asciiNatural !== primaryQuery.toLowerCase().trim()
+          ? `${asciiNatural}${modeSuffix && !asciiNatural.includes(modeSuffix) ? ` ${modeSuffix}` : ""}`.trim()
+          : "",
+        quotedBrand
+          ? `${quotedBrand} ${remainingTokens}${modeSuffix && !asciiNatural.includes(modeSuffix) ? ` ${modeSuffix}` : ""}`.trim()
+          : "",
+        conciseStructured && conciseStructured.toLowerCase() !== primaryQuery.toLowerCase().trim()
+          ? `${conciseStructured}${modeSuffix && !normalizeForImageMatch(conciseStructured).includes(modeSuffix) ? ` ${modeSuffix}` : ""}`.trim()
+          : "",
+      ].filter(Boolean)
+    )
+  );
 
   const storeFallbackQuery = options.hasExplicitQuery
     ? primaryQuery
     : dedupeWords([options.bodega || "", options.nombre || ""].filter(Boolean).join(" "));
 
-  const activeBingQueries = options.fast ? searchQueries.slice(0, 1) : searchQueries;
+  const activeBingQueries = options.fast ? searchQueries.slice(0, 1) : searchQueries.slice(0, 3);
 
-  const [bingBatches, storeRes] = await Promise.all([
+  const [bingBatches, ddgParallel, storeRes] = await Promise.all([
     Promise.all(
       activeBingQueries.map((q) =>
         fetchBingImageCandidates(q).catch(() => [] as ImageSearchCandidate[])
       )
     ),
-    options.fast || isSpiritRequest
+    options.fast
+      ? Promise.resolve([] as ImageSearchCandidate[])
+      : fetchDuckDuckGoImageCandidates(searchQueries[0] || primaryQuery).catch(
+          () => [] as ImageSearchCandidate[]
+        ),
+    options.fast || searchMode !== "wine"
       ? Promise.resolve({
           matches: [] as ServerStoreMatch[],
           unavailableSources: [] as UnavailableSource[],
@@ -1855,6 +2079,7 @@ async function searchProductImageOptions(
   let combinedCandidates = [
     ...storeImageCandidates,
     ...bingBatches.flat(),
+    ...ddgParallel,
   ];
 
   const extraIdentity = options.hasExplicitQuery
@@ -1862,32 +2087,35 @@ async function searchProductImageOptions(
     : [options.bodega, options.nombre].filter(Boolean).join(" ");
 
   let ranked = filterAndRankImageCandidates(combinedCandidates, primaryQuery, extraIdentity, {
+    mode: searchMode,
     allowSpirits: isSpiritRequest,
     allowBeer: isBeerRequest,
   });
 
-  const minTarget = options.fast ? 1 : 7;
-  if (ranked.length < minTarget) {
-    const ddgCandidates = await fetchDuckDuckGoImageCandidates(
-      quotedCore
-        ? `${quotedCore} ${extraStyleTokens} ${isSpiritRequest ? "botella" : "vino"}`.trim()
-        : primaryQuery
-    );
-    combinedCandidates = [...combinedCandidates, ...ddgCandidates];
-    ranked = filterAndRankImageCandidates(combinedCandidates, primaryQuery, extraIdentity, {
-      allowSpirits: isSpiritRequest,
-      allowBeer: isBeerRequest,
-    });
+  if (options.fast && ranked.length < 1) {
+    const ddgFallback = await fetchDuckDuckGoImageCandidates(
+      searchQueries[0] || primaryQuery
+    ).catch(() => [] as ImageSearchCandidate[]);
+    if (ddgFallback.length > 0) {
+      combinedCandidates = [...combinedCandidates, ...ddgFallback];
+      ranked = filterAndRankImageCandidates(combinedCandidates, primaryQuery, extraIdentity, {
+        mode: searchMode,
+        allowSpirits: isSpiritRequest,
+        allowBeer: isBeerRequest,
+      });
+    }
   }
 
-  // Only call Gemini Google Grounding when free scrapers (Stores + Bing + DuckDuckGo) returned fewer than 2 images
-  if (!options.fast && ranked.length < 2) {
-    const googleGrounded = await fetchGoogleGroundedProductImages(primaryQuery).catch(
-      () => [] as ImageSearchCandidate[]
-    );
+  // Call Gemini Google Grounding when free scrapers returned fewer than 4 images
+  if (!options.fast && ranked.length < 4) {
+    const googleGrounded = await fetchGoogleGroundedProductImages(
+      primaryQuery,
+      searchMode
+    ).catch(() => [] as ImageSearchCandidate[]);
     if (googleGrounded.length > 0) {
       combinedCandidates = [...combinedCandidates, ...googleGrounded];
       ranked = filterAndRankImageCandidates(combinedCandidates, primaryQuery, extraIdentity, {
+        mode: searchMode,
         allowSpirits: isSpiritRequest,
         allowBeer: isBeerRequest,
       });
@@ -2325,17 +2553,18 @@ Campos:
 
   app.post("/api/wine/import-list", requireAuth, aiRateLimiter, async (req: Request, res: Response) => {
     try {
-      const { fileBase64, mimeType, fileName, pageNumber, totalPages } = req.body as {
+      const { fileBase64, mimeType, fileName, pageNumber, totalPages, ocrTextHint } = req.body as {
         fileBase64?: string;
         mimeType?: string;
         fileName?: string;
         pageNumber?: number;
         totalPages?: number;
+        ocrTextHint?: string;
       };
 
       if (!fileBase64 || typeof fileBase64 !== "string" || !mimeType || typeof mimeType !== "string") {
         res.status(400).json({
-          error: "Falta el archivo PDF o imagen para leer la lista.",
+          error: "Falta el archivo PDF, texto o imagen para leer la lista.",
         });
         return;
       }
@@ -2344,16 +2573,19 @@ Campos:
       if (normalizedMime === "image/jpg") normalizedMime = "image/jpeg";
       const isPdf = normalizedMime === "application/pdf";
       const isImage = normalizedMime.startsWith("image/");
+      const isTextTable = normalizedMime === "text/plain";
 
-      if (!isPdf && !isImage) {
+      if (!isPdf && !isImage && !isTextTable) {
         res.status(400).json({
-          error: "Formato no soportado. Subí un archivo PDF o una imagen (JPG, PNG, WEBP).",
+          error: "Formato no soportado. Subí un archivo PDF, planilla o imagen (JPG, PNG, WEBP).",
         });
         return;
       }
 
-      const cleanBase64 = fileBase64.replace(/^data:[^;]+;base64,/, "");
-      if (cleanBase64.length > 34 * 1024 * 1024) {
+      const cleanBase64 = isTextTable
+        ? ""
+        : fileBase64.replace(/^data:[^;]+;base64,/, "");
+      if (!isTextTable && cleanBase64.length > 34 * 1024 * 1024) {
         res.status(413).json({
           error: "El archivo supera el límite máximo permitido (25 MB).",
         });
@@ -2365,6 +2597,7 @@ Campos:
         if (typeof val === "number") {
           return Number.isFinite(val) && val > 0 ? Math.round(val * 100) / 100 : null;
         }
+        // Collapse accidental spaces inside numbers (e.g. "$ 3 64 . 628 , 10" from PDF OCR)
         const str = String(val ?? "")
           .replace(/ars|\$/gi, "")
           .replace(/\s+/g, "")
@@ -2387,6 +2620,7 @@ Campos:
         rawVol: unknown,
         rawUnits: unknown,
         rawNotas: unknown,
+        rawName: string,
         tipo?: string
       ): { volumen: string; unidadesPorCaja?: number } => {
         let units =
@@ -2394,9 +2628,12 @@ Campos:
             ? Math.min(1000, Math.round(rawUnits))
             : undefined;
         let volStr = String(rawVol || "").trim();
-        const combined = `${volStr} ${String(rawNotas || "")}`;
+        const combined = `${volStr} ${rawName} ${String(rawNotas || "")}`;
 
-        const packMatch = volStr.match(/^\s*(\d{1,3})\s*[x*×]\s*(.+)$/i);
+        // Normalize dot thousands in volume like "1.500 ml" -> "1500 ml"
+        volStr = volStr.replace(/\b(\d)\.(\d{3})\s*(ml|cc|g|gr)\b/gi, "$1$2 $3");
+
+        const packMatch = volStr.match(/^\s*(?:caja\s*)?(\d{1,3})\s*[x*×]\s*(.+)$/i);
         if (packMatch) {
           const parsedUnits = Number(packMatch[1]);
           if (!units && Number.isFinite(parsedUnits) && parsedUnits >= 1) {
@@ -2405,23 +2642,32 @@ Campos:
           volStr = packMatch[2].trim();
         } else if (!units) {
           const notesPack = combined.match(
-            /\b(?:pack\s*[x*×]\s*(\d{1,3})|(\d{1,3})\s*(?:x\s*\d+\s*(?:cc|ml|l|g|gr)|unidades?|botellas?))\b/i
+            /\b(?:caja\s*(?:x\s*)?(\d{1,2})|pack\s*[x*×]\s*(\d{1,3})|(\d{1,3})\s*[x*×]\s*\d+(?:[.,]\d+)?\s*(?:cc|ml|cl|l|g|gr)|\(\((\d{1,3})\)\)|\bx\s*(\d{1,3})\*)\b/i
           );
           if (notesPack) {
-            const parsedUnits = Number(notesPack[1] || notesPack[2]);
-            if (Number.isFinite(parsedUnits) && parsedUnits >= 2 && parsedUnits <= 100) {
+            const parsedUnits = Number(
+              notesPack[1] || notesPack[2] || notesPack[3] || notesPack[4] || notesPack[5]
+            );
+            if (Number.isFinite(parsedUnits) && parsedUnits >= 2 && parsedUnits <= 200) {
               units = Math.round(parsedUnits);
             }
           }
         }
 
+        // Handle "75CL", "750cc", "3L", "1.5 L", "0.75 L"
+        const clMatch = volStr.match(/^(\d+(?:[.,]\d+)?)\s*cl$/i);
         const ccMatch = volStr.match(/^(\d+(?:[.,]\d+)?)\s*cc$/i);
-        if (ccMatch) {
+        const lMatch = volStr.match(/^(\d+(?:[.,]\d+)?)\s*(?:l|lt|lts|litro|litros)$/i);
+        if (clMatch) {
+          const ml = Math.round(Number(clMatch[1].replace(",", ".")) * 10);
+          if (Number.isFinite(ml) && ml > 0) volStr = `${ml} ml`;
+        } else if (ccMatch) {
           volStr = `${ccMatch[1].replace(",", ".")} ml`;
-        } else if (/^0[.,]75\s*l$/i.test(volStr)) {
-          volStr = "750 ml";
-        } else if (/^1[.,]5\s*l$/i.test(volStr)) {
-          volStr = "1500 ml";
+        } else if (lMatch) {
+          const liters = Number(lMatch[1].replace(",", "."));
+          if (Number.isFinite(liters) && liters > 0) {
+            volStr = liters >= 1 && liters === Math.round(liters) ? `${liters * 1000} ml` : `${Math.round(liters * 1000)} ml`;
+          }
         }
 
         const isFoodOrNonWine =
@@ -2434,6 +2680,28 @@ Campos:
         };
       };
 
+      const splitBarcodeAndSupplierCode = (
+        rawBarcode: string,
+        rawSupplierCode: string
+      ): { codigoBarra: string; codigoProveedor: string } => {
+        const cleanBc = (rawBarcode || "").replace(/\s+/g, "").slice(0, 64);
+        let cleanSup = (rawSupplierCode || "").replace(/\s+/g, "").slice(0, 32);
+
+        const digitsOnly = cleanBc.replace(/\D/g, "");
+        // Real retail EAN-8 / UPC-A / EAN-13 / ITF-14 have 8 to 14 digits
+        if (/^\d{8,14}$/.test(cleanBc)) {
+          return { codigoBarra: cleanBc, codigoProveedor: cleanSup };
+        }
+        if (digitsOnly.length >= 8 && digitsOnly.length <= 14) {
+          return { codigoBarra: digitsOnly, codigoProveedor: cleanSup };
+        }
+        // Short numeric or internal code (e.g. "259", "4065", "900088") is a supplier code, NOT an EAN barcode
+        if (cleanBc && !cleanSup) {
+          cleanSup = cleanBc;
+        }
+        return { codigoBarra: "", codigoProveedor: cleanSup };
+      };
+
       const pageHint =
         typeof pageNumber === "number" && typeof totalPages === "number"
           ? ` (página ${pageNumber} de ${totalPages})`
@@ -2441,37 +2709,61 @@ Campos:
             ? ` (página ${pageNumber})`
             : "";
 
-      const promptParts = [
-        {
-          inlineData: {
-            mimeType: normalizedMime,
-            data: cleanBase64,
-          },
-        },
-        {
-          text: `Extraé TODOS los productos (vinos, espumantes, cervezas, destilados, alimentos, pastas, salsas, galletitas, snacks, conservas, estuches/accesorios) de esta lista o página de catálogo${
-            fileName ? ` ("${fileName}"${pageHint})` : pageHint
-          } ignorando encabezados decorativos, teléfonos, sellos de certificación o subtotales.
-Si esta imagen es únicamente una PORTADA o TAPA decorativa sin tarjetas individuales de producto ni precios propios (por ejemplo una foto grupal de portada), devolvé {"items": []}.
+      const promptInstructions = `Extraé TODOS los productos (vinos, espumantes, cervezas, destilados, aperitivos, gaseosas, alimentos, pastas, conservas, snacks, galletitas, perfumería/almacén, estuches y combos) de esta lista o catálogo${
+        fileName ? ` ("${fileName}"${pageHint})` : pageHint
+      }. Ignorá encabezados decorativos, teléfonos, totales o subtotales.
+Si esta página es únicamente una TAPA/PORTADA o índice sin precios ni tarjetas de productos individuales, devolvé {"items": []}.
 
-REGLAS CRÍTICAS PARA CATÁLOGOS Y LISTAS DE PRECIOS ARGENTINAS:
-1. Formato de números argentinos: el punto seguido de 3 dígitos es separador de MILES (ej: "$ 4.800" = 4800, "$ 26.000" = 26000, "$ 156.000" = 156000, "$ 11.160" = 11160) y la coma es decimal (ej: "$ 27.307,50" = 27307.5). Devolvé siempre números puros sin símbolo "$".
-2. Bloques compartidos: si un bloque de precios (ej: "PRESENTACIÓN 6 x 750 cc / BOTELLA CON IVA $ 11.160 / CAJA $ 66.960 / PRECIO SUGERIDO $ 16.740") está junto a varios productos en la misma fila/grupo, aplicá esos mismos valores a CADA producto del grupo.
-3. Mapeo exacto de precios y presentación (NO omitas ningún precio visible):
-   - "costo": precio unitario del producto ("UNIDAD", "UNITARIO", "BOTELLA CON IVA", "BOTELLA", "COSTO", "CADA UNO", "C/U", "NETO"). Si una tarjeta dice "UNIDAD $4.800" y "PACK × 6 $28.800", poné 4800 en "costo".
-   - "costoCaja": precio por pack o caja cerrada ("PACK × 6", "PACK x 12", "CAJA", "BULTO", "PRECIO CAJA"). Ej: si dice "PACK × 6 $28.800", poné 28800 en "costoCaja".
-   - "unidadesPorCaja": entero con la cantidad por pack/caja si dice "PACK × 6", "PACK × 12", "6 x 750 cc", "12 UNIDADES", etc. (ej: 6 o 12).
-   - "precioSugeridoBodega": precio sugerido al público ("PRECIO SUGERIDO", "PVP", "SUGERIDO BODEGA").
-   - "precio": precio de venta minorista solo si figura explícitamente aparte del costo/unidad (ej. "VENTA", "MINORISTA", "PÚBLICO"). Si el catálogo solo muestra "UNIDAD" + "PACK × N", ponelo en "costo" y "costoCaja".
-4. Marca/Bodega y peso/volumen: identificá la marca, productor o bodega (en el encabezado de sección, logo o subtítulo de tarjeta, ej: "Liguori", "Casa Rinaldi", "Baglietti", "Casal Thaulero", "Rivani") sin confundir con la distribuidora/importadora (ej: "Vinecol"). En "volumen" poné el peso o capacidad unitaria exacta (ej: "500 g", "130 g", "375 ml", "750 ml").
+REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
+1. Números argentinos: punto de miles y coma decimal (ej: "$ 4.800" = 4800, "$ 27.307,50" = 27307.5, "$ 3 64 . 628 , 10" = 364628.1). Nunca incluyas "$" ni puntos de miles en los números.
+2. CÓDIGO DE BARRAS (EAN) vs CÓDIGO INTERNO DE PROVEEDOR:
+   - "codigoBarra": SOLO si figura un código EAN/UPC real de 8 a 14 dígitos (ej: "7798130466607").
+   - "codigoProveedor": códigos internos cortos de distribuidora/bodega (ej: "Cód. 900088", "259", "4065", "550"). NO pongas nunca el valor "Stock: 0,92" en ningún código ni precio.
+3. DISTINCIÓN EXACTA DE PRECIOS ("costo", "costoCaja", "precioSugeridoBodega", "precio", "discountPct", "priceBasis"):
+   - "costo": precio de COSTO UNITARIO por botella/unidad ("COSTO", "BOTELLA", "BOT. C/ IVA", "PU", "UNIDAD", "UNITARIO", "Precio unitario final", "$ Botella", "NETO").
+     * Si una tabla tiene columnas "SIN IVA" y "C/ IVA" (con IVA), elegí SIEMPRE los valores "C/ IVA" ("BOT. C/ IVA" -> costo, "CAJA C/ IVA" -> costoCaja).
+     * Si la columna "PRESENTACIÓN" dice "Caja 6x750cc" y el precio está claramente expresado por botella (ej: $ 22.440 ó $ 32.175 en listas de bodega), ponelo como unitario (NO lo dividas por 6).
+     * Si solo hay precio de pack/bulto cerrado (ej: "x 24* $ 6.300", "Precio Pack $ 176.000"), ponelo en "costoCaja" y poné la cantidad en "unidadesPorCaja" (y si también está "PU" poné PU en "costo").
+   - "precioSugeridoBodega": precio sugerido al público ("SUGERIDO", "PRECIO SUGERIDO", "PRECIO SUGERIDO AL PÚBLICO", "$ Sugerido", "PVP", "(Sug. $10.000)").
+     * Si la misma fila trae AMBOS ("$ Botella" y "$ Sugerido", o costo mayorista + "(Sug. $...)"), completá TANTO "costo" como "precioSugeridoBodega" y usá priceBasis: "ambos_costo_sugerido".
+     * Si la lista trae ÚNICAMENTE precio sugerido ("SUGERIDO"), ponelo en "precioSugeridoBodega", dejá "costo": null y usá priceBasis: "sugerido".
+   - DESCUENTOS Y PRECIOS TACHADOS (ej: estuches o promos "20% DESCUENTO" con precio viejo tachado y precio nuevo):
+     * Tomá SIEMPRE el precio FINAL CON DESCUENTO (ignorá el tachado), y guardá el porcentaje en "discountPct" (ej: 20). Si dice promo por volumen ("5+1", "x10 cjs 15%"), guardá el precio base en costo y anotá la promo en "notas".
+   - SIN STOCK / AGOTADO / CONSULTAR:
+     * Si dice "SIN STOCK" o "AGOTADO", extraé igual el producto con "outOfStock": true y "cantidad": 0.
+     * Si el precio dice "Consultar", "Consultar precio" o "...", extraé igual el producto con "costo": null, "precio": null y "priceBasis": "consultar".
+     * Ignorá cifras decimales tipo "Stock: 0,92" o "Stock: 13,83" para cantidad (si hay stock disponible sin número entero de compra, usá "cantidad": 1).
+4. MARCA/BODEGA, LÍNEA, AÑADA, REGIÓN Y VOLUMEN:
+   - Identificá la Bodega (para vinos/espumantes) o Marca (para el resto) desde encabezados, logos, subtítulos o pie de página (ej: "Chañarmuyo", "Weinert", "Grazie Mille", "Yanardi Wines", "Gimenez Riili", "Liguori", "Casa Rinaldi"), NO la distribuidora ("Bouchee", "Mistral", "Online Distribuidora", "Vinecol", "Innova").
+   - Combiná Línea + Varietal en "nombre" cuando corresponda (ej: "Tío Excéntrico Corte de Tintas", "Carrascal Malbec", "Amistad Malbec", "Malandra Malbec Roble").
+   - Extraé "cosecha" (ej: AÑADA "2021", "2025"), "region" (ej: "Los Chacayes, Valle de Uco", "IG La Rioja", "Luján de Cuyo, Mendoza"), "volumen" normalizado ("750 ml", "1500 ml", "500 g", "354 ml", etc.) y "unidadesPorCaja" (entero de "6x750", "12x250Cc", "x 24*", "((20))", "Tri-pack" -> 3).
+5. BLOQUES COMPARTIDOS: si un grupo de botellas comparte un mismo precio ("$15.000 SUGERIDO" o una misma columna de precio), asigná ese valor a cada producto del bloque.${
+        isImage
+          ? `\n6. FOTOS INDIVIDUALES ("imageBox"): devolvé "ymin,xmin,ymax,xmax" (escala 0-1000) SOLO cuando exista una foto nítida e individual asignable a ESE producto (tarjetas en grilla o botellas claramente separadas por ítem). Si la página solo tiene una tira decorativa grupal de muchas botellas al pie o solapadas sin correspondencia fila-a-botella, OMITÍ imageBox ("").`
+          : ""
+      }${
+        ocrTextHint && ocrTextHint.trim()
+          ? `\n\nTEXTO OCR AUXILIAR DE ESTA PÁGINA (usalo como apoyo exacto para EANs, códigos y nombres):\n${ocrTextHint.slice(0, 6000)}`
+          : ""
+      }`;
 
-Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volumen, ej: "Spaghetti", "Prosecco DOC 375ml"), bodega, varietal, tipo ("Tinto"|"Blanco"|"Rosado"|"Espumante"|"Dulce"|"Vermut"|"Aperitivo"|"Cerveza"|"Whisky"|"Gin"|"Vodka"|"Ron"|"Tequila"|"Cognac"|"Licor"|"Destilado"|"Galletitas"|"Snacks"|"Conservas"|"Chocolates"|"Alfajores"|"Quesos"|"Salames"|"Gaseosas"|"Aguas"|"Otro"), cosecha, region, volumen, codigoBarra (EAN/SKU si aparece), costo, costoCaja, unidadesPorCaja, precio, precioSugeridoBodega, cantidad (stock inicial si figura, sino 1), notas (≤6 palabras)${
-            isImage
-              ? ', imageBox ("ymin,xmin,ymax,xmax" 0-1000 SOLO alrededor de la foto individual del producto/botella/paquete/frasco de ese ítem, sin incluir texto de nombre ni precios ni el borde completo de la tarjeta; omitir o dejar vacío si no hay foto propia)'
-              : ""
-          }.`,
-        },
-      ];
+      const promptParts = isTextTable
+        ? [
+            {
+              text: `${promptInstructions}\n\nCONTENIDO TABULAR DE LA LISTA:\n${fileBase64.slice(0, 32000)}`,
+            },
+          ]
+        : [
+            {
+              inlineData: {
+                mimeType: normalizedMime,
+                data: cleanBase64,
+              },
+            },
+            {
+              text: promptInstructions,
+            },
+          ];
 
       const itemProperties: Record<string, unknown> = {
         nombre: { type: Type.STRING },
@@ -2482,11 +2774,15 @@ Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volum
         region: { type: Type.STRING },
         volumen: { type: Type.STRING },
         codigoBarra: { type: Type.STRING },
+        codigoProveedor: { type: Type.STRING },
         costo: { type: Type.NUMBER, nullable: true },
         costoCaja: { type: Type.NUMBER, nullable: true },
         unidadesPorCaja: { type: Type.INTEGER, nullable: true },
         precio: { type: Type.NUMBER, nullable: true },
         precioSugeridoBodega: { type: Type.NUMBER, nullable: true },
+        discountPct: { type: Type.NUMBER, nullable: true },
+        priceBasis: { type: Type.STRING },
+        outOfStock: { type: Type.BOOLEAN },
         cantidad: { type: Type.INTEGER },
         notas: { type: Type.STRING },
       };
@@ -2524,10 +2820,10 @@ Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volum
             contents: { parts: promptParts },
             config: {
               systemInstruction:
-                "Extraé listas y catálogos de bebidas y alimentos en JSON exacto. Respetá miles con punto y decimales con coma de Argentina, leé siempre UNIDAD y PACK × N hacia costo/costoCaja/unidadesPorCaja, y cuando recibas imagen devolvé imageBox ajustado únicamente a la foto de cada producto.",
+                "Sos un extractor experto de listas y catálogos argentinos de vinos, bebidas, alimentos y estuches en JSON exacto. Distinguí con precisión EAN vs código interno, Costo vs Sugerido, C/IVA vs SIN IVA, precios tachados vs precio con descuento, y SIN STOCK/Consultar.",
               responseMimeType: "application/json",
               responseSchema,
-              abortSignal: AbortSignal.timeout(50000),
+              abortSignal: AbortSignal.timeout(52000),
               thinkingConfig: {
                 thinkingLevel:
                   model === "gemini-3.1-flash-lite"
@@ -2579,11 +2875,15 @@ Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volum
           region?: string;
           volumen?: string;
           codigoBarra?: string;
+          codigoProveedor?: string;
           costo?: number | string | null;
           costoCaja?: number | string | null;
           unidadesPorCaja?: number | string | null;
           precio?: number | string | null;
           precioSugeridoBodega?: number | string | null;
+          discountPct?: number | string | null;
+          priceBasis?: string;
+          outOfStock?: boolean;
           cantidad?: number;
           notas?: string;
           imageBox?:
@@ -2606,10 +2906,10 @@ Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volum
           const bodega = String(raw.bodega || "").trim();
           const varietal = String(raw.varietal || "").trim();
           const rawTipo = String(raw.tipo || "").trim();
-          const notas = String(raw.notas || "").trim();
+          const rawNotas = String(raw.notas || "").trim();
           const tipo = normalizeBeverageCategory(
             rawTipo,
-            `${nombre} ${varietal} ${bodega} ${notas}`
+            `${nombre} ${varietal} ${bodega} ${rawNotas}`
           );
 
           const { volumen, unidadesPorCaja } = parsePackAndVolume(
@@ -2617,7 +2917,8 @@ Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volum
             typeof raw.unidadesPorCaja === "string"
               ? Number(raw.unidadesPorCaja)
               : raw.unidadesPorCaja,
-            notas,
+            rawNotas,
+            nombre,
             tipo
           );
 
@@ -2637,15 +2938,56 @@ Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volum
           const rawSugerido =
             parsedSugerido !== null ? Math.round(parsedSugerido * 100) / 100 : null;
 
-          const codigoBarra = String(raw.codigoBarra || "")
-            .trim()
-            .replace(/\s+/g, "")
-            .slice(0, 64);
+          const parsedDiscount = parseArgentineNumberLoose(raw.discountPct);
+          const discountPct =
+            parsedDiscount !== null && parsedDiscount > 0 && parsedDiscount <= 95
+              ? Math.round(parsedDiscount * 10) / 10
+              : null;
 
-          const rawCantidad =
-            typeof raw.cantidad === "number" && Number.isFinite(raw.cantidad) && raw.cantidad >= 1
+          const { codigoBarra, codigoProveedor } = splitBarcodeAndSupplierCode(
+            String(raw.codigoBarra || ""),
+            String(raw.codigoProveedor || "")
+          );
+
+          const outOfStock =
+            Boolean(raw.outOfStock) ||
+            /\b(sin stock|agotado|no disponible)\b/i.test(`${nombre} ${rawNotas}`);
+
+          const rawCantidad = outOfStock
+            ? 0
+            : typeof raw.cantidad === "number" && Number.isFinite(raw.cantidad) && raw.cantidad >= 1
               ? Math.round(raw.cantidad)
               : 1;
+
+          const allowedBasis = new Set([
+            "costo_unitario",
+            "costo_caja",
+            "sugerido",
+            "ambos_costo_sugerido",
+            "venta",
+            "consultar",
+          ]);
+          let priceBasis = allowedBasis.has(String(raw.priceBasis || ""))
+            ? (raw.priceBasis as
+                | "costo_unitario"
+                | "costo_caja"
+                | "sugerido"
+                | "ambos_costo_sugerido"
+                | "venta"
+                | "consultar")
+            : undefined;
+          if (!priceBasis) {
+            if (rawCosto !== null && rawSugerido !== null) priceBasis = "ambos_costo_sugerido";
+            else if (rawCosto !== null) priceBasis = "costo_unitario";
+            else if (rawSugerido !== null) priceBasis = "sugerido";
+            else if (rawPrecio !== null) priceBasis = "venta";
+            else priceBasis = "consultar";
+          }
+
+          let notas = rawNotas;
+          if (discountPct !== null && !notas.toLowerCase().includes("dto") && !notas.includes("%")) {
+            notas = notas ? `Dto. ${discountPct}% · ${notas}` : `Dto. ${discountPct}%`;
+          }
 
           let imageBox: { ymin: number; xmin: number; ymax: number; xmax: number } | null = null;
           if (isImage && raw.imageBox) {
@@ -2699,9 +3041,13 @@ Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volum
             ...(unidadesPorCaja ? { unidadesPorCaja } : {}),
             precio: rawPrecio,
             precioSugeridoBodega: rawSugerido,
-            codigoBarra,
+            ...(codigoBarra ? { codigoBarra } : {}),
+            ...(codigoProveedor ? { codigoProveedor } : {}),
+            ...(outOfStock ? { outOfStock: true } : {}),
+            ...(discountPct !== null ? { discountPct } : {}),
+            priceBasis,
             cantidad: rawCantidad,
-            notas,
+            notas: notas.slice(0, 200),
             imageBox,
           };
         })
@@ -2732,6 +3078,643 @@ Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volum
         error instanceof Error
           ? error.message
           : "No se pudo leer el archivo para extraer la lista.";
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/purchase/scan-invoice", requireAuth, aiRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const { pages, textHint, fileName } = req.body as {
+        pages?: Array<{ imageBase64?: string; mimeType?: string }>;
+        textHint?: string;
+        fileName?: string;
+      };
+
+      if (!Array.isArray(pages) || pages.length === 0) {
+        res.status(400).json({
+          error: "Subí o capturá al menos una hoja de la factura o remito para analizar.",
+        });
+        return;
+      }
+      if (pages.length > 8) {
+        res.status(400).json({
+          error: "Se admiten hasta 8 páginas por comprobante.",
+        });
+        return;
+      }
+
+      const allowedMimes = new Set([
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "application/pdf",
+      ]);
+      const normalizedPages: Array<{ data: string; mimeType: string }> = [];
+      let totalBase64Bytes = 0;
+
+      for (const p of pages) {
+        if (!p || typeof p.imageBase64 !== "string" || !p.imageBase64.trim()) {
+          continue;
+        }
+        let mime = String(p.mimeType || "image/jpeg").toLowerCase().trim();
+        if (mime === "image/jpg") mime = "image/jpeg";
+        if (!allowedMimes.has(mime)) {
+          res.status(400).json({
+            error: "Formato de hoja no soportado. Usá foto (JPG, PNG, WEBP) o PDF.",
+          });
+          return;
+        }
+        const cleanData = p.imageBase64.replace(/^data:[^;]+;base64,/, "").trim();
+        if (!cleanData) continue;
+        if (cleanData.length > 16 * 1024 * 1024) {
+          res.status(413).json({
+            error: "Una de las páginas supera el tamaño máximo permitido (12 MB).",
+          });
+          return;
+        }
+        totalBase64Bytes += cleanData.length;
+        if (totalBase64Bytes > 32 * 1024 * 1024) {
+          res.status(413).json({
+            error: "El comprobante completo supera el tamaño máximo permitido (24 MB).",
+          });
+          return;
+        }
+        normalizedPages.push({ data: cleanData, mimeType: mime });
+      }
+
+      if (normalizedPages.length === 0) {
+        res.status(400).json({
+          error: "No se recibieron imágenes o páginas válidas del comprobante.",
+        });
+        return;
+      }
+
+      const parseInvoiceNumber = (val: unknown): number | null => {
+        if (typeof val === "number") {
+          return Number.isFinite(val) && val >= 0 ? Math.round(val * 100) / 100 : null;
+        }
+        const str = String(val ?? "")
+          .replace(/ars|\$/gi, "")
+          .replace(/\s+/g, "")
+          .replace(/[()]/g, "")
+          .trim();
+        if (!str) return null;
+        let normalized = str;
+        if (/^-?\d{1,3}(\.\d{3})+(,\d{1,2})?$/.test(str)) {
+          normalized = str.replace(/\./g, "").replace(",", ".");
+        } else if (/^-?\d{1,3}(,\d{3})+(\.\d{1,2})?$/.test(str)) {
+          normalized = str.replace(/,/g, "");
+        } else if (str.includes(",") && !str.includes(".")) {
+          normalized = str.replace(",", ".");
+        }
+        const num = Number(normalized);
+        if (!Number.isFinite(num)) return null;
+        const abs = Math.abs(num);
+        return Math.round(abs * 100) / 100;
+      };
+
+      const normalizeCuit = (raw: string): string => {
+        const digits = raw.replace(/\D/g, "");
+        if (digits.length === 11) {
+          return `${digits.slice(0, 2)}-${digits.slice(2, 10)}-${digits.slice(10)}`;
+        }
+        return raw.trim().slice(0, 24);
+      };
+
+      const normalizeIsoDate = (raw: string): string => {
+        const clean = raw.trim();
+        if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) return clean;
+        const dmy = clean.match(/^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})$/);
+        if (dmy) {
+          const dd = dmy[1].padStart(2, "0");
+          const mm = dmy[2].padStart(2, "0");
+          const yyyy = dmy[3].length === 2 ? `20${dmy[3]}` : dmy[3];
+          return `${yyyy}-${mm}-${dd}`;
+        }
+        const now = new Date();
+        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+      };
+
+      const normalizeReceiptType = (
+        rawType: string
+      ):
+        | "Factura A"
+        | "Factura B"
+        | "Factura C"
+        | "Remito"
+        | "Ticket"
+        | "Nota de Credito"
+        | "Presupuesto"
+        | "Otro" => {
+        const t = rawType
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .toLowerCase()
+          .trim();
+        if (/\bnota\s*de\s*credito\b|\bnc\b/.test(t)) return "Nota de Credito";
+        if (/\bfactura\s*a\b|\btipo\s*a\b|\bfc\s*a\b|\bcod\.?\s*0*1\b/.test(t)) return "Factura A";
+        if (/\bfactura\s*b\b|\btipo\s*b\b|\bfc\s*b\b|\bcod\.?\s*0*6\b/.test(t)) return "Factura B";
+        if (/\bfactura\s*c\b|\btipo\s*c\b|\bfc\s*c\b|\bcod\.?\s*0*11\b/.test(t)) return "Factura C";
+        if (/\bremito\b|\brm\b|\brto\b/.test(t)) return "Remito";
+        if (/\bticket\b|\btk\b/.test(t)) return "Ticket";
+        if (/\bpresupuesto\b|\bcotizacion\b/.test(t)) return "Presupuesto";
+        if (/\bfactura\b/.test(t)) return "Factura A";
+        return "Otro";
+      };
+
+      const inferPaymentTerm = (
+        rawTerm: string,
+        termDaysVal: number,
+        purchaseDateIso: string,
+        dueDateIso: string
+      ): {
+        paymentTerm: "immediate" | "7d" | "15d" | "30d" | "60d" | "90d" | "custom";
+        termDays: number;
+        dueDate: string;
+      } => {
+        let days = Number.isFinite(termDaysVal) && termDaysVal >= 0 ? Math.round(termDaysVal) : -1;
+        if (days < 0 && /^\d{4}-\d{2}-\d{2}$/.test(purchaseDateIso) && /^\d{4}-\d{2}-\d{2}$/.test(dueDateIso)) {
+          const t1 = new Date(`${purchaseDateIso}T00:00:00Z`).getTime();
+          const t2 = new Date(`${dueDateIso}T00:00:00Z`).getTime();
+          if (Number.isFinite(t1) && Number.isFinite(t2) && t2 >= t1) {
+            days = Math.round((t2 - t1) / 86_400_000);
+          }
+        }
+        const termLower = rawTerm.toLowerCase();
+        if (days < 0) {
+          if (/contado|efectivo|inmediat/.test(termLower)) days = 0;
+          else if (/7\s*d/.test(termLower)) days = 7;
+          else if (/15\s*d/.test(termLower)) days = 15;
+          else if (/30\s*d|cta\.?\s*cte|cuenta\s*corriente/.test(termLower)) days = 30;
+          else if (/60\s*d/.test(termLower)) days = 60;
+          else if (/90\s*d/.test(termLower)) days = 90;
+          else days = 0;
+        }
+        const presetMap: Record<number, "immediate" | "7d" | "15d" | "30d" | "60d" | "90d"> = {
+          0: "immediate",
+          7: "7d",
+          15: "15d",
+          30: "30d",
+          60: "60d",
+          90: "90d",
+        };
+        const paymentTerm = presetMap[days] ?? "custom";
+        let resolvedDue = dueDateIso;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(resolvedDue)) {
+          const [y, m, d] = purchaseDateIso.split("-").map(Number);
+          const dt = new Date(y, (m || 1) - 1, d || 1);
+          dt.setDate(dt.getDate() + Math.max(0, days));
+          resolvedDue = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+        }
+        return { paymentTerm, termDays: days, dueDate: resolvedDue };
+      };
+
+      const safeFileLabel = typeof fileName === "string" ? fileName.trim().slice(0, 120) : "";
+      const safeTextHint = typeof textHint === "string" ? textHint.trim().slice(0, 12000) : "";
+
+      const promptText = `Analizá integralmente esta factura, remito o boleta de compra de proveedor argentino${
+        safeFileLabel ? ` ("${safeFileLabel}")` : ""
+      } (${normalizedPages.length} página/s).
+Extraé TODOS los datos fiscales del proveedor, cabecera del comprobante, cada renglón de mercadería y cada impuesto o percepción.
+
+REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
+1. PROVEEDOR (Emisor arriba a la izquierda — NUNCA confundir con el comprador/cliente receptor):
+   - Extraé razón social o nombre comercial ("supplier.name"), CUIT de 11 dígitos ("supplier.cuit"), teléfono, domicilio y email del EMISOR de la factura.
+2. CABECERA DEL COMPROBANTE:
+   - "receiptType": "Factura A", "Factura B", "Factura C", "Remito", "Ticket", "Nota de Credito", "Presupuesto" u "Otro" (AFIP Cód. 01 -> Factura A, Cód. 06 -> Factura B, Cód. 11 -> Factura C).
+   - "receiptNumber": punto de venta + número completo, ej "0003-00045821".
+   - "purchaseDate": fecha de emisión en formato YYYY-MM-DD.
+   - "paymentCondition": texto tal cual figura (ej: "Cuenta Corriente 30 días", "Contado", "15 días").
+   - "termDays": días de plazo (0 si Contado).
+   - "dueDate": fecha de vencimiento de pago YYYY-MM-DD si figura.
+3. RENGLONES DE PRODUCTOS ("items"):
+   - Leé TODAS las líneas de productos de todas las páginas. Ignorá líneas puramente informativas o subtotales.
+   - Números argentinos: punto de miles y coma decimal (ej "$ 27.307,50" -> 27307.5).
+   - "rawDescription": descripción exacta impresa en la factura.
+   - "nombre": nombre comercial limpio del producto sin códigos ni "x6" redundantes (ej: "Catena Zapata Malbec", "Cerveza Patagonia Amber Lager").
+   - "bodega": bodega, marca o fabricante.
+   - "varietal": cepa, estilo o variedad (ej: "Malbec", "Extra Brut", "IPA", "London Dry").
+   - "tipo": categoría exacta entre "Tinto"|"Blanco"|"Rosado"|"Espumante"|"Dulce"|"Vermut"|"Aperitivo"|"Cerveza"|"Whisky"|"Gin"|"Vodka"|"Ron"|"Tequila"|"Cognac"|"Licor"|"Destilado"|"Gaseosas"|"Aguas"|"Snacks"|"Quesos"|"Salames"|"Galletitas"|"Alfajores"|"Chocolates"|"Conservas"|"Hielo"|"Congelados"|"Otro".
+   - "volumen": normalizado ("750 ml", "473 ml", "1000 ml", "500 g", etc.).
+   - "codigoBarra": SOLO si figura EAN/UPC real de 8 a 14 dígitos.
+   - "codigoProveedor": código interno/SKU del proveedor (si es corto < 8 dígitos o alfanumérico).
+   - BULTO / CAJA vs UNIDAD:
+     * Si la línea indica cajas/bultos (ej "2 Cj", "2 x 6", "Caja 6x750", "Bulto 12 u."): poné "entryMode": "box", "quantity": cantidad de cajas, y "unitsPerBox": unidades por caja (ej 6 o 12).
+     * Si se factura por unidad suelta / botellas individuales (ej "12 un.", "6 bot."): poné "entryMode": "unit", "quantity": cantidad de unidades, "unitsPerBox": 1 (o unidades habituales de su caja si se deduce).
+     * "priceInputMode": "box" si el precio unitario impreso en la columna corresponde a la CAJA/BULTO, o "unit" si corresponde a cada UNIDAD/BOTELLA.
+     * "unitPrice": precio unitario del renglón ANTES de descuento si hay columna % Bonif/Dto aparte, o el precio unitario neto efectivo (en la moneda/base de "priceInputMode").
+     * "discountPercent": porcentaje de bonificación/descuento de línea (ej 10 si dice "10%"), sino null.
+     * "lineSubtotalNet": importe total neto del renglón ya con descuento aplicado.
+     * "priceIncludesTax": false en Factura A (precios netos sin IVA) o true en Factura B / Factura C / Ticket final.
+4. IMPUESTOS, PERCEPCIONES Y CARGOS ("taxes"):
+   - Extraé cada concepto fiscal al pie (ej: "IVA 21%", "IVA 10.5%", "IVA 27%", "Percepción IVA", "Percepción IIBB", "Impuestos Internos", "Percepción Ganancias", "Tasa Municipal", "Flete").
+   - Para cada uno indicá: "label", "kind" ("percent" o "fixed"), "rateOrAmount" (porcentaje si kind="percent" como 21 o 10.5 o 3.5; o el importe $ si no figura alícuota y es fijo), y "amount" (importe total en $ exacto impreso en la factura).
+5. TOTALES DE CONTROL ("summary"):
+   - "netSubtotal": Subtotal Neto Gravado / No Gravado de la factura.
+   - "discountTotal": Descuento global si figura (sino 0).
+   - "taxTotal": Suma de impuestos/percepciones impresos.
+   - "printedTotal": Importe TOTAL FINAL impreso en el pie del comprobante.${
+     safeTextHint
+       ? `\n\nTEXTO EXTRAÍDO DEL PDF COMO APOYO EXACTO PARA NÚMEROS, CUIT Y CÓDIGOS:\n${safeTextHint}`
+       : ""
+   }`;
+
+      const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [
+        ...normalizedPages.map((p) => ({
+          inlineData: {
+            mimeType: p.mimeType,
+            data: p.data,
+          },
+        })),
+        { text: promptText },
+      ];
+
+      const responseSchema = {
+        type: Type.OBJECT,
+        properties: {
+          supplier: {
+            type: Type.OBJECT,
+            properties: {
+              name: { type: Type.STRING },
+              cuit: { type: Type.STRING },
+              phone: { type: Type.STRING },
+              address: { type: Type.STRING },
+              email: { type: Type.STRING },
+            },
+            required: ["name"],
+          },
+          receipt: {
+            type: Type.OBJECT,
+            properties: {
+              receiptType: { type: Type.STRING },
+              receiptNumber: { type: Type.STRING },
+              purchaseDate: { type: Type.STRING },
+              paymentCondition: { type: Type.STRING },
+              termDays: { type: Type.INTEGER, nullable: true },
+              dueDate: { type: Type.STRING },
+              notes: { type: Type.STRING },
+            },
+            required: ["receiptType"],
+          },
+          items: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                rawDescription: { type: Type.STRING },
+                nombre: { type: Type.STRING },
+                bodega: { type: Type.STRING },
+                varietal: { type: Type.STRING },
+                tipo: { type: Type.STRING },
+                volumen: { type: Type.STRING },
+                codigoBarra: { type: Type.STRING },
+                codigoProveedor: { type: Type.STRING },
+                entryMode: { type: Type.STRING },
+                quantity: { type: Type.NUMBER },
+                unitsPerBox: { type: Type.INTEGER },
+                priceInputMode: { type: Type.STRING },
+                unitPrice: { type: Type.NUMBER },
+                discountPercent: { type: Type.NUMBER, nullable: true },
+                lineSubtotalNet: { type: Type.NUMBER },
+                priceIncludesTax: { type: Type.BOOLEAN },
+              },
+              required: ["nombre", "quantity"],
+            },
+          },
+          taxes: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                label: { type: Type.STRING },
+                kind: { type: Type.STRING },
+                rateOrAmount: { type: Type.NUMBER },
+                amount: { type: Type.NUMBER },
+              },
+              required: ["label", "amount"],
+            },
+          },
+          summary: {
+            type: Type.OBJECT,
+            properties: {
+              netSubtotal: { type: Type.NUMBER },
+              discountTotal: { type: Type.NUMBER },
+              taxTotal: { type: Type.NUMBER },
+              printedTotal: { type: Type.NUMBER },
+            },
+            required: ["printedTotal"],
+          },
+          warnings: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+        },
+        required: ["supplier", "receipt", "items", "taxes", "summary"],
+      };
+
+      const ai = getAiClient();
+      const candidateModels = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"] as const;
+      let responseText = "";
+      let lastErr: unknown = null;
+
+      for (const model of candidateModels) {
+        const isHydrogen = model === "gemini-4-hydrogen";
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: { parts },
+            config: {
+              systemInstruction:
+                "Sos un auditor contable y extractor experto de facturas y remitos argentinos (AFIP Factura A/B/C, Remitos, Notas de Crédito). Extraé todos los ítems, cajas/unidades, bonificaciones, IVA, percepciones IIBB/IVA, impuestos internos y totales en JSON estricto sin inventar datos.",
+              responseMimeType: "application/json",
+              responseSchema,
+              mediaResolution: isHydrogen
+                ? MediaResolution.MEDIA_RESOLUTION_HIGH
+                : MediaResolution.MEDIA_RESOLUTION_MEDIUM,
+              abortSignal: AbortSignal.timeout(55000),
+              thinkingConfig: {
+                thinkingLevel: isHydrogen ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+              },
+            },
+          });
+          responseText = (response.text ?? "{}").trim();
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          const info = isQuotaOrModelError(err);
+          if (!info.isQuota && !info.isModelNotFound && !info.isTransient) {
+            throw err;
+          }
+        }
+      }
+
+      if (lastErr) {
+        const info = isQuotaOrModelError(lastErr);
+        if (info.isQuota) {
+          res.status(429).json({
+            error:
+              "Se alcanzó momentáneamente el límite de lecturas con Gemini. Intentá nuevamente en unos minutos.",
+          });
+          return;
+        }
+        throw lastErr;
+      }
+
+      const cleanedJson = responseText
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/i, "")
+        .trim();
+      const rawParsed = JSON.parse(cleanedJson || "{}") as Record<string, unknown>;
+
+      const rawSup = (rawParsed.supplier || {}) as Record<string, unknown>;
+      const rawRec = (rawParsed.receipt || {}) as Record<string, unknown>;
+      const rawItems = Array.isArray(rawParsed.items)
+        ? (rawParsed.items as Array<Record<string, unknown>>)
+        : [];
+      const rawTaxes = Array.isArray(rawParsed.taxes)
+        ? (rawParsed.taxes as Array<Record<string, unknown>>)
+        : [];
+      const rawSummary = (rawParsed.summary || {}) as Record<string, unknown>;
+      const warnings: string[] = Array.isArray(rawParsed.warnings)
+        ? rawParsed.warnings.map((w) => String(w || "").trim()).filter(Boolean).slice(0, 6)
+        : [];
+
+      const receiptType = normalizeReceiptType(String(rawRec.receiptType || "Factura A"));
+      const purchaseDate = normalizeIsoDate(String(rawRec.purchaseDate || ""));
+      const termInfo = inferPaymentTerm(
+        String(rawRec.paymentCondition || ""),
+        Number(rawRec.termDays),
+        purchaseDate,
+        normalizeIsoDate(String(rawRec.dueDate || ""))
+      );
+
+      const defaultIncludesTax =
+        receiptType === "Factura B" ||
+        receiptType === "Factura C" ||
+        receiptType === "Ticket";
+
+      const items = rawItems
+        .map((it) => {
+          const rawDesc = String(it.rawDescription || it.nombre || "").trim();
+          const nombre = String(it.nombre || rawDesc || "").trim();
+          if (!nombre) return null;
+          const bodega = String(it.bodega || "").trim();
+          const varietal = String(it.varietal || "").trim();
+          const tipo = normalizeBeverageCategory(
+            String(it.tipo || ""),
+            `${nombre} ${bodega} ${varietal} ${rawDesc}`
+          );
+          let volumen = String(it.volumen || "").trim();
+          volumen = volumen.replace(/\b(\d)\.(\d{3})\s*(ml|cc|g|gr)\b/gi, "$1$2 $3");
+          if (!volumen) {
+            volumen = ["Tinto", "Blanco", "Rosado", "Espumante", "Dulce", "Vermut"].includes(tipo)
+              ? "750 ml"
+              : "Unidad";
+          }
+
+          const bcDigits = String(it.codigoBarra || "").replace(/\D/g, "");
+          const codigoBarra = bcDigits.length >= 8 && bcDigits.length <= 14 ? bcDigits : "";
+          const codigoProveedor = String(it.codigoProveedor || "").trim().slice(0, 32);
+
+          const rawEntryMode = String(it.entryMode || "").toLowerCase().trim();
+          let unitsPerBox = Math.max(1, Math.min(200, Math.round(Number(it.unitsPerBox) || 1)));
+          const packHint = `${rawDesc} ${volumen}`.match(
+            /\b(?:caja\s*(?:x\s*)?(\d{1,2})|bulto\s*(?:x\s*)?(\d{1,2})|(\d{1,2})\s*[x*×]\s*\d{2,4}\s*(?:ml|cc|g|gr))\b/i
+          );
+          if (unitsPerBox === 1 && packHint) {
+            const detected = Number(packHint[1] || packHint[2] || packHint[3]);
+            if (Number.isFinite(detected) && detected >= 2 && detected <= 100) {
+              unitsPerBox = detected;
+            }
+          }
+
+          const entryMode: "box" | "unit" =
+            rawEntryMode === "box" || (rawEntryMode !== "unit" && unitsPerBox > 1)
+              ? "box"
+              : "unit";
+          const quantity = Math.max(1, Math.round(parseInvoiceNumber(it.quantity) || 1));
+
+          const rawPriceMode = String(it.priceInputMode || "").toLowerCase().trim();
+          const priceInputMode: "box" | "unit" =
+            entryMode === "box" && rawPriceMode === "box" ? "box" : "unit";
+
+          const rawUnitPrice = parseInvoiceNumber(it.unitPrice) ?? 0;
+          const rawLineSubtotal = parseInvoiceNumber(it.lineSubtotalNet) ?? 0;
+          const rawDiscount = parseInvoiceNumber(it.discountPercent);
+          const discountPercent =
+            rawDiscount !== null && rawDiscount > 0 && rawDiscount < 100 ? rawDiscount : null;
+
+          // Compute effective post-discount price matching quantity and priceInputMode
+          const denominator = entryMode === "box" && priceInputMode === "unit"
+            ? quantity * unitsPerBox
+            : quantity;
+          let effectivePrice = rawUnitPrice;
+          if (discountPercent !== null && rawUnitPrice > 0) {
+            const discounted = Math.round(rawUnitPrice * (1 - discountPercent / 100) * 100) / 100;
+            if (rawLineSubtotal > 0 && denominator > 0) {
+              const fromSubtotal = Math.round((rawLineSubtotal / denominator) * 100) / 100;
+              effectivePrice =
+                Math.abs(fromSubtotal - discounted) <= Math.max(2, discounted * 0.03)
+                  ? fromSubtotal
+                  : discounted;
+            } else {
+              effectivePrice = discounted;
+            }
+          } else if (effectivePrice <= 0 && rawLineSubtotal > 0 && denominator > 0) {
+            effectivePrice = Math.round((rawLineSubtotal / denominator) * 100) / 100;
+          }
+
+          const priceIncludesTax =
+            typeof it.priceIncludesTax === "boolean"
+              ? it.priceIncludesTax
+              : defaultIncludesTax;
+
+          const computedSubtotal =
+            rawLineSubtotal > 0
+              ? rawLineSubtotal
+              : Math.round(effectivePrice * denominator * 100) / 100;
+
+          return {
+            rawDescription: rawDesc.slice(0, 220),
+            nombre: nombre.slice(0, 180),
+            bodega: bodega.slice(0, 120),
+            varietal: varietal.slice(0, 100),
+            tipo,
+            volumen: volumen.slice(0, 40),
+            codigoBarra,
+            codigoProveedor,
+            entryMode,
+            quantity,
+            unitsPerBox: entryMode === "box" ? unitsPerBox : 1,
+            priceInputMode,
+            unitPrice: Math.round(effectivePrice * 100) / 100,
+            discountPercent,
+            priceIncludesTax,
+            lineSubtotalNet: Math.round(computedSubtotal * 100) / 100,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+      const itemsNetSum = Math.round(
+        items.reduce((acc, it) => acc + it.lineSubtotalNet, 0) * 100
+      ) / 100;
+      const summaryNet = parseInvoiceNumber(rawSummary.netSubtotal) ?? itemsNetSum;
+      const discountTotal = parseInvoiceNumber(rawSummary.discountTotal) ?? 0;
+
+      const mapTaxPresetId = (label: string): string | undefined => {
+        const l = label
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .toLowerCase();
+        if (/perc.*iva|percepcion\s*iva|rg\s*2408/.test(l)) return "perc_iva";
+        if (/iibb|ingresos\s*brutos|arba|agip|sircreb/.test(l)) return "perc_iibb";
+        if (/interno/.test(l)) return "imp_internos";
+        if (/ganancia/.test(l)) return "perc_ganancias";
+        if (/municip|tasa/.test(l)) return "perc_municipal";
+        if (/flete|envio|acarreo|seguro/.test(l)) return "flete_otros";
+        if (/10[.,]5/.test(l) && /iva/.test(l)) return "iva_105";
+        if (/27/.test(l) && /iva/.test(l)) return "iva_27";
+        if (/21/.test(l) && /iva/.test(l)) return "iva_21";
+        if (/\biva\b/.test(l)) return "iva_21";
+        return undefined;
+      };
+
+      const taxes = rawTaxes
+        .map((tx) => {
+          const label = String(tx.label || "").trim().slice(0, 80);
+          if (!label) return null;
+          const amount = parseInvoiceNumber(tx.amount) ?? 0;
+          const rawRate = parseInvoiceNumber(tx.rateOrAmount) ?? 0;
+          const rawKind = String(tx.kind || "").toLowerCase().trim() === "fixed" ? "fixed" : "percent";
+          const presetId = mapTaxPresetId(label);
+          if (amount <= 0 && rawRate <= 0) return null;
+
+          // If percent rate reproduces amount closely on summaryNet, keep percent mode;
+          // otherwise use exact fixed dollar amount so the invoice total reconciles cleanly.
+          let kind: "percent" | "fixed" = rawKind;
+          let rateOrAmount = rawRate;
+          if (kind === "percent" && rawRate > 0 && amount > 0 && summaryNet > 0) {
+            const expectedFromRate = (summaryNet * rawRate) / 100;
+            if (Math.abs(expectedFromRate - amount) > Math.max(8, amount * 0.03)) {
+              kind = "fixed";
+              rateOrAmount = amount;
+            }
+          } else if (kind === "percent" && rawRate <= 0 && amount > 0) {
+            kind = "fixed";
+            rateOrAmount = amount;
+          } else if (kind === "fixed" && rateOrAmount <= 0 && amount > 0) {
+            rateOrAmount = amount;
+          }
+
+          return {
+            ...(presetId ? { presetId } : {}),
+            label,
+            kind,
+            rateOrAmount: Math.round(rateOrAmount * 100) / 100,
+            amount: Math.round(amount * 100) / 100,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+      const taxSum = Math.round(taxes.reduce((acc, t) => acc + t.amount, 0) * 100) / 100;
+      const summaryTax = parseInvoiceNumber(rawSummary.taxTotal) ?? taxSum;
+      const printedTotal =
+        parseInvoiceNumber(rawSummary.printedTotal) ??
+        Math.round((summaryNet + summaryTax) * 100) / 100;
+
+      if (items.length === 0) {
+        warnings.push("No se detectaron renglones de productos claros; podés revisarlos o tomar otra foto con mejor luz.");
+      }
+
+      res.json({
+        supplier: {
+          name: String(rawSup.name || "").trim().slice(0, 140),
+          cuit: normalizeCuit(String(rawSup.cuit || "")),
+          phone: String(rawSup.phone || "").trim().slice(0, 40),
+          address: String(rawSup.address || "").trim().slice(0, 180),
+          email: String(rawSup.email || "").trim().slice(0, 120),
+        },
+        receipt: {
+          receiptType,
+          receiptNumber: String(rawRec.receiptNumber || "").trim().slice(0, 50),
+          purchaseDate,
+          paymentTerm: termInfo.paymentTerm,
+          termDays: termInfo.termDays,
+          dueDate: termInfo.dueDate,
+          notes: String(rawRec.notes || "").trim().slice(0, 300),
+        },
+        items,
+        taxes,
+        summary: {
+          netSubtotal: summaryNet,
+          discountTotal,
+          taxTotal: summaryTax,
+          printedTotal,
+        },
+        warnings,
+      });
+    } catch (error: unknown) {
+      console.error("Invoice scan error:", error);
+      const info = isQuotaOrModelError(error);
+      if (info.isQuota) {
+        res.status(429).json({
+          error:
+            "Se alcanzó momentáneamente el límite de lecturas con Gemini. Intentá nuevamente en unos minutos.",
+        });
+        return;
+      }
+      if (info.isTransient) {
+        res.status(503).json({
+          error:
+            "El servicio de lectura está momentáneamente ocupado. Intentá nuevamente en unos segundos.",
+        });
+        return;
+      }
+      const message =
+        error instanceof Error
+          ? error.message
+          : "No se pudo analizar el comprobante de compra.";
       res.status(500).json({ error: message });
     }
   });
@@ -2769,25 +3752,25 @@ Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volum
         return;
       }
 
-      const isSpirit =
-        NON_WINE_CATEGORY_SET.has(tipo) ||
-        SPIRIT_BEVERAGE_REGEX.test(`${rawQuery} ${varietal} ${nombre}`) ||
-        BEER_CONFLICT_REGEX.test(`${rawQuery} ${varietal} ${nombre}`);
+      const searchMode = resolveImageSearchMode(
+        tipo,
+        `${rawQuery} ${varietal} ${nombre}`
+      );
 
       const needsWineTerm =
-        !isSpirit &&
+        searchMode === "wine" &&
         !/\b(vino|wine|champagne|espumante|malbec|cabernet|chardonnay|torrontes|pinot|syrah|merlot|blend|bonarda|sauvignon)\b/i.test(
           rawQuery
         );
       const needsBottleTerm =
-        isSpirit && !/\b(botella|bottle)\b/i.test(rawQuery);
+        searchMode === "spirit" && !/\b(botella|bottle)\b/i.test(rawQuery);
       const primaryQuery = needsWineTerm
         ? `${rawQuery} vino`
         : needsBottleTerm
           ? `${rawQuery} botella`
           : rawQuery;
 
-      const cacheKey = normalizeAsciiLower(`${primaryQuery}|${tipo}|${Boolean(fast)}`);
+      const cacheKey = normalizeAsciiLower(`${primaryQuery}|${tipo}|${searchMode}|${Boolean(fast)}`);
       const cached = imageResponseCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
         res.json(cached.payload);
@@ -2830,12 +3813,14 @@ Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volum
 
     try {
       await assertSafePublicUrl(rawUrl);
+      const parsedTarget = new URL(rawUrl);
 
       const imgRes = await safePublicFetch(rawUrl, {
         headers: {
           "User-Agent":
-            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
           Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+          Referer: `${parsedTarget.origin}/`,
         },
         signal: AbortSignal.timeout(6500),
       });
@@ -2845,13 +3830,20 @@ Campos por ítem: nombre (claro, sin precio ni peso redundante si ya va en volum
         return;
       }
 
-      const contentType = (imgRes.headers.get("content-type") || "image/jpeg").toLowerCase();
+      let contentType = (imgRes.headers.get("content-type") || "image/jpeg").toLowerCase();
+      const buffer = await readResponseBufferWithLimit(imgRes, 5 * 1024 * 1024);
+
+      if (contentType.includes("octet-stream") || !contentType.includes("/")) {
+        if (buffer[0] === 0xff && buffer[1] === 0xd8) contentType = "image/jpeg";
+        else if (buffer[0] === 0x89 && buffer[1] === 0x50) contentType = "image/png";
+        else if (buffer.slice(0, 4).toString("ascii") === "RIFF") contentType = "image/webp";
+      }
+
       if (!contentType.startsWith("image/") || contentType.includes("svg")) {
         res.status(400).json({ error: "El recurso no es una imagen raster válida." });
         return;
       }
 
-      const buffer = await readResponseBufferWithLimit(imgRes, 5 * 1024 * 1024);
       const base64 = buffer.toString("base64");
       const dataUrl = `data:${contentType.split(";")[0]};base64,${base64}`;
       res.json({ dataUrl });

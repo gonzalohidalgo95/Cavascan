@@ -61,6 +61,7 @@ import {
   getWineVariantImage,
 } from "../types/wine";
 import {
+  detectBrowserHardwareCapabilities,
   findAndOpenAuthorizedSerialPrinter,
   findWineByBarcode,
   isNativeBarcodeDetectorSupported,
@@ -68,6 +69,7 @@ import {
   normalizeBarcode,
   playPosBeep,
   requestAndOpenSerialDevice,
+  setupSerialHotplugListener,
   type SerialPortLike,
 } from "../lib/barcodeUtils";
 import {
@@ -88,10 +90,14 @@ import {
   type PromoStockEntry,
 } from "../lib/promotionsEngine";
 import {
+  buildAfipFiscalTicketPayload,
   formatTicketNumber,
   loadLocalPosPrinterPrefs,
   printEscPosReceiptToSerial,
+  printReceiptToNetworkEndpoint,
   saveLocalPosPrinterPrefs,
+  sendAfipFiscalTicket,
+  sendAfipFiscalZClosure,
   type PosPrinterPrefs,
 } from "../lib/posPrinter";
 import {
@@ -107,6 +113,12 @@ import { formatARS, getDisplayImage, matchesWineSearch, normalizeSearchText } fr
 import BarcodeCameraModal from "./BarcodeCameraModal";
 import PosHardwareModal, { type PosHardwareTab } from "./PosHardwareModal";
 import ThermalReceiptPreview from "./ThermalReceiptPreview";
+import CashShiftModal from "./CashShiftModal";
+import type { CashShift } from "../types/cashShift";
+import {
+  calculateShiftLiveMetrics,
+  loadActiveShift,
+} from "../lib/cashShiftStore";
 
 interface PosCartLine {
   key: string;
@@ -141,10 +153,24 @@ interface HeldPosOrder {
 
 const HELD_ORDERS_STORAGE_KEY = "cavascan_pos_held_orders_v1";
 
+export const QR_SUB_METHODS: Array<{
+  key: PosSinglePaymentMethod;
+  label: string;
+  shortLabel: string;
+}> = [
+  { key: "QR Mercado Pago", label: "Mercado Pago", shortLabel: "Mercado Pago" },
+  { key: "QR Cuenta DNI", label: "Cuenta DNI", shortLabel: "Cuenta DNI" },
+  { key: "QR MODO", label: "MODO", shortLabel: "MODO" },
+  { key: "QR Otros", label: "Otros QR", shortLabel: "Otros" },
+];
+
 const SINGLE_PAYMENT_METHODS: PosSinglePaymentMethod[] = [
   "Efectivo",
   "Transferencia",
-  "QR",
+  "QR Mercado Pago",
+  "QR Cuenta DNI",
+  "QR MODO",
+  "QR Otros",
   "Posnet Debito",
   "Posnet Credito",
   "Cuenta Corriente",
@@ -171,13 +197,17 @@ function saveHeldOrders(orders: HeldPosOrder[]): void {
   }
 }
 
-function getPaymentIcon(method: PosPaymentMethod) {
+function getPaymentIcon(method: PosPaymentMethod | "QR") {
   switch (method) {
     case "Efectivo":
       return <Banknote className="w-4 h-4" />;
     case "Transferencia":
       return <Smartphone className="w-4 h-4" />;
     case "QR":
+    case "QR Mercado Pago":
+    case "QR Cuenta DNI":
+    case "QR MODO":
+    case "QR Otros":
       return <QrCode className="w-4 h-4" />;
     case "Posnet Debito":
     case "Posnet Credito":
@@ -226,6 +256,8 @@ interface PosViewProps {
     posSaleId: string,
     stockAlreadyDeducted: boolean
   ) => Promise<void>;
+  tenantUid?: string;
+  operatorName?: string;
 }
 
 export default function PosView({
@@ -243,7 +275,26 @@ export default function PosView({
   pendingWebOrder = null,
   onClearPendingWebOrder,
   onWebOrderBilled,
+  tenantUid = "default",
+  operatorName = "Cajero",
 }: PosViewProps) {
+  // Cash Shift (Arqueo y control de caja - 100% Opcional)
+  const [showCashShiftModal, setShowCashShiftModal] = useState(false);
+  const [activeCashShift, setActiveCashShift] = useState<CashShift | null>(() =>
+    loadActiveShift(tenantUid)
+  );
+
+  // Sync activeCashShift if tenant changes
+  useEffect(() => {
+    setActiveCashShift(loadActiveShift(tenantUid));
+  }, [tenantUid]);
+
+  const activeCashShiftLiveExpected = useMemo(() => {
+    if (!activeCashShift) return 0;
+    const metrics = calculateShiftLiveMetrics(activeCashShift, sales);
+    return metrics.expectedCash;
+  }, [activeCashShift, sales]);
+
   // Catalog filters, price tier & best-selling sort
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<"Todos" | "Combos" | WineCategory>("Todos");
@@ -358,31 +409,69 @@ export default function PosView({
     []
   );
 
-  // Silent auto-reconnect of previously paired Web Serial ESC/POS printer on POS mount
+  // Reconnect helper for paired Web Serial ESC/POS printer
+  const reconnectSerialPrinter = useCallback(
+    async (silent = true): Promise<SerialPortLike | null> => {
+      if (!isWebSerialSupported()) return null;
+      const saved = loadLocalPosPrinterPrefs();
+      if (!saved.autoReconnectUsb) return null;
+      try {
+        const port = await findAndOpenAuthorizedSerialPrinter(
+          saved.baudRate,
+          saved.usbVendorId,
+          saved.usbProductId
+        );
+        if (port) {
+          const info = port.getInfo?.();
+          const label =
+            info?.usbVendorId !== undefined
+              ? `USB VID:${info.usbVendorId.toString(16).toUpperCase()} (${saved.baudRate} bps)`
+              : `Puerto Serie (${saved.baudRate} bps)`;
+          setSerialPrinterPort(port);
+          setSerialPrinterLabel(label);
+          if (!silent) {
+            showTimedNotice("ok", `Impresora USB reconectada: ${label}`);
+          }
+          return port;
+        }
+      } catch (err) {
+        if (!silent) {
+          showTimedNotice(
+            "warn",
+            `No se pudo reconectar la impresora USB (${err instanceof Error ? err.message : "error"}).`
+          );
+        }
+      }
+      return null;
+    },
+    [showTimedNotice]
+  );
+
+  // Silent auto-reconnect on mount and USB hotplug listener
   useEffect(() => {
-    if (!isWebSerialSupported()) return;
     let active = true;
-    const saved = loadLocalPosPrinterPrefs();
-    void findAndOpenAuthorizedSerialPrinter(
-      saved.baudRate,
-      saved.usbVendorId,
-      saved.usbProductId
-    )
-      .then((port) => {
-        if (!active || !port) return;
-        const info = port.getInfo?.();
-        const label =
-          info?.usbVendorId !== undefined
-            ? `USB VID:${info.usbVendorId.toString(16).toUpperCase()} (${saved.baudRate} bps)`
-            : `Puerto Serie (${saved.baudRate} bps)`;
-        setSerialPrinterPort(port);
-        setSerialPrinterLabel(label);
-      })
-      .catch(() => undefined);
+    void reconnectSerialPrinter(true);
+
+    const cleanupHotplug = setupSerialHotplugListener({
+      onConnect: () => {
+        if (!active) return;
+        void reconnectSerialPrinter(false);
+      },
+      onDisconnect: () => {
+        if (!active) return;
+        setSerialPrinterPort(null);
+        showTimedNotice(
+          "warn",
+          "Impresora USB desconectada. Se reconectará automáticamente al volver a enchufarla."
+        );
+      },
+    });
+
     return () => {
       active = false;
+      cleanupHotplug();
     };
-  }, []);
+  }, [reconnectSerialPrinter, showTimedNotice]);
 
   // Pre-render receipt PNG & PDF blobs when postSaleReceipt is open so WhatsApp/download is instant
   useEffect(() => {
@@ -1578,32 +1667,64 @@ export default function PosView({
     saveHeldOrders(next);
   };
 
-  // Print receipt helper (auto-reconnects paired Web Serial ESC/POS printer if available, else system configured printer)
+  // Print receipt helper (auto-reconnects paired Web Serial ESC/POS printer, network printer or AFIP bridge)
   const handlePrintSaleReceipt = useCallback(
     async (sale: PosSale, overrideTemplate?: PosTicketTemplate) => {
       const tpl = overrideTemplate ?? ticketTemplate;
-      let activePort = serialPrinterPort;
 
-      if (!activePort && isWebSerialSupported()) {
+      // 1. If AFIP Fiscal Bridge is configured
+      if (
+        printerPrefs.fiscalMode === "afip_fiscal_bridge" &&
+        printerPrefs.fiscalBridgeUrl.trim()
+      ) {
         try {
-          const port = await findAndOpenAuthorizedSerialPrinter(
-            printerPrefs.baudRate,
-            printerPrefs.usbVendorId,
-            printerPrefs.usbProductId
+          const payload = buildAfipFiscalTicketPayload(sale, tpl, printerPrefs);
+          const res = await sendAfipFiscalTicket(
+            printerPrefs.fiscalBridgeUrl,
+            payload
           );
-          if (port) {
-            const info = port.getInfo?.();
-            const label =
-              info?.usbVendorId !== undefined
-                ? `USB VID:${info.usbVendorId.toString(16).toUpperCase()} (${printerPrefs.baudRate} bps)`
-                : `Puerto Serie (${printerPrefs.baudRate} bps)`;
-            activePort = port;
-            setSerialPrinterPort(port);
-            setSerialPrinterLabel(label);
-          }
-        } catch {
-          // Fall back to OS configured printer
+          showTimedNotice(
+            "ok",
+            `Ticket Fiscal ${res.fiscalNumber ? `#${res.fiscalNumber}` : ""} emitido en controlador AFIP.`
+          );
+          return;
+        } catch (err) {
+          showTimedNotice(
+            "warn",
+            `Error controlador fiscal (${err instanceof Error ? err.message : "sin conexión"}). Continuando con comprobante del sistema.`
+          );
         }
+      }
+
+      // 2. If Network / IP printer is configured (ideal for Safari & network printers)
+      if (
+        printerPrefs.connectionType === "network" &&
+        printerPrefs.networkEndpoint.trim()
+      ) {
+        try {
+          await printReceiptToNetworkEndpoint(
+            printerPrefs.networkEndpoint,
+            sale,
+            tpl,
+            printerPrefs.networkTimeoutMs
+          );
+          showTimedNotice(
+            "ok",
+            `Ticket ${formatTicketNumber(sale.ticketNumber)} enviado por Red/IP (${tpl.paperWidthMm}mm).`
+          );
+          return;
+        } catch (err) {
+          showTimedNotice(
+            "warn",
+            `Error en impresora de red (${err instanceof Error ? err.message : "error"}). Enviando a impresora del sistema.`
+          );
+        }
+      }
+
+      // 3. Direct Web Serial ESC/POS printer (Chrome / Edge)
+      let activePort = serialPrinterPort;
+      if (!activePort && isWebSerialSupported()) {
+        activePort = await reconnectSerialPrinter(true);
       }
 
       if (activePort) {
@@ -1621,13 +1742,14 @@ export default function PosView({
           );
         }
       }
+
+      // 4. Default / System OS Driver (prints directly, or silent in Chrome with --kiosk-printing)
       onTriggerSystemPrint(sale, tpl);
     },
     [
       onTriggerSystemPrint,
-      printerPrefs.baudRate,
-      printerPrefs.usbProductId,
-      printerPrefs.usbVendorId,
+      printerPrefs,
+      reconnectSerialPrinter,
       serialPrinterLabel,
       serialPrinterPort,
       showTimedNotice,
@@ -1794,6 +1916,9 @@ export default function PosView({
         ...ticketTemplate,
         nextTicketNumber: ticketNumber + 1,
       }).catch(() => undefined);
+
+      // Refresh active cash shift metrics if open
+      setActiveCashShift(loadActiveShift(tenantUid));
 
       // Reset cart & form
       setCart([]);
@@ -2268,6 +2393,36 @@ export default function PosView({
             </span>
           </button>
 
+          {/* Control de Caja y Arqueo (100% Opcional) */}
+          {activeCashShift ? (
+            <button
+              type="button"
+              onClick={() => setShowCashShiftModal(true)}
+              title="Control de Caja y Arqueo del Turno Abierto"
+              className="min-h-[38px] px-3 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold text-emerald-900 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            >
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              <Banknote className="w-3.5 h-3.5 text-emerald-700" />
+              <span>Turno Abierto:</span>
+              <span className="font-mono tabular-nums text-emerald-800">
+                {formatARS(activeCashShiftLiveExpected)}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowCashShiftModal(true)}
+              title="Abrir turno o realizar arqueo de caja (Opcional)"
+              className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#57534E] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            >
+              <Banknote className="w-3.5 h-3.5 text-[#8C7E72]" />
+              <span>Caja y Arqueo</span>
+              <span className="text-[10px] bg-[#EBE5DF] text-[#78716C] px-1.5 py-0.5 rounded font-medium">
+                Opcional
+              </span>
+            </button>
+          )}
+
           {heldOrders.length > 0 && (
             <button
               type="button"
@@ -2290,19 +2445,58 @@ export default function PosView({
 
           <button
             type="button"
-            onClick={() => setHardwareModalTab("printer")}
-            className={`min-h-[38px] px-3 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap ${
+            onClick={() =>
+              setHardwareModalTab(
+                printerPrefs.fiscalMode === "afip_fiscal_bridge"
+                  ? "fiscal"
+                  : printerPrefs.connectionType === "network"
+                    ? "network"
+                    : "usb"
+              )
+            }
+            title={
+              serialPrinterPort
+                ? `Ticketera USB conectada: ${serialPrinterLabel || `${ticketTemplate.paperWidthMm}mm`}`
+                : printerPrefs.fiscalMode === "afip_fiscal_bridge"
+                  ? `Controlador Fiscal AFIP (${printerPrefs.fiscalBrand.toUpperCase()})`
+                  : printerPrefs.connectionType === "network"
+                    ? `Impresora de red: ${printerPrefs.networkEndpoint}`
+                    : `Impresora ${ticketTemplate.paperWidthMm}mm del sistema`
+            }
+            className={`min-h-[38px] px-3 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
               serialPrinterPort
                 ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]"
-                : "border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-[#171412]"
+                : printerPrefs.connectionType === "network"
+                  ? "border-[#BFDBFE] bg-[#EFF6FF] text-[#1E40AF]"
+                  : printerPrefs.fiscalMode === "afip_fiscal_bridge"
+                    ? "border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]"
+                    : "border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-[#171412]"
             }`}
           >
             {serialPrinterPort ? (
-              <Usb className="w-3.5 h-3.5" />
+              <>
+                <span className="w-2 h-2 rounded-full bg-[#10B981]" />
+                <Usb className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">USB Listo ({ticketTemplate.paperWidthMm}mm)</span>
+              </>
+            ) : printerPrefs.connectionType === "network" ? (
+              <>
+                <span className="w-2 h-2 rounded-full bg-[#3B82F6]" />
+                <Printer className="w-3.5 h-3.5 text-[#2563EB]" />
+                <span className="hidden sm:inline">Red / IP ({ticketTemplate.paperWidthMm}mm)</span>
+              </>
+            ) : printerPrefs.fiscalMode === "afip_fiscal_bridge" ? (
+              <>
+                <span className="w-2 h-2 rounded-full bg-[#F59E0B]" />
+                <Printer className="w-3.5 h-3.5 text-[#D97706]" />
+                <span className="hidden sm:inline">Fiscal AFIP ({printerPrefs.fiscalBrand.toUpperCase()})</span>
+              </>
             ) : (
-              <Printer className="w-3.5 h-3.5 text-[#7A1C2E]" />
+              <>
+                <Printer className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                <span className="hidden sm:inline">Impresora {ticketTemplate.paperWidthMm}mm</span>
+              </>
             )}
-            <span className="hidden sm:inline">Impresora {ticketTemplate.paperWidthMm}mm</span>
           </button>
 
           <button
@@ -3696,22 +3890,39 @@ export default function PosView({
                 </span>
               </div>
 
-              <div className="grid grid-cols-3 gap-1.5">
+              <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5">
                 {(
-                  [...SINGLE_PAYMENT_METHODS, "Mixto"] as PosPaymentMethod[]
-                ).map((method) => {
-                  const active = paymentMethod === method;
+                  [
+                    { key: "Efectivo" as const, label: "Efectivo" },
+                    { key: "Transferencia" as const, label: "Transferencia" },
+                    { key: "QR" as const, label: "QR Interop." },
+                    { key: "Posnet Debito" as const, label: "Débito" },
+                    { key: "Posnet Credito" as const, label: "Crédito" },
+                    { key: "Cuenta Corriente" as const, label: "Cta. Cte." },
+                    { key: "Mixto" as const, label: "Pago Mixto" },
+                  ]
+                ).map((opt) => {
+                  const active =
+                    opt.key === "QR"
+                      ? paymentMethod.startsWith("QR")
+                      : paymentMethod === opt.key;
                   return (
                     <button
-                      key={method}
+                      key={opt.key}
                       type="button"
                       onClick={() => {
-                        setPaymentMethod(method);
-                        if (method === "Mixto" && splitsSum === 0 && total > 0) {
-                          setSplits([
-                            { method: "Efectivo", amount: total, reference: "" },
-                            { method: "Transferencia", amount: 0, reference: "" },
-                          ]);
+                        if (opt.key === "QR") {
+                          if (!paymentMethod.startsWith("QR")) {
+                            setPaymentMethod("QR Mercado Pago");
+                          }
+                        } else {
+                          setPaymentMethod(opt.key);
+                          if (opt.key === "Mixto" && splitsSum === 0 && total > 0) {
+                            setSplits([
+                              { method: "Efectivo", amount: total, reference: "" },
+                              { method: "Transferencia", amount: 0, reference: "" },
+                            ]);
+                          }
                         }
                       }}
                       className={`py-2 px-2 rounded-lg text-[11px] flex flex-col items-center justify-center gap-1 transition-all ${
@@ -3720,24 +3931,46 @@ export default function PosView({
                           : "bg-[#fbf9f6] border border-[#E6DFD5] hover:bg-[#F2EEE8] text-[#171412] font-medium"
                       }`}
                     >
-                      {getPaymentIcon(method)}
-                      <span className="truncate max-w-full">
-                        {method === "Posnet Debito"
-                          ? "Débito"
-                          : method === "Posnet Credito"
-                            ? "Crédito"
-                            : method === "QR"
-                              ? "QR Interop."
-                              : method === "Cuenta Corriente"
-                                ? "Cta. Cte."
-                                : method === "Mixto"
-                                  ? "Pago Mixto"
-                                  : method}
-                      </span>
+                      {getPaymentIcon(opt.key)}
+                      <span className="truncate max-w-full">{opt.label}</span>
                     </button>
                   );
                 })}
               </div>
+
+              {/* Sub-selector QR Interoperable */}
+              {paymentMethod.startsWith("QR") && (
+                <div className="rounded-xl border border-[#009EE3]/30 bg-[#F0F9FF] p-3 flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-xs font-semibold text-[#0369A1]">
+                    <span className="inline-flex items-center gap-1.5">
+                      <QrCode className="w-4 h-4 text-[#0284C7]" />
+                      <span>Billetera / Proveedor QR:</span>
+                    </span>
+                    <span className="font-mono text-[11px] text-[#0284C7] font-semibold">
+                      {paymentMethod.replace("QR ", "")}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                    {QR_SUB_METHODS.map((qr) => {
+                      const isSelected = paymentMethod === qr.key;
+                      return (
+                        <button
+                          key={qr.key}
+                          type="button"
+                          onClick={() => setPaymentMethod(qr.key)}
+                          className={`py-2 px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                            isSelected
+                              ? "bg-[#0284C7] text-white shadow-xs"
+                              : "bg-white border border-[#BAE6FD] hover:bg-[#E0F2FE] text-[#0369A1]"
+                          }`}
+                        >
+                          <span>{qr.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Method-Specific Helpers */}
               {paymentMethod === "Efectivo" && (
@@ -3837,7 +4070,7 @@ export default function PosView({
                 </div>
               )}
 
-              {(paymentMethod === "QR" ||
+              {(paymentMethod.startsWith("QR") ||
                 paymentMethod === "Posnet Debito" ||
                 paymentMethod === "Posnet Credito" ||
                 paymentMethod === "Cuenta Corriente") && (
@@ -3867,8 +4100,8 @@ export default function PosView({
                     value={paymentRef}
                     onChange={(e) => setPaymentRef(e.target.value)}
                     placeholder={
-                      paymentMethod === "QR"
-                        ? "Referencia / billetera QR (opcional)"
+                      paymentMethod.startsWith("QR")
+                        ? `Referencia / N° comprobante ${paymentMethod.replace("QR ", "")} (opcional)`
                         : paymentMethod === "Cuenta Corriente"
                           ? "Nota / fecha de cobro acordada (opcional)"
                           : "N° lote / cupón Posnet (opcional)"
@@ -3900,7 +4133,11 @@ export default function PosView({
                       >
                         {SINGLE_PAYMENT_METHODS.map((m) => (
                           <option key={m} value={m}>
-                            {m}
+                            {m === "Posnet Debito"
+                              ? "Posnet Débito"
+                              : m === "Posnet Credito"
+                                ? "Posnet Crédito"
+                                : m}
                           </option>
                         ))}
                       </select>
@@ -3945,7 +4182,7 @@ export default function PosView({
                           onClick={() =>
                             setSplits((prev) => [
                               ...prev,
-                              { method: "QR", amount: Math.max(0, splitsDiff), reference: "" },
+                              { method: "QR Mercado Pago", amount: Math.max(0, splitsDiff), reference: "" },
                             ])
                           }
                           className="text-[#7A1C2E] font-semibold hover:underline"
@@ -4494,6 +4731,8 @@ export default function PosView({
           serialPrinterBaudRate={serialPrinterBaudRate}
           autoPrintOnConfirm={autoPrintOnConfirm}
           systemPrinterName={printerPrefs.systemPrinterName}
+          printerPrefs={printerPrefs}
+          onUpdatePrinterPrefs={updatePrinterPrefs}
           onChangePrinterBaudRate={(baud) => updatePrinterPrefs({ baudRate: baud })}
           onChangeAutoPrintOnConfirm={(val) =>
             updatePrinterPrefs({ autoPrintOnConfirm: val })
@@ -4509,6 +4748,24 @@ export default function PosView({
           onTestSystemPrint={(sample, overrideTpl) =>
             onTriggerSystemPrint(sample, overrideTpl)
           }
+          onTestNetworkPrint={async (sample, overrideTpl) => {
+            await printReceiptToNetworkEndpoint(
+              printerPrefs.networkEndpoint,
+              sample,
+              overrideTpl,
+              printerPrefs.networkTimeoutMs
+            );
+          }}
+          onTestAfipFiscalPrint={async (sample, overrideTpl) => {
+            const p = buildAfipFiscalTicketPayload(sample, overrideTpl, printerPrefs);
+            await sendAfipFiscalTicket(printerPrefs.fiscalBridgeUrl, p);
+          }}
+          onTestAfipFiscalZClosure={async () => {
+            await sendAfipFiscalZClosure(
+              printerPrefs.fiscalBridgeUrl,
+              printerPrefs.fiscalPointOfSale
+            );
+          }}
           onSaveTemplate={onSaveTicketTemplate}
           onOpenCameraTest={() => {
             setHardwareModalTab(null);
@@ -4527,6 +4784,22 @@ export default function PosView({
           onClose={() => setShowCameraScanner(false)}
         />
       )}
+
+      {/* Cash Shift & Arqueo Modal (100% Opcional) */}
+      <CashShiftModal
+        isOpen={showCashShiftModal}
+        onClose={() => {
+          setShowCashShiftModal(false);
+          setActiveCashShift(loadActiveShift(tenantUid));
+        }}
+        tenantUid={tenantUid}
+        defaultOperatorName={operatorName}
+        sales={sales}
+        ticketTemplate={ticketTemplate}
+        onShiftStateChanged={() => {
+          setActiveCashShift(loadActiveShift(tenantUid));
+        }}
+      />
     </div>
   );
 }

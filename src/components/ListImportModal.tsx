@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -8,6 +8,7 @@ import {
   FileText,
   Globe,
   Image as ImageIcon,
+  Layers,
   RefreshCw,
   Upload,
   Wine,
@@ -20,6 +21,22 @@ import {
   type ListImportPriceMode,
 } from "../hooks/useListImport";
 import { formatARS } from "../lib/storage";
+
+interface PendingPdfConfig {
+  file: File;
+  totalPages: number;
+  looksTextOnly: boolean;
+  startPage: number;
+  endPage: number;
+  useTextFast: boolean;
+}
+
+interface LastPdfSession {
+  file: File;
+  totalPages: number;
+  lastProcessedPage: number;
+  useTextFast: boolean;
+}
 
 interface ListImportStats {
   total: number;
@@ -36,8 +53,17 @@ interface ListImportStats {
 }
 
 interface ListImportModalProps {
-  phase: "idle" | "extracting" | "review" | "importing" | "completed" | "error";
+  phase:
+    | "idle"
+    | "configure_pdf"
+    | "extracting"
+    | "review"
+    | "importing"
+    | "completed"
+    | "error";
   fileName: string;
+  pendingPdfConfig?: PendingPdfConfig | null;
+  lastPdfSession?: LastPdfSession | null;
   extractProgress?: string | null;
   errorMessage: string | null;
   items: ListImportItem[];
@@ -70,11 +96,15 @@ interface ListImportModalProps {
   onReset: () => void;
   onClose: () => void;
   onGoToInventory: () => void;
+  onConfirmPdfRange?: (startPage: number, endPage: number, useTextFast: boolean) => void;
+  onProcessNextPdfBatch?: () => void;
 }
 
 export default function ListImportModal({
   phase,
   fileName,
+  pendingPdfConfig,
+  lastPdfSession,
   extractProgress,
   errorMessage,
   items,
@@ -104,9 +134,22 @@ export default function ListImportModal({
   onReset,
   onClose,
   onGoToInventory,
+  onConfirmPdfRange,
+  onProcessNextPdfBatch,
 }: ListImportModalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [pdfStartPage, setPdfStartPage] = useState(1);
+  const [pdfEndPage, setPdfEndPage] = useState(15);
+  const [pdfTextFast, setPdfTextFast] = useState(false);
+
+  useEffect(() => {
+    if (pendingPdfConfig) {
+      setPdfStartPage(pendingPdfConfig.startPage);
+      setPdfEndPage(pendingPdfConfig.endPage);
+      setPdfTextFast(pendingPdfConfig.useTextFast);
+    }
+  }, [pendingPdfConfig]);
 
   const handleSelectedFile = (file: File | undefined | null) => {
     if (!file) return;
@@ -118,6 +161,13 @@ export default function ListImportModal({
     stats.total > 0
       ? Math.min(100, Math.round(((stats.done + stats.error) / progressTotal) * 100))
       : 0;
+
+  const safeStartPage = pendingPdfConfig
+    ? Math.max(1, Math.min(pendingPdfConfig.totalPages, pdfStartPage || 1))
+    : 1;
+  const safeEndPage = pendingPdfConfig
+    ? Math.max(safeStartPage, Math.min(pendingPdfConfig.totalPages, pdfEndPage || safeStartPage))
+    : 15;
 
   return (
     <div
@@ -238,6 +288,125 @@ export default function ListImportModal({
             </>
           )}
 
+          {phase === "configure_pdf" && pendingPdfConfig && (
+            <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center shrink-0">
+                  <Layers className="w-5 h-5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-semibold text-[#171412] truncate">
+                    {pendingPdfConfig.file.name}
+                  </p>
+                  <p className="text-xs text-[#6E655F] mt-0.5">
+                    Se detectaron{" "}
+                    <span className="font-semibold text-[#171412]">
+                      {pendingPdfConfig.totalPages} páginas
+                    </span>
+                    . Elegí qué rango analizar ahora (después podés continuar con el resto).
+                  </p>
+                  {pendingPdfConfig.looksTextOnly && (
+                    <span className="inline-flex items-center mt-2 px-2 py-0.5 rounded bg-[#ECFDF5] text-[#1E6B43] text-[11px] font-semibold">
+                      Listado tabular detectado · Lectura rápida activada
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <label className="flex flex-col gap-1 text-xs font-medium text-[#171412]">
+                  <span>Desde página</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={pendingPdfConfig.totalPages}
+                    value={pdfStartPage}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setPdfStartPage(
+                        Number.isFinite(val)
+                          ? Math.max(1, Math.min(pendingPdfConfig.totalPages, Math.round(val)))
+                          : 1
+                      );
+                    }}
+                    className="h-10 px-3 rounded-xl border border-[#D6CDC1] bg-[#FAF8F5] text-sm font-mono font-semibold text-[#171412] tabular-nums"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-xs font-medium text-[#171412]">
+                  <span>Hasta página</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={pendingPdfConfig.totalPages}
+                    value={pdfEndPage}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setPdfEndPage(
+                        Number.isFinite(val)
+                          ? Math.max(1, Math.min(pendingPdfConfig.totalPages, Math.round(val)))
+                          : pendingPdfConfig.totalPages
+                      );
+                    }}
+                    className="h-10 px-3 rounded-xl border border-[#D6CDC1] bg-[#FAF8F5] text-sm font-mono font-semibold text-[#171412] tabular-nums"
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-[#6E655F] mr-1">Rangos rápidos:</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPdfStartPage(1);
+                    setPdfEndPage(Math.min(15, pendingPdfConfig.totalPages));
+                  }}
+                  className="min-h-[30px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-[11px] font-medium text-[#171412] hover:bg-[#F2EEE8]"
+                >
+                  Págs 1–{Math.min(15, pendingPdfConfig.totalPages)}
+                </button>
+                {pendingPdfConfig.totalPages > 15 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPdfStartPage(16);
+                      setPdfEndPage(Math.min(30, pendingPdfConfig.totalPages));
+                    }}
+                    className="min-h-[30px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-[11px] font-medium text-[#171412] hover:bg-[#F2EEE8]"
+                  >
+                    Págs 16–{Math.min(30, pendingPdfConfig.totalPages)}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPdfStartPage(1);
+                    setPdfEndPage(pendingPdfConfig.totalPages);
+                  }}
+                  className="min-h-[30px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-[11px] font-medium text-[#171412] hover:bg-[#F2EEE8]"
+                >
+                  Todo (1–{pendingPdfConfig.totalPages})
+                </button>
+              </div>
+
+              <label className="flex items-start gap-2.5 text-xs text-[#171412] cursor-pointer bg-[#FAF8F5] border border-[#E6DFD5] rounded-xl p-3">
+                <input
+                  type="checkbox"
+                  checked={pdfTextFast}
+                  onChange={(e) => setPdfTextFast(e.target.checked)}
+                  className="w-4 h-4 accent-[#7A1C2E] mt-0.5 shrink-0"
+                />
+                <span className="leading-relaxed">
+                  <span className="font-semibold block">
+                    Lectura rápida de texto (sin recortar fotos del PDF)
+                  </span>
+                  <span className="text-[11px] text-[#6E655F]">
+                    Ideal para listados largos de texto o planillas sin imágenes. Desmarcalo si el catálogo trae fotos de botellas que querés recortar automáticamente.
+                  </span>
+                </span>
+              </label>
+            </div>
+          )}
+
           {phase === "extracting" && (
             <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 flex flex-col items-center text-center gap-3">
               <RefreshCw className="w-8 h-8 animate-spin text-[#7A1C2E]" />
@@ -255,6 +424,33 @@ export default function ListImportModal({
 
           {phase === "review" && items.length > 0 && (
             <>
+              {lastPdfSession &&
+                lastPdfSession.lastProcessedPage < lastPdfSession.totalPages &&
+                onProcessNextPdfBatch && (
+                  <div className="bg-[#FAF8F5] border border-[#D6CDC1] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="text-xs text-[#171412]">
+                      <span className="font-semibold">
+                        Escaneado hasta página {lastPdfSession.lastProcessedPage} de{" "}
+                        {lastPdfSession.totalPages}.
+                      </span>{" "}
+                      <span className="text-[#6E655F]">
+                        Podés seguir sumando el resto de las páginas a esta misma lista.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onProcessNextPdfBatch}
+                      className="min-h-[36px] px-3 rounded-lg bg-[#171412] text-white text-xs font-semibold hover:bg-[#2E2926] whitespace-nowrap"
+                    >
+                      Analizar págs. {lastPdfSession.lastProcessedPage + 1}–
+                      {Math.min(
+                        lastPdfSession.totalPages,
+                        lastPdfSession.lastProcessedPage +
+                          (lastPdfSession.useTextFast ? 25 : 15)
+                      )}
+                    </button>
+                  </div>
+                )}
               <div className="bg-white border border-[#E6DFD5] rounded-xl p-4 flex flex-col gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -570,6 +766,16 @@ export default function ListImportModal({
                                 Base Global
                               </span>
                             )}
+                            {ext.outOfStock && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#FEF2F2] text-[#B91C1C] text-[10px] font-semibold">
+                                SIN STOCK
+                              </span>
+                            )}
+                            {ext.discountPct != null && ext.discountPct > 0 && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#FDF2F4] text-[#7A1C2E] text-[10px] font-semibold tabular-nums">
+                                -{ext.discountPct}% DTO
+                              </span>
+                            )}
                           </div>
                           <p className="text-[11px] text-[#6E655F] truncate">
                             {[
@@ -577,9 +783,11 @@ export default function ListImportModal({
                               ext.varietal,
                               ext.tipo,
                               ext.cosecha,
+                              ext.region,
                               ext.volumen,
                               ext.unidadesPorCaja ? `Caja x${ext.unidadesPorCaja}` : "",
                               ext.codigoBarra ? `EAN ${ext.codigoBarra}` : "",
+                              ext.codigoProveedor ? `Cód. ${ext.codigoProveedor}` : "",
                             ]
                               .filter(Boolean)
                               .join(" · ")}
@@ -612,7 +820,7 @@ export default function ListImportModal({
                               </p>
                             ) : (
                               <p className="text-xs font-mono font-medium text-[#6E655F]">
-                                Sin precio
+                                {ext.priceBasis === "consultar" ? "Consultar" : "Sin precio"}
                               </p>
                             )}
                             {effective.costoCaja != null && (
@@ -632,8 +840,12 @@ export default function ListImportModal({
                             Sin precio
                           </p>
                         )}
-                        <p className="text-[10px] font-mono tabular-nums text-[#6E655F] mt-0.5">
-                          Stock x{ext.cantidad}
+                        <p
+                          className={`text-[10px] font-mono tabular-nums mt-0.5 ${
+                            ext.outOfStock ? "text-[#B91C1C] font-semibold" : "text-[#6E655F]"
+                          }`}
+                        >
+                          {ext.outOfStock ? "Sin stock (0)" : `Stock x${ext.cantidad}`}
                         </p>
                       </div>
                     </label>
@@ -815,7 +1027,26 @@ export default function ListImportModal({
 
         {/* Footer */}
         <div className="px-5 py-3.5 bg-white border-t border-[#E6DFD5] flex flex-wrap items-center justify-between gap-2 shrink-0">
-          {phase === "review" ? (
+          {phase === "configure_pdf" && pendingPdfConfig ? (
+            <>
+              <button
+                type="button"
+                onClick={onReset}
+                className="min-h-[44px] px-4 rounded-xl border border-[#E6DFD5] bg-white text-xs font-medium text-[#171412] hover:bg-[#F2EEE8] whitespace-nowrap"
+              >
+                Elegir otro archivo
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onConfirmPdfRange?.(safeStartPage, safeEndPage, pdfTextFast)
+                }
+                className="min-h-[44px] px-5 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] whitespace-nowrap"
+              >
+                Analizar páginas {safeStartPage}–{safeEndPage}
+              </button>
+            </>
+          ) : phase === "review" ? (
             <>
               <button
                 type="button"

@@ -13,6 +13,10 @@
    - Equipped the public storefront with automatic PWA installability detection (`beforeinstallprompt`).
    - Added both a clean top installation banner and a responsive install button so customers can install the catalog as a native desktop/mobile application with one click.
 
+4. **Dynamic Bodega / Marca Labeling per Category (`src/types/wine.ts`, `ManualArticleView.tsx`, `WineDetailModal.tsx`)**:
+   - If a product is in wine categories (Tinto, Blanco, Rosado, Espumante, Dulce, Vermut), the input label is **"Bodega"**.
+   - For all other categories (Cerveza, Gaseosas, Aguas, Snacks, Quesos, Salames, Comida, etc.), the label dynamically switches to **"Marca"**.
+
 ## Verification & Deployment
 - **Firestore Security Rules**: Linter passed with zero errors, and rules were successfully deployed via `DeployRules` RPC to project `registro-diario-512021`.
 - **Production Build (`compile_applet`)**: Built successfully.

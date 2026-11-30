@@ -193,7 +193,7 @@ function cropBoxFromImage(
         resolve("");
         return;
       }
-      const maxOut = 640;
+      const maxOut = 720;
       const outScale = Math.min(1, maxOut / Math.max(sw, sh));
       const dw = Math.max(1, Math.round(sw * outScale));
       const dh = Math.max(1, Math.round(sh * outScale));
@@ -208,18 +208,85 @@ function cropBoxFromImage(
       ctx.fillStyle = "#FFFFFF";
       ctx.fillRect(0, 0, dw, dh);
       ctx.drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh);
-      resolve(canvas.toDataURL("image/jpeg", 0.86));
+      resolve(canvas.toDataURL("image/jpeg", 0.88));
     };
     img.onerror = () => resolve("");
     img.src = sourceDataUrl;
   });
 }
 
+export interface PdfInspectionInfo {
+  file: File;
+  totalPages: number;
+  looksTextOnly: boolean;
+}
+
+export interface PdfBatchProcessRange {
+  startPage: number;
+  endPage: number;
+  useTextFast?: boolean;
+  appendToExisting?: boolean;
+}
+
+async function inspectPdfMetadata(file: File): Promise<PdfInspectionInfo | null> {
+  let loadingTask: { promise: Promise<any>; destroy: () => Promise<void> } | null = null;
+  try {
+    const [pdfjsLib, workerMod] = await Promise.all([
+      import("pdfjs-dist"),
+      import("pdfjs-dist/build/pdf.worker.min.mjs?url"),
+    ]);
+    if (!pdfjsLib.GlobalWorkerOptions.workerSrc && workerMod?.default) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = workerMod.default;
+    }
+    const arrayBuffer = await file.arrayBuffer();
+    loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+    const pdfDoc = await loadingTask.promise;
+    try {
+      const totalPages = pdfDoc.numPages;
+      if (totalPages <= 0) return null;
+      let totalSampleChars = 0;
+      let sampleCount = 0;
+      for (const p of [1, Math.min(2, totalPages)]) {
+        if (p < 1 || p > totalPages) continue;
+        const page = await pdfDoc.getPage(p);
+        const tc = await page.getTextContent();
+        const txt = tc.items
+          .map((it: { str?: string }) => (typeof it.str === "string" ? it.str : ""))
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim();
+        totalSampleChars += txt.length;
+        sampleCount++;
+        page.cleanup();
+      }
+      const avgChars = sampleCount > 0 ? totalSampleChars / sampleCount : 0;
+      // Heuristic: pure tabular wholesale text lists (like Mistral / Bouchee) have > 1400 chars/page
+      const looksTextOnly = avgChars >= 1400;
+      return { file, totalPages, looksTextOnly };
+    } finally {
+      await pdfDoc.cleanup().catch(() => {});
+    }
+  } catch {
+    return null;
+  } finally {
+    if (loadingTask) {
+      await loadingTask.destroy().catch(() => {});
+    }
+  }
+}
+
+interface RenderedPdfPage {
+  pageNumber: number;
+  dataUrl: string;
+  ocrText: string;
+}
+
 async function renderPdfPagesToJpegs(
   file: File,
+  range: { startPage: number; endPage: number; textOnly?: boolean },
   onProgress: (message: string) => void,
   isCancelled: () => boolean
-): Promise<Array<{ pageNumber: number; dataUrl: string }> | null> {
+): Promise<{ totalPages: number; pages: RenderedPdfPage[] } | null> {
   let loadingTask: { promise: Promise<any>; destroy: () => Promise<void> } | null = null;
   try {
     const [pdfjsLib, workerMod] = await Promise.all([
@@ -235,17 +302,46 @@ async function renderPdfPagesToJpegs(
     const pdfDoc = await loadingTask.promise;
     try {
       const totalPages = pdfDoc.numPages;
-      if (totalPages <= 0 || totalPages > 30) {
-        return null;
-      }
-      const rendered: Array<{ pageNumber: number; dataUrl: string }> = [];
-      for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+      if (totalPages <= 0) return null;
+      const safeStart = Math.max(1, Math.min(totalPages, range.startPage));
+      const safeEnd = Math.max(safeStart, Math.min(totalPages, range.endPage));
+      const rendered: RenderedPdfPage[] = [];
+
+      for (let pageNum = safeStart; pageNum <= safeEnd; pageNum++) {
         if (isCancelled()) return null;
-        onProgress(`Preparando página ${pageNum} de ${totalPages} del PDF...`);
+        onProgress(
+          `Preparando página ${pageNum} de ${safeEnd}${safeEnd < totalPages ? ` (total ${totalPages})` : ""}...`
+        );
         const page = await pdfDoc.getPage(pageNum);
+        const tc = await page.getTextContent();
+        // Reconstruct lines roughly by Y coordinate for cleaner tabular hints
+        let lastY: number | null = null;
+        const textLines: string[] = [];
+        let currentLine: string[] = [];
+        for (const item of tc.items as Array<{ str?: string; transform?: number[] }>) {
+          const str = typeof item.str === "string" ? item.str : "";
+          if (!str) continue;
+          const y = Array.isArray(item.transform) ? Math.round(item.transform[5]) : null;
+          if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
+            if (currentLine.length > 0) textLines.push(currentLine.join(" ").trim());
+            currentLine = [str];
+          } else {
+            currentLine.push(str);
+          }
+          if (y !== null) lastY = y;
+        }
+        if (currentLine.length > 0) textLines.push(currentLine.join(" ").trim());
+        const ocrText = textLines.filter(Boolean).join("\n").slice(0, 14000);
+
+        if (range.textOnly && ocrText.length >= 250) {
+          rendered.push({ pageNumber: pageNum, dataUrl: "", ocrText });
+          page.cleanup();
+          continue;
+        }
+
         const baseViewport = page.getViewport({ scale: 1 });
         const maxBase = Math.max(baseViewport.width, baseViewport.height, 1);
-        const scale = Math.min(2.4, Math.max(1.2, 1600 / maxBase));
+        const scale = Math.min(2.6, Math.max(1.3, 1800 / maxBase));
         const viewport = page.getViewport({ scale });
 
         const canvas = document.createElement("canvas");
@@ -264,13 +360,13 @@ async function renderPdfPagesToJpegs(
           viewport,
           background: "#FFFFFF",
         }).promise;
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.86);
-        rendered.push({ pageNumber: pageNum, dataUrl });
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.87);
+        rendered.push({ pageNumber: pageNum, dataUrl, ocrText });
         page.cleanup();
         canvas.width = 0;
         canvas.height = 0;
       }
-      return rendered;
+      return { totalPages, pages: rendered };
     } finally {
       await pdfDoc.cleanup().catch(() => {});
     }
@@ -720,9 +816,23 @@ export function useListImport({
   onContributeGlobalCatalog,
 }: UseListImportOptions) {
   const [phase, setPhase] = useState<
-    "idle" | "extracting" | "review" | "importing" | "completed" | "error"
+    "idle" | "configure_pdf" | "extracting" | "review" | "importing" | "completed" | "error"
   >("idle");
   const [fileName, setFileName] = useState<string>("");
+  const [pendingPdfConfig, setPendingPdfConfig] = useState<{
+    file: File;
+    totalPages: number;
+    looksTextOnly: boolean;
+    startPage: number;
+    endPage: number;
+    useTextFast: boolean;
+  } | null>(null);
+  const [lastPdfSession, setLastPdfSession] = useState<{
+    file: File;
+    totalPages: number;
+    lastProcessedPage: number;
+    useTextFast: boolean;
+  } | null>(null);
   const [extractProgress, setExtractProgress] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [items, setItems] = useState<ListImportItem[]>([]);
@@ -788,6 +898,8 @@ export function useListImport({
     runTokenRef.current += 1;
     setPhase("idle");
     setFileName("");
+    setPendingPdfConfig(null);
+    setLastPdfSession(null);
     setExtractProgress(null);
     setErrorMessage(null);
     setItems([]);
@@ -856,46 +968,28 @@ export function useListImport({
     setItems((prev) => prev.map((item) => ({ ...item, selected: false })));
   }, []);
 
-  const processFile = useCallback(
-    async (file: File, options: Partial<ListImportStartOptions> = {}) => {
-      setSearchMissingImages(options.searchMissingImages ?? true);
-      setEnrichMissingPrices(options.enrichMissingPrices ?? true);
-      if (options.importWithPrices !== undefined) {
-        setImportWithPrices(options.importWithPrices);
-      }
-
+  const executeFileExtraction = useCallback(
+    async (
+      file: File,
+      pdfRange?: PdfBatchProcessRange
+    ) => {
       const lowerName = file.name.toLowerCase();
       const isPdf = file.type === "application/pdf" || lowerName.endsWith(".pdf");
-      const isImage =
-        file.type.startsWith("image/") ||
-        /\.(jpe?g|png|webp|heic|heif|bmp)$/i.test(lowerName);
       const isSpreadsheet =
         /\.(xlsx|xls|csv)$/i.test(lowerName) ||
         file.type.includes("spreadsheetml") ||
         file.type === "application/vnd.ms-excel" ||
         file.type === "text/csv";
 
-      if (!isPdf && !isImage && !isSpreadsheet) {
-        setPhase("error");
-        setErrorMessage(
-          "Formato no admitido. Elegí un archivo PDF, Excel (.xlsx/.xls/.csv) o una imagen (JPG, PNG, WEBP)."
-        );
-        return;
-      }
-
-      if (file.size > 16 * 1024 * 1024) {
-        setPhase("error");
-        setErrorMessage(
-          "El archivo supera los 16 MB. Probá con un archivo más liviano."
-        );
-        return;
-      }
-
       const token = ++runTokenRef.current;
+      const appendExisting = Boolean(pdfRange?.appendToExisting);
+      const prevItemsSnapshot = appendExisting ? items : [];
       setFileName(file.name);
       setExtractProgress(null);
       setErrorMessage(null);
-      setItems([]);
+      if (!appendExisting) {
+        setItems([]);
+      }
       setPhase("extracting");
 
       try {
@@ -920,8 +1014,17 @@ export function useListImport({
             croppedImageDataUrl: "",
           }));
         } else if (isPdf) {
-          const renderedPages = await renderPdfPagesToJpegs(
+          const activeStart = Math.max(1, pdfRange?.startPage ?? 1);
+          const activeEnd = Math.max(activeStart, pdfRange?.endPage ?? 30);
+          const useTextOnly = Boolean(pdfRange?.useTextFast);
+
+          const renderedResult = await renderPdfPagesToJpegs(
             file,
+            {
+              startPage: activeStart,
+              endPage: activeEnd,
+              textOnly: useTextOnly,
+            },
             (msg) => {
               if (runTokenRef.current === token) setExtractProgress(msg);
             },
@@ -929,7 +1032,8 @@ export function useListImport({
           );
           if (runTokenRef.current !== token) return;
 
-          if (renderedPages && renderedPages.length > 0) {
+          if (renderedResult && renderedResult.pages.length > 0) {
+            const { totalPages, pages: renderedPages } = renderedResult;
             const perPageResults: Array<
               Array<{ extracted: ExtractedListItem; croppedImageDataUrl: string }>
             > = Array.from({ length: renderedPages.length }, () => []);
@@ -938,11 +1042,20 @@ export function useListImport({
             let lastApiError = "";
             let anyPageSucceeded = false;
 
+            const actualEndPage =
+              renderedPages[renderedPages.length - 1]?.pageNumber ?? activeEnd;
+            setLastPdfSession({
+              file,
+              totalPages,
+              lastProcessedPage: actualEndPage,
+              useTextFast: useTextOnly,
+            });
+
             setExtractProgress(
-              `Analizando página 1 de ${renderedPages.length} (productos, precios y fotos)...`
+              `Analizando página ${renderedPages[0].pageNumber} de ${actualEndPage} (productos, precios, EAN y fotos)...`
             );
 
-            const pageConcurrency = Math.min(2, renderedPages.length);
+            const pageConcurrency = useTextOnly ? Math.min(3, renderedPages.length) : Math.min(2, renderedPages.length);
             await Promise.all(
               Array.from({ length: pageConcurrency }, async () => {
                 while (
@@ -951,17 +1064,19 @@ export function useListImport({
                 ) {
                   const idx = nextPageIdx++;
                   const page = renderedPages[idx];
+                  const sendAsText = useTextOnly && !page.dataUrl && page.ocrText.length >= 200;
                   try {
                     const res = await authFetch("/api/wine/import-list", {
                       method: "POST",
                       headers: { "Content-Type": "application/json" },
                       signal: AbortSignal.timeout(60000),
                       body: JSON.stringify({
-                        fileBase64: page.dataUrl,
-                        mimeType: "image/jpeg",
+                        fileBase64: sendAsText ? page.ocrText : page.dataUrl,
+                        mimeType: sendAsText ? "text/plain" : "image/jpeg",
                         fileName: file.name,
                         pageNumber: page.pageNumber,
-                        totalPages: renderedPages.length,
+                        totalPages,
+                        ocrTextHint: !sendAsText ? page.ocrText : undefined,
                       }),
                     });
 
@@ -987,7 +1102,7 @@ export function useListImport({
                       const croppedRows = await Promise.all(
                         pageItems.map(async (extracted) => {
                           let croppedImageDataUrl = "";
-                          if (extracted.imageBox) {
+                          if (extracted.imageBox && page.dataUrl) {
                             croppedImageDataUrl = await cropBoxFromImage(
                               page.dataUrl,
                               extracted.imageBox
@@ -1007,7 +1122,7 @@ export function useListImport({
                     completedPages++;
                     if (runTokenRef.current === token) {
                       setExtractProgress(
-                        `Analizadas ${completedPages} de ${renderedPages.length} páginas...`
+                        `Analizadas ${completedPages} de ${renderedPages.length} páginas del rango...`
                       );
                     }
                   }
@@ -1026,8 +1141,8 @@ export function useListImport({
             }
           }
 
-          // Fallback to direct PDF upload if PDF rendering returned nothing or > 30 pages
-          if (extractedWithCrops.length === 0) {
+          // Fallback to direct PDF upload only if page rendering failed completely
+          if (extractedWithCrops.length === 0 && !renderedResult) {
             setExtractProgress("Leyendo PDF completo...");
             const rawDataUrl = await readFileAsDataUrl(file);
             if (runTokenRef.current !== token) return;
@@ -1080,6 +1195,14 @@ export function useListImport({
               extracted,
               croppedImageDataUrl: "",
             }));
+          }
+
+          if (extractedWithCrops.length === 0 && !appendExisting) {
+            setPhase("error");
+            setErrorMessage(
+              "No se detectaron productos en las páginas seleccionadas. Probá eligiendo otro rango de páginas."
+            );
+            return;
           }
         } else {
           setExtractProgress("Analizando imagen...");
@@ -1218,11 +1341,15 @@ export function useListImport({
 
         if (runTokenRef.current !== token) return;
 
+        const combinedList = appendExisting
+          ? [...prevItemsSnapshot, ...preparedItems]
+          : preparedItems;
+
         // Run strict inventory & intra-file duplicate check AFTER Global Catalog normalization
         const currentWines = existingWinesRef.current;
         const syntheticBatchWines: WineItem[] = [];
-        for (let i = 0; i < preparedItems.length; i++) {
-          const row = preparedItems[i];
+        for (let i = 0; i < combinedList.length; i++) {
+          const row = combinedList[i];
           const ext = row.extracted;
           const invDup = findStrictInventoryDuplicate(
             {
@@ -1250,7 +1377,7 @@ export function useListImport({
             : null;
 
           if (invDup) {
-            preparedItems[i] = {
+            combinedList[i] = {
               ...row,
               selected: false,
               isDuplicateInInventory: true,
@@ -1258,7 +1385,7 @@ export function useListImport({
               duplicateWineName: invDup.nombre,
             };
           } else if (batchDup) {
-            preparedItems[i] = {
+            combinedList[i] = {
               ...row,
               selected: false,
               isDuplicateInInventory: true,
@@ -1266,7 +1393,7 @@ export function useListImport({
               duplicateWineName: batchDup.nombre,
             };
           } else {
-            preparedItems[i] = {
+            combinedList[i] = {
               ...row,
               selected: true,
               isDuplicateInInventory: false,
@@ -1282,7 +1409,8 @@ export function useListImport({
               volumen: ext.volumen || "750 ml",
               precio: ext.precio,
               precioEtiqueta: ext.precio,
-              cantidad: ext.cantidad || 1,
+              cantidad: ext.outOfStock ? 0 : ext.cantidad || 1,
+              outOfStock: Boolean(ext.outOfStock),
               fuentePrecio: "",
               productoUrl: "",
               notas: "",
@@ -1296,7 +1424,7 @@ export function useListImport({
           }
         }
 
-        setItems(preparedItems);
+        setItems(combinedList);
         setPhase("review");
       } catch (err) {
         if (runTokenRef.current === token) {
@@ -1306,14 +1434,117 @@ export function useListImport({
             (err.name === "TimeoutError" || err.name === "AbortError");
           setErrorMessage(
             isTimeout
-              ? "El archivo tardó demasiado en procesarse. Probá con un PDF más corto o una imagen más nítida."
+              ? "El archivo tardó demasiado en procesarse. Probá con un rango de páginas más corto o una imagen más nítida."
               : "No se pudo conectar para analizar el archivo."
           );
         }
       }
     },
-    []
+    [items]
   );
+
+  const processFile = useCallback(
+    async (file: File, options: Partial<ListImportStartOptions> = {}) => {
+      setSearchMissingImages(options.searchMissingImages ?? true);
+      setEnrichMissingPrices(options.enrichMissingPrices ?? true);
+      if (options.importWithPrices !== undefined) {
+        setImportWithPrices(options.importWithPrices);
+      }
+
+      const lowerName = file.name.toLowerCase();
+      const isPdf = file.type === "application/pdf" || lowerName.endsWith(".pdf");
+      const isImage =
+        file.type.startsWith("image/") ||
+        /\.(jpe?g|png|webp|heic|heif|bmp)$/i.test(lowerName);
+      const isSpreadsheet =
+        /\.(xlsx|xls|csv)$/i.test(lowerName) ||
+        file.type.includes("spreadsheetml") ||
+        file.type === "application/vnd.ms-excel" ||
+        file.type === "text/csv";
+
+      if (!isPdf && !isImage && !isSpreadsheet) {
+        setPhase("error");
+        setErrorMessage(
+          "Formato no admitido. Elegí un archivo PDF, Excel (.xlsx/.xls/.csv) o una imagen (JPG, PNG, WEBP)."
+        );
+        return;
+      }
+
+      if (file.size > 25 * 1024 * 1024) {
+        setPhase("error");
+        setErrorMessage(
+          "El archivo supera los 25 MB. Probá con un archivo más liviano."
+        );
+        return;
+      }
+
+      setPendingPdfConfig(null);
+      setLastPdfSession(null);
+
+      if (isPdf) {
+        setFileName(file.name);
+        setExtractProgress("Revisando cantidad de páginas del PDF...");
+        setPhase("extracting");
+        const meta = await inspectPdfMetadata(file);
+        if (meta && meta.totalPages > 15) {
+          const defaultEnd = meta.looksTextOnly
+            ? Math.min(30, meta.totalPages)
+            : Math.min(15, meta.totalPages);
+          setPendingPdfConfig({
+            file,
+            totalPages: meta.totalPages,
+            looksTextOnly: meta.looksTextOnly,
+            startPage: 1,
+            endPage: defaultEnd,
+            useTextFast: meta.looksTextOnly,
+          });
+          setPhase("configure_pdf");
+          setExtractProgress(null);
+          return;
+        }
+        await executeFileExtraction(file, {
+          startPage: 1,
+          endPage: meta?.totalPages ?? 15,
+          useTextFast: Boolean(meta?.looksTextOnly),
+        });
+        return;
+      }
+
+      await executeFileExtraction(file);
+    },
+    [executeFileExtraction]
+  );
+
+  const confirmPdfRangeExtraction = useCallback(
+    async (startPage: number, endPage: number, useTextFast: boolean) => {
+      if (!pendingPdfConfig) return;
+      const file = pendingPdfConfig.file;
+      const safeStart = Math.max(1, Math.min(pendingPdfConfig.totalPages, startPage));
+      const safeEnd = Math.max(safeStart, Math.min(pendingPdfConfig.totalPages, endPage));
+      setPendingPdfConfig(null);
+      await executeFileExtraction(file, {
+        startPage: safeStart,
+        endPage: safeEnd,
+        useTextFast,
+      });
+    },
+    [executeFileExtraction, pendingPdfConfig]
+  );
+
+  const processNextPdfBatch = useCallback(async () => {
+    if (!lastPdfSession) return;
+    const { file, totalPages, lastProcessedPage, useTextFast } = lastPdfSession;
+    if (lastProcessedPage >= totalPages) return;
+    const batchSize = useTextFast ? 25 : 15;
+    const nextStart = lastProcessedPage + 1;
+    const nextEnd = Math.min(totalPages, nextStart + batchSize - 1);
+    await executeFileExtraction(file, {
+      startPage: nextStart,
+      endPage: nextEnd,
+      useTextFast,
+      appendToExisting: true,
+    });
+  }, [executeFileExtraction, lastPdfSession]);
 
   const confirmImportSelected = useCallback(async () => {
     const token = ++runTokenRef.current;
@@ -1618,7 +1849,17 @@ export function useListImport({
 
         const nowIso = new Date().toISOString();
         const wineId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const safeQty = Math.max(0, Math.round(ext.cantidad || 1));
+        const safeQty = ext.outOfStock
+          ? 0
+          : Math.max(0, Math.round(ext.cantidad || 1));
+        const combinedNotas = [
+          ext.notas,
+          ext.codigoProveedor ? `Cód. Prov: ${ext.codigoProveedor}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+          .slice(0, 220);
+
         const newWineRaw: WineItem = {
           id: wineId,
           nombre: ext.nombre,
@@ -1638,10 +1879,10 @@ export function useListImport({
           precioSugeridoBodega: finalSugerido,
           precioEtiqueta: finalPrecioEtiqueta,
           cantidad: safeQty,
-          outOfStock: safeQty === 0,
+          outOfStock: Boolean(ext.outOfStock) || safeQty === 0,
           fuentePrecio: finalFuentePrecio,
           productoUrl: finalProductoUrl,
-          notas: ext.notas,
+          notas: combinedNotas,
           scannedImageDataUrl,
           storeImageDataUrl,
           storeImageUrl: storeImageUrl || undefined,
@@ -1757,6 +1998,8 @@ export function useListImport({
   return {
     phase,
     fileName,
+    pendingPdfConfig,
+    lastPdfSession,
     extractProgress,
     errorMessage,
     items: resolvedItems,
@@ -1776,6 +2019,8 @@ export function useListImport({
     duplicateMode,
     setDuplicateMode,
     processFile,
+    confirmPdfRangeExtraction,
+    processNextPdfBatch,
     confirmImportSelected,
     toggleItemSelected,
     selectAllNonDuplicates,

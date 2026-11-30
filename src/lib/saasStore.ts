@@ -22,11 +22,14 @@ import {
 } from "./firebase";
 import { sanitizeFirestoreId } from "./firestoreStore";
 import {
+  DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS,
+  DEFAULT_GRANULAR_PERMISSIONS,
   DEFAULT_PENDING_TENANT_CONFIG,
   getPlanPresetConfig,
   isSuperAdminEmail,
   SAAS_PLANS,
   type EmployeeLink,
+  type GranularPermissionsMap,
   type PaymentGatewayChoice,
   type PlanRequest,
   type PlanRequestStatus,
@@ -144,6 +147,46 @@ function docToSaasTenant(id: string, data: Record<string, unknown>): SaasTenant 
     employees: typeof modRaw.employees === "boolean" ? modRaw.employees : defaultMod,
   };
 
+  const gpRaw = (data.granularPermissions as Record<string, any> | undefined) ?? {};
+  const granularPermissions: GranularPermissionsMap = {
+    inventory: {
+      view: typeof gpRaw.inventory?.view === "boolean" ? gpRaw.inventory.view : DEFAULT_GRANULAR_PERMISSIONS.inventory.view,
+      create: typeof gpRaw.inventory?.create === "boolean" ? gpRaw.inventory.create : DEFAULT_GRANULAR_PERMISSIONS.inventory.create,
+      edit: typeof gpRaw.inventory?.edit === "boolean" ? gpRaw.inventory.edit : DEFAULT_GRANULAR_PERMISSIONS.inventory.edit,
+      delete: typeof gpRaw.inventory?.delete === "boolean" ? gpRaw.inventory.delete : DEFAULT_GRANULAR_PERMISSIONS.inventory.delete,
+      viewCost: typeof gpRaw.inventory?.viewCost === "boolean" ? gpRaw.inventory.viewCost : DEFAULT_GRANULAR_PERMISSIONS.inventory.viewCost,
+    },
+    posSales: {
+      view: typeof gpRaw.posSales?.view === "boolean" ? gpRaw.posSales.view : DEFAULT_GRANULAR_PERMISSIONS.posSales.view,
+      checkout: typeof gpRaw.posSales?.checkout === "boolean" ? gpRaw.posSales.checkout : DEFAULT_GRANULAR_PERMISSIONS.posSales.checkout,
+      applyDiscount: typeof gpRaw.posSales?.applyDiscount === "boolean" ? gpRaw.posSales.applyDiscount : DEFAULT_GRANULAR_PERMISSIONS.posSales.applyDiscount,
+      voidSale: typeof gpRaw.posSales?.voidSale === "boolean" ? gpRaw.posSales.voidSale : DEFAULT_GRANULAR_PERMISSIONS.posSales.voidSale,
+      viewCost: typeof gpRaw.posSales?.viewCost === "boolean" ? gpRaw.posSales.viewCost : DEFAULT_GRANULAR_PERMISSIONS.posSales.viewCost,
+    },
+    purchases: {
+      view: typeof gpRaw.purchases?.view === "boolean" ? gpRaw.purchases.view : DEFAULT_GRANULAR_PERMISSIONS.purchases.view,
+      register: typeof gpRaw.purchases?.register === "boolean" ? gpRaw.purchases.register : DEFAULT_GRANULAR_PERMISSIONS.purchases.register,
+      edit: typeof gpRaw.purchases?.edit === "boolean" ? gpRaw.purchases.edit : DEFAULT_GRANULAR_PERMISSIONS.purchases.edit,
+      delete: typeof gpRaw.purchases?.delete === "boolean" ? gpRaw.purchases.delete : DEFAULT_GRANULAR_PERMISSIONS.purchases.delete,
+    },
+    suppliers: {
+      view: typeof gpRaw.suppliers?.view === "boolean" ? gpRaw.suppliers.view : DEFAULT_GRANULAR_PERMISSIONS.suppliers.view,
+      create: typeof gpRaw.suppliers?.create === "boolean" ? gpRaw.suppliers.create : DEFAULT_GRANULAR_PERMISSIONS.suppliers.create,
+      edit: typeof gpRaw.suppliers?.edit === "boolean" ? gpRaw.suppliers.edit : DEFAULT_GRANULAR_PERMISSIONS.suppliers.edit,
+      delete: typeof gpRaw.suppliers?.delete === "boolean" ? gpRaw.suppliers.delete : DEFAULT_GRANULAR_PERMISSIONS.suppliers.delete,
+    },
+    customers: {
+      view: typeof gpRaw.customers?.view === "boolean" ? gpRaw.customers.view : DEFAULT_GRANULAR_PERMISSIONS.customers.view,
+      create: typeof gpRaw.customers?.create === "boolean" ? gpRaw.customers.create : DEFAULT_GRANULAR_PERMISSIONS.customers.create,
+      edit: typeof gpRaw.customers?.edit === "boolean" ? gpRaw.customers.edit : DEFAULT_GRANULAR_PERMISSIONS.customers.edit,
+      delete: typeof gpRaw.customers?.delete === "boolean" ? gpRaw.customers.delete : DEFAULT_GRANULAR_PERMISSIONS.customers.delete,
+    },
+    advancedReports: {
+      view: typeof gpRaw.advancedReports?.view === "boolean" ? gpRaw.advancedReports.view : DEFAULT_GRANULAR_PERMISSIONS.advancedReports.view,
+      exportReport: typeof gpRaw.advancedReports?.exportReport === "boolean" ? gpRaw.advancedReports.exportReport : DEFAULT_GRANULAR_PERMISSIONS.advancedReports.exportReport,
+    },
+  };
+
   return {
     ownerUid: clampStr(data.ownerUid, 128) || id,
     ownerEmail: clampStr(data.ownerEmail, 200),
@@ -152,6 +195,7 @@ function docToSaasTenant(id: string, data: Record<string, unknown>): SaasTenant 
     status,
     expiresAt: clampStr(data.expiresAt, 32),
     modules,
+    granularPermissions,
     limite_productos: clampInt(data.limite_productos, 0, 100_000, 150),
     limite_ventas_mes: clampInt(data.limite_ventas_mes, 0, 1_000_000, 300),
     limite_empleados: clampInt(data.limite_empleados, 0, 500, 2),
@@ -162,6 +206,46 @@ function docToSaasTenant(id: string, data: Record<string, unknown>): SaasTenant 
 }
 
 function docToEmployeeLink(id: string, data: Record<string, unknown>): EmployeeLink {
+  const gpRaw = (data.granularPermissions as Record<string, any> | undefined) ?? {};
+  const granularPermissions: GranularPermissionsMap = {
+    inventory: {
+      view: typeof gpRaw.inventory?.view === "boolean" ? gpRaw.inventory.view : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.inventory.view,
+      create: typeof gpRaw.inventory?.create === "boolean" ? gpRaw.inventory.create : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.inventory.create,
+      edit: typeof gpRaw.inventory?.edit === "boolean" ? gpRaw.inventory.edit : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.inventory.edit,
+      delete: typeof gpRaw.inventory?.delete === "boolean" ? gpRaw.inventory.delete : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.inventory.delete,
+      viewCost: typeof gpRaw.inventory?.viewCost === "boolean" ? gpRaw.inventory.viewCost : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.inventory.viewCost,
+    },
+    posSales: {
+      view: typeof gpRaw.posSales?.view === "boolean" ? gpRaw.posSales.view : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.posSales.view,
+      checkout: typeof gpRaw.posSales?.checkout === "boolean" ? gpRaw.posSales.checkout : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.posSales.checkout,
+      applyDiscount: typeof gpRaw.posSales?.applyDiscount === "boolean" ? gpRaw.posSales.applyDiscount : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.posSales.applyDiscount,
+      voidSale: typeof gpRaw.posSales?.voidSale === "boolean" ? gpRaw.posSales.voidSale : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.posSales.voidSale,
+      viewCost: typeof gpRaw.posSales?.viewCost === "boolean" ? gpRaw.posSales.viewCost : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.posSales.viewCost,
+    },
+    purchases: {
+      view: typeof gpRaw.purchases?.view === "boolean" ? gpRaw.purchases.view : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.purchases.view,
+      register: typeof gpRaw.purchases?.register === "boolean" ? gpRaw.purchases.register : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.purchases.register,
+      edit: typeof gpRaw.purchases?.edit === "boolean" ? gpRaw.purchases.edit : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.purchases.edit,
+      delete: typeof gpRaw.purchases?.delete === "boolean" ? gpRaw.purchases.delete : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.purchases.delete,
+    },
+    suppliers: {
+      view: typeof gpRaw.suppliers?.view === "boolean" ? gpRaw.suppliers.view : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.suppliers.view,
+      create: typeof gpRaw.suppliers?.create === "boolean" ? gpRaw.suppliers.create : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.suppliers.create,
+      edit: typeof gpRaw.suppliers?.edit === "boolean" ? gpRaw.suppliers.edit : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.suppliers.edit,
+      delete: typeof gpRaw.suppliers?.delete === "boolean" ? gpRaw.suppliers.delete : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.suppliers.delete,
+    },
+    customers: {
+      view: typeof gpRaw.customers?.view === "boolean" ? gpRaw.customers.view : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.customers.view,
+      create: typeof gpRaw.customers?.create === "boolean" ? gpRaw.customers.create : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.customers.create,
+      edit: typeof gpRaw.customers?.edit === "boolean" ? gpRaw.customers.edit : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.customers.edit,
+      delete: typeof gpRaw.customers?.delete === "boolean" ? gpRaw.customers.delete : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.customers.delete,
+    },
+    advancedReports: {
+      view: typeof gpRaw.advancedReports?.view === "boolean" ? gpRaw.advancedReports.view : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.advancedReports.view,
+      exportReport: typeof gpRaw.advancedReports?.exportReport === "boolean" ? gpRaw.advancedReports.exportReport : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.advancedReports.exportReport,
+    },
+  };
+
   return {
     id,
     email: normalizeEmailDocId(String(data.email || id)),
@@ -171,6 +255,7 @@ function docToEmployeeLink(id: string, data: Record<string, unknown>): EmployeeL
     ownerStoreName: clampStr(data.ownerStoreName, 120),
     role: "employee",
     active: data.active !== false,
+    granularPermissions,
     createdAt: tsToIso(data.createdAt),
     updatedAt: tsToIso(data.updatedAt),
   };
@@ -680,5 +765,21 @@ export async function removeTenantEmployee(employeeEmail: string): Promise<void>
     await deleteDoc(doc(db, "employeeDirectory", cleanEmail));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function updateEmployeeGranularPermissions(
+  employeeEmail: string,
+  granularPermissions: GranularPermissionsMap
+): Promise<void> {
+  const cleanEmail = normalizeEmailDocId(employeeEmail);
+  const path = `employeeDirectory/${cleanEmail}`;
+  try {
+    await updateDoc(doc(db, "employeeDirectory", cleanEmail), {
+      granularPermissions,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }

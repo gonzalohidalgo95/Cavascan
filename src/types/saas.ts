@@ -19,6 +19,80 @@ export interface SaasModuleFlags {
   employees: boolean;
 }
 
+export interface GranularPermissionsMap {
+  inventory: { view: boolean; create: boolean; edit: boolean; delete: boolean; viewCost: boolean };
+  posSales: { view: boolean; checkout: boolean; applyDiscount: boolean; voidSale: boolean; viewCost: boolean };
+  purchases: { view: boolean; register: boolean; edit: boolean; delete: boolean };
+  suppliers: { view: boolean; create: boolean; edit: boolean; delete: boolean };
+  customers: { view: boolean; create: boolean; edit: boolean; delete: boolean };
+  advancedReports: { view: boolean; exportReport: boolean };
+}
+
+export const DEFAULT_GRANULAR_PERMISSIONS: GranularPermissionsMap = {
+  inventory: { view: true, create: true, edit: true, delete: true, viewCost: true },
+  posSales: { view: true, checkout: true, applyDiscount: true, voidSale: true, viewCost: true },
+  purchases: { view: true, register: true, edit: true, delete: true },
+  suppliers: { view: true, create: true, edit: true, delete: true },
+  customers: { view: true, create: true, edit: true, delete: true },
+  advancedReports: { view: true, exportReport: true },
+};
+
+export const DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS: GranularPermissionsMap = {
+  inventory: { view: true, create: false, edit: false, delete: false, viewCost: false },
+  posSales: { view: true, checkout: true, applyDiscount: true, voidSale: false, viewCost: false },
+  purchases: { view: false, register: false, edit: false, delete: false },
+  suppliers: { view: false, create: false, edit: false, delete: false },
+  customers: { view: true, create: true, edit: true, delete: false },
+  advancedReports: { view: false, exportReport: false },
+};
+
+export const GRANULAR_MODULE_DEFINITIONS: Array<{
+  moduleKey: keyof GranularPermissionsMap;
+  title: string;
+  actions: Array<{ key: string; label: string }>;
+}> = [
+  {
+    moduleKey: "inventory",
+    title: "Inventario / Artículos",
+    actions: [
+      { key: "view", label: "Ver listado" },
+      { key: "create", label: "Crear artículo" },
+      { key: "edit", label: "Editar artículo" },
+      { key: "delete", label: "Eliminar artículo" },
+      { key: "viewCost", label: "Ver costo y margen" },
+    ],
+  },
+  {
+    moduleKey: "posSales",
+    title: "Caja / POS",
+    actions: [
+      { key: "view", label: "Ver Caja" },
+      { key: "checkout", label: "Registrar venta / Cobrar" },
+      { key: "applyDiscount", label: "Aplicar descuentos" },
+      { key: "voidSale", label: "Anular ventas" },
+      { key: "viewCost", label: "Ver costo en POS" },
+    ],
+  },
+  {
+    moduleKey: "purchases",
+    title: "Compras y Proveedores",
+    actions: [
+      { key: "view", label: "Ver compras" },
+      { key: "register", label: "Registrar / Escanear factura" },
+      { key: "edit", label: "Editar compras" },
+      { key: "delete", label: "Eliminar compras" },
+    ],
+  },
+  {
+    moduleKey: "advancedReports",
+    title: "Reportes Avanzados",
+    actions: [
+      { key: "view", label: "Ver analíticas" },
+      { key: "exportReport", label: "Exportar Excel / PDF" },
+    ],
+  },
+];
+
 export interface SaasTenant {
   ownerUid: string;
   ownerEmail: string;
@@ -27,6 +101,7 @@ export interface SaasTenant {
   status: SaasTenantStatus;
   expiresAt: string; // "" for sin vencimiento, or YYYY-MM-DD
   modules: SaasModuleFlags;
+  granularPermissions?: GranularPermissionsMap;
   limite_productos: number;
   limite_ventas_mes: number;
   limite_empleados: number;
@@ -44,6 +119,7 @@ export interface EmployeeLink {
   ownerStoreName: string;
   role: "employee";
   active: boolean;
+  granularPermissions?: GranularPermissionsMap;
   createdAt: string;
   updatedAt: string;
 }
@@ -440,3 +516,27 @@ export function validateCanAddEmployee(
   }
   return { ok: true, message: "" };
 }
+
+export function checkGranularPermission(
+  session: ResolvedTenantSession | null,
+  tenant: SaasTenant | null | undefined,
+  moduleKey: keyof GranularPermissionsMap,
+  actionKey: string,
+  isSuperAdmin = false
+): boolean {
+  if (isSuperAdmin) return true;
+  if (session?.role === "owner") {
+    const tenantGp = tenant?.granularPermissions as Record<string, Record<string, boolean>> | undefined;
+    if (tenantGp?.[moduleKey]?.[actionKey] === false) {
+      return false;
+    }
+    return true;
+  }
+  const empPerms = (session?.employeeRecord?.granularPermissions ?? DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS) as unknown as Record<string, Record<string, boolean>>;
+  const modPerms = empPerms?.[moduleKey];
+  if (modPerms && typeof modPerms[actionKey] === "boolean") {
+    return modPerms[actionKey];
+  }
+  return true;
+}
+

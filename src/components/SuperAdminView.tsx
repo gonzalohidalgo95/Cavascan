@@ -25,9 +25,12 @@ import {
 import { formatFirestoreUserError } from "../lib/firebase";
 import { formatARS } from "../lib/storage";
 import {
+  DEFAULT_GRANULAR_PERMISSIONS,
+  GRANULAR_MODULE_DEFINITIONS,
   getPlanPresetConfig,
   isTenantExpired,
   SUPER_ADMIN_EMAIL,
+  type GranularPermissionsMap,
   type PlanRequest,
   type PlanRequestStatus,
   type SaasModuleFlags,
@@ -795,6 +798,66 @@ export default function SuperAdminView({
                             {enabled ? "ON" : "OFF"}
                           </span>
                         </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Granular Sub-Switches */}
+                <div className="flex flex-col gap-2.5 pt-3 border-t border-[#E6DFD5]">
+                  <div className="flex items-center gap-2">
+                    <SlidersHorizontal className="w-4 h-4 text-[#7A1C2E]" />
+                    <h3 className="text-sm font-semibold text-[#171412]">
+                      Sub-interruptores y permisos granulares
+                    </h3>
+                  </div>
+                  <div className="flex flex-col gap-3">
+                    {GRANULAR_MODULE_DEFINITIONS.map((modDef) => {
+                      const currentGranular = draft.granularPermissions ?? DEFAULT_GRANULAR_PERMISSIONS;
+                      const modState = (currentGranular as any)[modDef.moduleKey] || {};
+                      return (
+                        <div
+                          key={modDef.moduleKey}
+                          className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-2"
+                        >
+                          <p className="text-xs font-bold text-[#171412]">
+                            {modDef.title}
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                            {modDef.actions.map((act) => {
+                              const allowed = modState[act.key] !== false;
+                              return (
+                                <button
+                                  key={act.key}
+                                  type="button"
+                                  onClick={() => {
+                                    const nextModState = { ...modState, [act.key]: !allowed };
+                                    const nextGranular = { ...currentGranular, [modDef.moduleKey]: nextModState };
+                                    setDraft({ ...draft, granularPermissions: nextGranular });
+                                  }}
+                                  className={`px-3 py-2 rounded-lg border text-left flex items-center justify-between gap-2 transition-colors ${
+                                    allowed
+                                      ? "bg-white border-[#7A1C2E]/30 text-[#171412]"
+                                      : "bg-[#F2EEE8] border-[#E6DFD5] text-[#6E655F]"
+                                  }`}
+                                >
+                                  <span className="text-xs font-medium truncate">
+                                    {act.label}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                      allowed
+                                        ? "bg-[#7A1C2E] text-white"
+                                        : "bg-[#D9D0C3] text-[#564243]"
+                                    }`}
+                                  >
+                                    {allowed ? "ON" : "OFF"}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
                       );
                     })}
                   </div>

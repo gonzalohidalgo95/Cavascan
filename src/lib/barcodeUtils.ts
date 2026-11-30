@@ -146,6 +146,100 @@ export function isWebSerialSupported(): boolean {
   );
 }
 
+export function isSafariBrowser(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent;
+  const isApple = /Macintosh|iPhone|iPad|iPod/.test(ua);
+  const isWebKit = /WebKit/.test(ua);
+  const isChromeOrEdge = /Chrome|Chromium|Edg|CriOS|OPR/.test(ua);
+  return isApple && isWebKit && !isChromeOrEdge;
+}
+
+export interface BrowserHardwareReport {
+  browserName: string;
+  isChromeOrEdge: boolean;
+  isSafari: boolean;
+  supportsWebSerial: boolean;
+  recommendedMethod: "serial" | "network" | "system";
+  kioskFlagSupported: boolean;
+}
+
+export function detectBrowserHardwareCapabilities(): BrowserHardwareReport {
+  if (typeof navigator === "undefined") {
+    return {
+      browserName: "Desconocido",
+      isChromeOrEdge: false,
+      isSafari: false,
+      supportsWebSerial: false,
+      recommendedMethod: "system",
+      kioskFlagSupported: false,
+    };
+  }
+
+  const ua = navigator.userAgent;
+  const isChrome = /Chrome|Chromium|CriOS/.test(ua) && !/Edg|OPR/.test(ua);
+  const isEdge = /Edg/.test(ua);
+  const isSafari = isSafariBrowser();
+  const supportsWebSerial = isWebSerialSupported();
+
+  let browserName = "Navegador web";
+  if (isEdge) browserName = "Microsoft Edge";
+  else if (isChrome) browserName = "Google Chrome";
+  else if (isSafari) browserName = "Apple Safari";
+  else if (/Firefox/.test(ua)) browserName = "Mozilla Firefox";
+
+  const isChromeOrEdge = isChrome || isEdge;
+  const recommendedMethod: "serial" | "network" | "system" = supportsWebSerial
+    ? "serial"
+    : isSafari
+      ? "network"
+      : "system";
+
+  return {
+    browserName,
+    isChromeOrEdge,
+    isSafari,
+    supportsWebSerial,
+    recommendedMethod,
+    kioskFlagSupported: isChromeOrEdge,
+  };
+}
+
+export function setupSerialHotplugListener(callbacks: {
+  onConnect?: () => void;
+  onDisconnect?: () => void;
+}): () => void {
+  if (typeof navigator === "undefined" || !("serial" in navigator)) {
+    return () => undefined;
+  }
+  const serialObj = (navigator as unknown as { serial: EventTarget }).serial;
+  if (!serialObj || typeof serialObj.addEventListener !== "function") {
+    return () => undefined;
+  }
+
+  const handleConnect = () => {
+    callbacks.onConnect?.();
+  };
+  const handleDisconnect = () => {
+    callbacks.onDisconnect?.();
+  };
+
+  try {
+    serialObj.addEventListener("connect", handleConnect);
+    serialObj.addEventListener("disconnect", handleDisconnect);
+    return () => {
+      try {
+        serialObj.removeEventListener("connect", handleConnect);
+        serialObj.removeEventListener("disconnect", handleDisconnect);
+      } catch {
+        // Ignore removal error
+      }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
 export async function requestAndOpenSerialDevice(
   baudRate = 9600
 ): Promise<SerialPortLike> {

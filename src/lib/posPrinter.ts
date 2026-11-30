@@ -131,19 +131,41 @@ export function saveLocalPosSalesCache(uid: string, sales: PosSale[]): void {
 
 const PRINTER_PREFS_STORAGE_KEY = "cavascan_pos_printer_prefs_v1";
 
+export type PosPrinterConnectionType = "serial" | "network" | "system";
+export type PosFiscalMode = "none" | "afip_electronic_qr" | "afip_fiscal_bridge";
+export type PosFiscalBrand = "hasar" | "epson" | "generic";
+
 export interface PosPrinterPrefs {
+  connectionType: PosPrinterConnectionType;
   baudRate: number;
   usbVendorId?: number;
   usbProductId?: number;
   autoPrintOnConfirm: boolean;
+  autoReconnectUsb: boolean;
   systemPrinterName: string;
+  // Network / IP printing (ideal for Safari, LAN and local bridges)
+  networkEndpoint: string;
+  networkTimeoutMs: number;
+  // AFIP Fiscal Controller & Factura Electrónica
+  fiscalMode: PosFiscalMode;
+  fiscalBridgeUrl: string;
+  fiscalBrand: PosFiscalBrand;
+  fiscalPointOfSale: number;
 }
 
 export function loadLocalPosPrinterPrefs(): PosPrinterPrefs {
   const defaults: PosPrinterPrefs = {
+    connectionType: "serial",
     baudRate: 9600,
     autoPrintOnConfirm: true,
+    autoReconnectUsb: true,
     systemPrinterName: "",
+    networkEndpoint: "http://127.0.0.1:9005/print",
+    networkTimeoutMs: 3500,
+    fiscalMode: "none",
+    fiscalBridgeUrl: "http://127.0.0.1:9005",
+    fiscalBrand: "hasar",
+    fiscalPointOfSale: 1,
   };
   if (typeof localStorage === "undefined") return defaults;
   try {
@@ -151,6 +173,12 @@ export function loadLocalPosPrinterPrefs(): PosPrinterPrefs {
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<PosPrinterPrefs>;
     return {
+      connectionType:
+        parsed.connectionType === "network" ||
+        parsed.connectionType === "system" ||
+        parsed.connectionType === "serial"
+          ? parsed.connectionType
+          : "serial",
       baudRate:
         typeof parsed.baudRate === "number" && parsed.baudRate > 0
           ? parsed.baudRate
@@ -163,10 +191,39 @@ export function loadLocalPosPrinterPrefs(): PosPrinterPrefs {
         typeof parsed.autoPrintOnConfirm === "boolean"
           ? parsed.autoPrintOnConfirm
           : true,
+      autoReconnectUsb:
+        typeof parsed.autoReconnectUsb === "boolean"
+          ? parsed.autoReconnectUsb
+          : true,
       systemPrinterName:
         typeof parsed.systemPrinterName === "string"
           ? parsed.systemPrinterName.slice(0, 80)
           : "",
+      networkEndpoint:
+        typeof parsed.networkEndpoint === "string" && parsed.networkEndpoint.trim()
+          ? parsed.networkEndpoint.trim().slice(0, 200)
+          : "http://127.0.0.1:9005/print",
+      networkTimeoutMs:
+        typeof parsed.networkTimeoutMs === "number" && parsed.networkTimeoutMs > 500
+          ? Math.min(15000, parsed.networkTimeoutMs)
+          : 3500,
+      fiscalMode:
+        parsed.fiscalMode === "afip_electronic_qr" ||
+        parsed.fiscalMode === "afip_fiscal_bridge"
+          ? parsed.fiscalMode
+          : "none",
+      fiscalBridgeUrl:
+        typeof parsed.fiscalBridgeUrl === "string" && parsed.fiscalBridgeUrl.trim()
+          ? parsed.fiscalBridgeUrl.trim().slice(0, 200)
+          : "http://127.0.0.1:9005",
+      fiscalBrand:
+        parsed.fiscalBrand === "epson" || parsed.fiscalBrand === "generic"
+          ? parsed.fiscalBrand
+          : "hasar",
+      fiscalPointOfSale:
+        typeof parsed.fiscalPointOfSale === "number" && parsed.fiscalPointOfSale >= 1
+          ? Math.min(9999, Math.round(parsed.fiscalPointOfSale))
+          : 1,
     };
   } catch {
     return defaults;
@@ -371,15 +428,10 @@ export function buildReceiptPlainText(
   return lines.join("\n");
 }
 
-export async function printEscPosReceiptToSerial(
-  port: SerialPortLike,
+export function buildEscPosReceiptBytes(
   sale: PosSale,
   tpl: PosTicketTemplate
-): Promise<void> {
-  if (!port.writable) {
-    throw new Error("El puerto USB/Serie de la impresora no está listo para escritura.");
-  }
-
+): Uint8Array {
   const cols = tpl.paperWidthMm === 58 ? 32 : 48;
   const hr = "-".repeat(cols);
   const encoder = new TextEncoder();
@@ -580,11 +632,328 @@ export async function printEscPosReceiptToSerial(
     pushBytes(0x1d, 0x56, 0x42, 0x00);
   }
 
+  return new Uint8Array(chunks);
+}
+
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const len = bytes.byteLength;
+  for (let i = 0; i < len; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+export async function printEscPosReceiptToSerial(
+  port: SerialPortLike,
+  sale: PosSale,
+  tpl: PosTicketTemplate
+): Promise<void> {
+  if (!port.writable) {
+    throw new Error("El puerto USB/Serie de la impresora no está listo para escritura.");
+  }
+  const bytes = buildEscPosReceiptBytes(sale, tpl);
   const writer = port.writable.getWriter();
   try {
-    await writer.write(new Uint8Array(chunks));
+    await writer.write(bytes);
   } finally {
     writer.releaseLock();
+  }
+}
+
+export async function printReceiptToNetworkEndpoint(
+  endpoint: string,
+  sale: PosSale,
+  tpl: PosTicketTemplate,
+  timeoutMs = 4000
+): Promise<{ ok: boolean; message?: string }> {
+  const cleanEndpoint = endpoint.trim();
+  if (!cleanEndpoint) {
+    throw new Error("No se especificó la dirección IP o endpoint de red de la impresora.");
+  }
+
+  const rawBytes = buildEscPosReceiptBytes(sale, tpl);
+  const base64Bytes = uint8ArrayToBase64(rawBytes);
+  const plainText = buildReceiptPlainText(sale, tpl);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(cleanEndpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        action: "print_ticket",
+        ticketNumber: sale.ticketNumber,
+        paperWidthMm: tpl.paperWidthMm,
+        total: sale.total,
+        plainText,
+        escPosBase64: base64Bytes,
+        sale,
+        timestamp: new Date().toISOString(),
+      }),
+      signal: controller.signal,
+    });
+
+    clearTimeout(timer);
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(
+        `La impresora de red respondió con error (${res.status}): ${errText || res.statusText}`
+      );
+    }
+    return { ok: true, message: `Ticket #${sale.ticketNumber} impreso por red/IP.` };
+  } catch (err: unknown) {
+    clearTimeout(timer);
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new Error(
+        `Tiempo de espera agotado (${timeoutMs / 1000}s) conectando a ${cleanEndpoint}. Verificá que la impresora o puente local esté encendido.`
+      );
+    }
+    throw err;
+  }
+}
+
+export async function testNetworkPrinterEndpoint(
+  endpoint: string,
+  timeoutMs = 3000
+): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
+  const clean = endpoint.trim();
+  if (!clean) return { ok: false, latencyMs: 0, error: "Endpoint vacío" };
+  const start = performance.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(clean, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "ping", timestamp: Date.now() }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    const latencyMs = Math.round(performance.now() - start);
+    if (!res.ok) {
+      return {
+        ok: false,
+        latencyMs,
+        error: `Servicio respondió con código HTTP ${res.status}`,
+      };
+    }
+    return { ok: true, latencyMs };
+  } catch (err: unknown) {
+    clearTimeout(timer);
+    const latencyMs = Math.round(performance.now() - start);
+    const msg =
+      err instanceof Error
+        ? err.name === "AbortError"
+          ? "Tiempo de espera agotado"
+          : err.message
+        : "Sin conexión con la impresora";
+    return { ok: false, latencyMs, error: msg };
+  }
+}
+
+export interface AfipFiscalTicketPayload {
+  puntoDeVenta: number;
+  tipoComprobante: "TICKET_FACTURA_B" | "TICKET_FACTURA_A" | "TICKET_NO_FISCAL";
+  numeroTicketInterno: number;
+  cliente: {
+    nombre: string;
+    tipoDoc: "DNI" | "CUIT" | "SIN_IDENTIFICAR";
+    nroDoc: string;
+    domicilio?: string;
+  };
+  items: {
+    codigo?: string;
+    descripcion: string;
+    cantidad: number;
+    precioUnitario: number;
+    tasaIva: number; // Ej: 21.0
+    descuentoUnitario?: number;
+    totalItem: number;
+  }[];
+  ajuste: {
+    monto: number;
+    etiqueta: string;
+  };
+  total: number;
+  pagos: {
+    codigoAfip: string;
+    medio: string;
+    importe: number;
+  }[];
+  pieDeTicket?: string;
+  fechaEmision: string;
+}
+
+export function buildAfipFiscalTicketPayload(
+  sale: PosSale,
+  tpl: PosTicketTemplate,
+  prefs: PosPrinterPrefs
+): AfipFiscalTicketPayload {
+  const hasCuit = /^\d{11}$/.test(sale.customerCuitOrDni?.replace(/\D/g, "") || "");
+  const isFacturaA = hasCuit && sale.customerTaxStatus === "RI";
+
+  const mapPaymentToAfipCode = (method: string): string => {
+    const m = method.toLowerCase();
+    if (m.includes("efectivo")) return "01"; // Efectivo
+    if (m.includes("debito") || m.includes("débito")) return "02"; // Débito
+    if (m.includes("credito") || m.includes("crédito")) return "03"; // Crédito
+    if (m.includes("transfer") || m.includes("qr")) return "04"; // Medios electrónicos
+    if (m.includes("cuenta") || m.includes("cte")) return "05"; // Cuenta Corriente
+    return "99"; // Otros
+  };
+
+  return {
+    puntoDeVenta: prefs.fiscalPointOfSale || 1,
+    tipoComprobante: isFacturaA ? "TICKET_FACTURA_A" : "TICKET_FACTURA_B",
+    numeroTicketInterno: sale.ticketNumber,
+    cliente: {
+      nombre: sale.customerName.trim() || "Consumidor Final",
+      tipoDoc: hasCuit ? "CUIT" : sale.customerCuitOrDni ? "DNI" : "SIN_IDENTIFICAR",
+      nroDoc: (sale.customerCuitOrDni || "").replace(/\D/g, ""),
+      domicilio: sale.customerAddress || "",
+    },
+    items: sale.items.map((i) => ({
+      codigo: i.codigoBarra,
+      descripcion: i.variantLabel ? `${i.nombre} (${i.variantLabel})` : i.nombre,
+      cantidad: i.qty,
+      precioUnitario: i.unitPrice,
+      tasaIva: 21.0,
+      descuentoUnitario: i.discountAmount ? i.discountAmount / i.qty : 0,
+      totalItem: i.lineTotal,
+    })),
+    ajuste: {
+      monto: sale.adjustmentAmount,
+      etiqueta: sale.adjustmentLabel || "",
+    },
+    total: sale.total,
+    pagos: sale.payments.map((p) => ({
+      codigoAfip: mapPaymentToAfipCode(p.method),
+      medio: p.method,
+      importe: p.amount,
+    })),
+    pieDeTicket: tpl.footerLine1 || "Gracias por su compra",
+    fechaEmision: new Date().toISOString(),
+  };
+}
+
+export async function sendAfipFiscalTicket(
+  bridgeUrl: string,
+  payload: AfipFiscalTicketPayload,
+  timeoutMs = 6000
+): Promise<{ ok: boolean; fiscalNumber?: string; message?: string }> {
+  const clean = bridgeUrl.trim().replace(/\/+$/, "");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(`${clean}/fiscal/ticket`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) {
+      const err = await res.text().catch(() => "");
+      throw new Error(`Error en controlador fiscal: ${err || res.statusText}`);
+    }
+    const data = (await res.json().catch(() => ({}))) as {
+      fiscalNumber?: string;
+      message?: string;
+    };
+    return {
+      ok: true,
+      fiscalNumber: data.fiscalNumber,
+      message: data.message || `Ticket Fiscal emitido correctamente.`,
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+}
+
+export async function sendAfipFiscalZClosure(
+  bridgeUrl: string,
+  puntoDeVenta = 1,
+  timeoutMs = 8000
+): Promise<{ ok: boolean; zNumber?: string; message?: string }> {
+  const clean = bridgeUrl.trim().replace(/\/+$/, "");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(`${clean}/fiscal/cierre-z`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ puntoDeVenta, fecha: new Date().toISOString() }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) {
+      const err = await res.text().catch(() => "");
+      throw new Error(`Error al emitir Cierre Z fiscal: ${err || res.statusText}`);
+    }
+    const data = (await res.json().catch(() => ({}))) as {
+      zNumber?: string;
+      message?: string;
+    };
+    return {
+      ok: true,
+      zNumber: data.zNumber,
+      message: data.message || `Cierre Z Fiscal realizado con éxito.`,
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+}
+
+export async function testAfipFiscalBridge(
+  bridgeUrl: string,
+  timeoutMs = 3000
+): Promise<{ ok: boolean; latencyMs: number; status?: string; error?: string }> {
+  const clean = bridgeUrl.trim().replace(/\/+$/, "");
+  if (!clean) return { ok: false, latencyMs: 0, error: "URL de puente fiscal vacía" };
+  const start = performance.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(`${clean}/fiscal/status`, {
+      method: "GET",
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    const latencyMs = Math.round(performance.now() - start);
+    if (!res.ok) {
+      return {
+        ok: false,
+        latencyMs,
+        error: `Puente fiscal respondió con código HTTP ${res.status}`,
+      };
+    }
+    const data = (await res.json().catch(() => ({}))) as { status?: string };
+    return { ok: true, latencyMs, status: data.status || "Operativo" };
+  } catch (err: unknown) {
+    clearTimeout(timer);
+    const latencyMs = Math.round(performance.now() - start);
+    return {
+      ok: false,
+      latencyMs,
+      error:
+        err instanceof Error
+          ? err.name === "AbortError"
+            ? "Tiempo de espera agotado"
+            : err.message
+          : "Sin conexión con el puente fiscal",
+    };
   }
 }
 

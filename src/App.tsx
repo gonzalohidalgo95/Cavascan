@@ -16,6 +16,7 @@ import {
   Download,
   FileUp,
   History,
+  Home,
   LayoutGrid,
   ListChecks,
   Lock,
@@ -206,6 +207,7 @@ import {
 } from "./lib/saasStore";
 import { logTenantAuditEvent } from "./lib/auditLogStore";
 import {
+  checkGranularPermission,
   checkTenantAccess,
   isModuleEnabledForTenant,
   isSuperAdminEmail,
@@ -222,6 +224,7 @@ import { useBackgroundScanQueue } from "./hooks/useBackgroundScanQueue";
 import { useListImport } from "./hooks/useListImport";
 import { useWineCacheSync } from "./hooks/useWineCacheSync";
 import CameraScanner from "./components/CameraScanner";
+import DashboardView, { type DashboardNavigateOptions } from "./components/DashboardView";
 import InventoryView from "./components/InventoryView";
 import LandingPageView from "./components/LandingPageView";
 import ManualArticleView from "./components/ManualArticleView";
@@ -301,14 +304,14 @@ function AuthenticatedCavaScanApp() {
   const [pendingReqSent, setPendingReqSent] = useState(false);
   const [pendingReqError, setPendingReqError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<AppTab>("articles");
+  const [activeTab, setActiveTab] = useState<AppTab>("dashboard");
   const [articlesSubTab, setArticlesSubTab] = useState<ArticlesSubTab>("scanner");
   const [suppliersSubTab, setSuppliersSubTab] = useState<SuppliersSubTab>("list");
   const [customersSubTab, setCustomersSubTab] = useState<CustomersSubTab>("list");
   const [purchasesSubTab, setPurchasesSubTab] = useState<PurchasesSubTab>("register");
   const [expandedSidebarGroup, setExpandedSidebarGroup] = useState<
     "articles" | "suppliers" | "customers" | "purchases" | null
-  >("articles");
+  >(null);
   const [showMobileModulesDrawer, setShowMobileModulesDrawer] = useState(false);
 
   const [captureMode, setCaptureMode] = useState<ScannerCaptureMode>("photo_batch");
@@ -535,6 +538,13 @@ function AuthenticatedCavaScanApp() {
   const canUseCustomers = isModuleEnabledForTenant(tenantEntitlement, "customers", isSuperAdmin);
   const canUsePurchases = isModuleEnabledForTenant(tenantEntitlement, "purchases", isSuperAdmin);
   const canUseEmployees = isModuleEnabledForTenant(tenantEntitlement, "employees", isSuperAdmin);
+  const canViewCost = checkGranularPermission(
+    tenantSession,
+    tenantEntitlement,
+    "inventory",
+    "viewCost",
+    isSuperAdmin
+  );
 
   const renderBlockedModuleMessage = (moduleName: string) => (
     <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 sm:p-12 text-center flex flex-col items-center gap-4 max-w-lg mx-auto my-12 shadow-sm">
@@ -731,7 +741,7 @@ function AuthenticatedCavaScanApp() {
         setActiveTab("pos");
       }
     } else if (activeTab === "superadmin" && !isSuperAdmin) {
-      setActiveTab("articles");
+      setActiveTab("dashboard");
     }
   }, [activeTab, articlesSubTab, isEmployee, isSuperAdmin, tenantSessionReady, userUid]);
 
@@ -1753,6 +1763,94 @@ function AuthenticatedCavaScanApp() {
       return { id: existing.id, merged: true, wine: merged, persisted };
     },
     [handleWineScanned, isEmployee, queueWineSaveLocalFirst, tenantUid]
+  );
+
+  const handleCreateWinesFromInvoice = useCallback(
+    async (
+      items: Array<{
+        tempKey: string;
+        nombre: string;
+        bodega: string;
+        varietal: string;
+        tipo: string;
+        volumen: string;
+        codigoBarra: string;
+        unidadesPorCaja: number;
+        costo: number | null;
+        supplierId: string;
+        supplierName: string;
+        notas: string;
+      }>
+    ): Promise<Record<string, string>> => {
+      if (isEmployee) {
+        throw new Error("Solo el administrador puede dar de alta artículos desde compras.");
+      }
+      const createdIds: Record<string, string> = {};
+      const persistPromises: Array<Promise<boolean>> = [];
+      const nowIso = new Date().toISOString();
+
+      for (const item of items) {
+        const quotaCheck = validateCanCreateProduct(
+          tenantEntitlement,
+          winesRef.current.length,
+          isSuperAdmin
+        );
+        if (!quotaCheck.ok) {
+          throw new Error(quotaCheck.message);
+        }
+        const newId = sanitizeFirestoreId(
+          `wine_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          "wine"
+        );
+        const rawWine: WineItem = {
+          id: newId,
+          nombre: item.nombre.trim().slice(0, 180) || "Artículo nuevo",
+          bodega: item.bodega.trim().slice(0, 140),
+          varietal: item.varietal.trim().slice(0, 100),
+          tipo: item.tipo || "Otro",
+          cosecha: "",
+          region: "",
+          volumen: item.volumen.trim().slice(0, 40) || "750 ml",
+          costo: item.costo !== null && item.costo > 0 ? Math.round(item.costo * 100) / 100 : null,
+          precio: null,
+          precioMayorista: null,
+          precioEtiqueta: null,
+          cantidad: 0,
+          fuentePrecio: "",
+          productoUrl: "",
+          notas: item.notas.trim().slice(0, 300),
+          scannedImageDataUrl: "",
+          storeImageDataUrl: "",
+          storeImageUrl: "",
+          activeImage: "scanned",
+          scannedAt: nowIso,
+          updatedAt: nowIso,
+          enriched: false,
+          outOfStock: true,
+          codigoBarra: item.codigoBarra.trim(),
+          unidadesPorCaja: Math.max(1, Math.round(item.unidadesPorCaja || 6)),
+          supplierIds: item.supplierId ? [item.supplierId] : [],
+          supplierNames: item.supplierName ? [item.supplierName] : [],
+          priceHistory: [],
+        };
+        const withHistory = appendWinePriceHistoryIfChanged(
+          null,
+          rawWine,
+          "Alta automática desde factura escaneada"
+        );
+        const res = handleWineScanned(withHistory, false);
+        createdIds[item.tempKey] = res.id;
+        if (res.persisted) {
+          persistPromises.push(res.persisted);
+        }
+      }
+
+      if (persistPromises.length > 0) {
+        await Promise.allSettled(persistPromises);
+      }
+      return createdIds;
+    },
+    [handleWineScanned, isEmployee, isSuperAdmin, tenantEntitlement]
   );
 
   const handleUpdateWine = useCallback(
@@ -3943,6 +4041,7 @@ function AuthenticatedCavaScanApp() {
   );
 
   const activeTabLabel = (() => {
+    if (activeTab === "dashboard") return "Panel Principal · Inicio";
     if (activeTab === "articles") {
       if (articlesSubTab === "manual") return "Artículos · Agregar manual";
       if (articlesSubTab === "inventory") return "Artículos · Inventario";
@@ -3962,6 +4061,7 @@ function AuthenticatedCavaScanApp() {
       return "Clientes · Listado";
     }
     if (activeTab === "purchases") {
+      if (purchasesSubTab === "scan_invoice") return "Compras · Escanear factura";
       return purchasesSubTab === "control"
         ? "Compras · Control de compras"
         : "Compras · Registro de compras";
@@ -4122,6 +4222,20 @@ function AuthenticatedCavaScanApp() {
                 </>
               ) : (
                 <>
+                  {/* 0. INICIO / PANEL PRINCIPAL */}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("dashboard")}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors text-left ${
+                      activeTab === "dashboard"
+                        ? "bg-[#7A1C2E] text-white font-semibold shadow-sm"
+                        : "text-[#564243] font-medium hover:bg-[#eae8e5] hover:text-[#171412]"
+                    }`}
+                  >
+                    <Home className="w-4 h-4 shrink-0" />
+                    <span className="truncate">Inicio</span>
+                  </button>
+
                   {/* 1. ARTICULOS */}
                   <div className="flex flex-col">
                     <button
@@ -4378,6 +4492,20 @@ function AuthenticatedCavaScanApp() {
                           }`}
                         >
                           Registro de compras
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTab("purchases");
+                            setPurchasesSubTab("scan_invoice");
+                          }}
+                          className={`w-full px-2.5 py-1.5 rounded-md text-xs text-left truncate ${
+                            activeTab === "purchases" && purchasesSubTab === "scan_invoice"
+                              ? "bg-[#7A1C2E]/12 text-[#7A1C2E] font-semibold"
+                              : "text-[#564243] hover:bg-[#eae8e5]"
+                          }`}
+                        >
+                          Escanear factura
                         </button>
                         <button
                           type="button"
@@ -4809,7 +4937,7 @@ function AuthenticatedCavaScanApp() {
               <button
                 type="button"
                 onClick={() =>
-                  isEmployee ? setActiveTab("pos") : handleOpenArticlesSection("scanner")
+                  isEmployee ? setActiveTab("pos") : setActiveTab("dashboard")
                 }
                 className="font-editorial text-2xl font-bold tracking-tight text-[#171412] whitespace-nowrap shrink-0"
               >
@@ -4860,6 +4988,17 @@ function AuthenticatedCavaScanApp() {
                   </>
                 ) : (
                   <>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("dashboard")}
+                      className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                        activeTab === "dashboard"
+                          ? "border-[#7A1C2E] text-[#171412] font-semibold"
+                          : "border-transparent hover:text-[#171412]"
+                      }`}
+                    >
+                      Inicio
+                    </button>
                     <button
                       type="button"
                       onClick={() => setActiveTab("articles")}
@@ -5286,6 +5425,58 @@ function AuthenticatedCavaScanApp() {
               </button>
             </div>
 
+            {/* 0. PANEL PRINCIPAL / INICIO */}
+            {!isEmployee && activeTab === "dashboard" && (
+              <DashboardView
+                tenantUid={tenantUid || "default"}
+                storeTitle={
+                  publishedCatalog?.storeName ||
+                  posConfig.storeTitle ||
+                  tenantEntitlement?.storeName ||
+                  "Mi Comercio"
+                }
+                userDisplayName={
+                  user?.displayName || user?.email?.split("@")[0] || "Comercio"
+                }
+                isEmployee={isEmployee}
+                canUsePos={canUsePos}
+                canUseInventory={canUseInventory}
+                canUsePurchases={canUsePurchases}
+                canUseSuppliers={canUseSuppliers}
+                canUseCustomers={canUseCustomers}
+                canUseWebOrders={canUseWebOrders}
+                canUseCatalog={canUseCatalog}
+                canUseAdvancedReports={canUseAdvancedReports}
+                canViewCost={canViewCost}
+                wines={wines}
+                posSales={posSales}
+                purchases={purchases}
+                webOrders={webOrders}
+                promotions={promotions}
+                publishedCatalog={publishedCatalog}
+                posConfig={posConfig}
+                supplierAlertsSummary={supplierAlertsSummary}
+                customerAlertsSummary={customerAlertsSummary}
+                onNavigate={(tab: AppTab, options?: DashboardNavigateOptions) => {
+                  setActiveTab(tab);
+                  if (options?.articlesSubTab) setArticlesSubTab(options.articlesSubTab);
+                  if (options?.suppliersSubTab) setSuppliersSubTab(options.suppliersSubTab);
+                  if (options?.customersSubTab) setCustomersSubTab(options.customersSubTab);
+                  if (options?.purchasesSubTab) setPurchasesSubTab(options.purchasesSubTab);
+                  if (
+                    tab === "articles" ||
+                    tab === "suppliers" ||
+                    tab === "customers" ||
+                    tab === "purchases"
+                  ) {
+                    setExpandedSidebarGroup(tab);
+                  }
+                }}
+                onOpenExport={() => openExportModal(null)}
+                onTriggerSystemPrint={handleTriggerSystemPrint}
+              />
+            )}
+
             {/* 1. ARTICULOS */}
             {activeTab === "articles" && (
               canUseInventory ? (
@@ -5549,6 +5740,7 @@ function AuthenticatedCavaScanApp() {
                   onSavePurchase={handleSavePurchase}
                   onDeletePurchase={handleDeletePurchase}
                   onQuickCreateSupplier={handleSaveSupplier}
+                  onCreateWinesFromInvoice={handleCreateWinesFromInvoice}
                   onGoToPayPurchase={(supId, purchaseId) => {
                     setPreselectedPurchaseSupplierId(supId);
                     setPreselectedPaymentTarget({ supplierId: supId, purchaseId });
@@ -5579,6 +5771,13 @@ function AuthenticatedCavaScanApp() {
                   onVoidSale={handleVoidPosSale}
                   onTriggerSystemPrint={handleTriggerSystemPrint}
                   onGoToPos={() => setActiveTab("pos")}
+                  tenantUid={tenantUid || userUid || "local"}
+                  operatorName={
+                    tenantSession?.employeeRecord?.displayName ||
+                    user?.displayName ||
+                    user?.email ||
+                    "Cajero"
+                  }
                 />
               ) : (
                 <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 text-center flex flex-col items-center gap-3">
@@ -5613,6 +5812,13 @@ function AuthenticatedCavaScanApp() {
                   pendingWebOrder={pendingWebOrderForPos}
                   onClearPendingWebOrder={() => setPendingWebOrderForPos(null)}
                   onWebOrderBilled={handleWebOrderBilled}
+                  tenantUid={tenantUid || userUid || "local"}
+                  operatorName={
+                    tenantSession?.employeeRecord?.displayName ||
+                    user?.displayName ||
+                    user?.email ||
+                    "Cajero"
+                  }
                 />
               ) : (
                 <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 text-center flex flex-col items-center gap-3">
@@ -5826,6 +6032,19 @@ function AuthenticatedCavaScanApp() {
             <div className="grid grid-cols-5 items-center h-15">
               <button
                 type="button"
+                onClick={() => setActiveTab("dashboard")}
+                className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                  activeTab === "dashboard" ? "text-[#7A1C2E]" : "text-[#6E655F]"
+                }`}
+              >
+                <Home className="w-5 h-5" />
+                <span className="text-[10px] font-semibold whitespace-nowrap">
+                  Inicio
+                </span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setActiveTab("articles")}
                 className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
                   activeTab === "articles" ? "text-[#7A1C2E]" : "text-[#6E655F]"
@@ -5834,19 +6053,6 @@ function AuthenticatedCavaScanApp() {
                 <Package className="w-5 h-5" />
                 <span className="text-[10px] font-medium whitespace-nowrap">
                   Artículos
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveTab("purchases")}
-                className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
-                  activeTab === "purchases" ? "text-[#7A1C2E]" : "text-[#6E655F]"
-                }`}
-              >
-                <ShoppingBag className="w-5 h-5" />
-                <span className="text-[10px] font-medium whitespace-nowrap">
-                  Compras
                 </span>
               </button>
 
@@ -5880,6 +6086,7 @@ function AuthenticatedCavaScanApp() {
                 type="button"
                 onClick={() => setShowMobileModulesDrawer(true)}
                 className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                  activeTab === "purchases" ||
                   activeTab === "suppliers" ||
                   activeTab === "customers" ||
                   activeTab === "promotions" ||
@@ -5930,6 +6137,30 @@ function AuthenticatedCavaScanApp() {
             </div>
 
             <div className="grid grid-cols-2 gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("purchases");
+                  setPurchasesSubTab("register");
+                  setShowMobileModulesDrawer(false);
+                }}
+                className="p-3 rounded-xl border border-[#E6DFD5] bg-white text-left font-semibold flex items-center gap-2 text-[#171412]"
+              >
+                <ShoppingBag className="w-4 h-4 text-[#7A1C2E] shrink-0" />
+                <span>Compras</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("purchases");
+                  setPurchasesSubTab("scan_invoice");
+                  setShowMobileModulesDrawer(false);
+                }}
+                className="p-3 rounded-xl border border-[#E6DFD5] bg-white text-left font-semibold flex items-center gap-2 text-[#171412]"
+              >
+                <Camera className="w-4 h-4 text-[#7A1C2E] shrink-0" />
+                <span>Escanear factura</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -6174,6 +6405,8 @@ function AuthenticatedCavaScanApp() {
         <ListImportModal
           phase={listImport.phase}
           fileName={listImport.fileName}
+          pendingPdfConfig={listImport.pendingPdfConfig}
+          lastPdfSession={listImport.lastPdfSession}
           extractProgress={listImport.extractProgress}
           errorMessage={listImport.errorMessage}
           items={listImport.items}
@@ -6208,6 +6441,12 @@ function AuthenticatedCavaScanApp() {
               ).catch(() => undefined);
             }
             void listImport.processFile(file, opts);
+          }}
+          onConfirmPdfRange={(startPage, endPage, useTextFast) => {
+            void listImport.confirmPdfRangeExtraction(startPage, endPage, useTextFast);
+          }}
+          onProcessNextPdfBatch={() => {
+            void listImport.processNextPdfBatch();
           }}
           onToggleSelect={listImport.toggleItemSelected}
           onSelectNonDuplicates={listImport.selectAllNonDuplicates}

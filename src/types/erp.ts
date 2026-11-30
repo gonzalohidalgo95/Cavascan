@@ -9,7 +9,97 @@ export type SuppliersSubTab = "add" | "list" | "debts" | "payments";
 
 export type CustomersSubTab = "add" | "list" | "debts" | "credit_notes";
 
-export type PurchasesSubTab = "register" | "control";
+export type PurchasesSubTab = "register" | "scan_invoice" | "control";
+
+export interface ScannedInvoiceTax {
+  presetId?: string;
+  label: string;
+  kind: "percent" | "fixed";
+  rateOrAmount: number;
+  amount: number;
+}
+
+export interface ScannedInvoiceItem {
+  rawDescription: string;
+  nombre: string;
+  bodega: string;
+  varietal: string;
+  tipo: string;
+  volumen: string;
+  codigoBarra: string;
+  codigoProveedor: string;
+  entryMode: "box" | "unit";
+  quantity: number;
+  unitsPerBox: number;
+  priceInputMode: "box" | "unit";
+  unitPrice: number;
+  discountPercent: number | null;
+  priceIncludesTax: boolean;
+  lineSubtotalNet: number;
+}
+
+export interface ScannedInvoiceResult {
+  supplier: {
+    name: string;
+    cuit: string;
+    phone: string;
+    address: string;
+    email: string;
+  };
+  receipt: {
+    receiptType: PurchaseReceiptType;
+    receiptNumber: string;
+    purchaseDate: string;
+    paymentTerm: PaymentTermType;
+    termDays: number;
+    dueDate: string;
+    notes: string;
+  };
+  items: ScannedInvoiceItem[];
+  taxes: ScannedInvoiceTax[];
+  summary: {
+    netSubtotal: number;
+    discountTotal: number;
+    taxTotal: number;
+    printedTotal: number;
+  };
+  warnings?: string[];
+}
+
+export interface ImportedPurchaseDraftLine {
+  wineId: string;
+  nombre: string;
+  codigoBarra: string;
+  entryMode: "unit" | "box";
+  boxCount: number;
+  unitsPerBox: number;
+  priceIncludesTax: boolean;
+  priceInputMode: "unit" | "box";
+  enteredPrice: number;
+}
+
+export interface ImportedPurchaseDraftTax {
+  id: string;
+  label: string;
+  kind: "percent" | "fixed";
+  rateOrAmount: number;
+  enabled: boolean;
+  isCustom?: boolean;
+}
+
+export interface ImportedPurchaseDraft {
+  draftId: string;
+  supplierId: string;
+  purchaseDate: string;
+  receiptType: PurchaseReceiptType;
+  receiptNumber: string;
+  paymentTerm: PaymentTermType;
+  customTermDays: number;
+  dueDate: string;
+  notes: string;
+  lines: ImportedPurchaseDraftLine[];
+  taxes: ImportedPurchaseDraftTax[];
+}
 
 export type PaymentTermType =
   | "immediate"
@@ -589,4 +679,6 @@ export function sanitizeErpAlertConfig(
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : undefined,
   };
 }
+
+export * from "./cashShift";
 

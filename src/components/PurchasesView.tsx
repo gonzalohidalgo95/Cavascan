@@ -16,6 +16,7 @@ import {
   Receipt,
   RefreshCw,
   ScanBarcode,
+  ScanLine,
   Search,
   Trash2,
   X,
@@ -29,6 +30,7 @@ import {
   PURCHASE_RECEIPT_TYPES,
   PURCHASE_TAX_PRESETS,
   resolveTermDays,
+  type ImportedPurchaseDraft,
   type PaymentTermType,
   type PurchasePriceDecision,
   type PurchaseReceiptType,
@@ -49,6 +51,7 @@ import {
 } from "../lib/barcodeUtils";
 import { formatARS, matchesWineSearch } from "../lib/storage";
 import BarcodeCameraModal from "./BarcodeCameraModal";
+import PurchaseInvoiceScannerTab from "./PurchaseInvoiceScannerTab";
 
 interface DraftTaxConfig {
   id: string;
@@ -99,6 +102,22 @@ interface PurchasesViewProps {
   onQuickCreateSupplier: (
     supplier: Omit<Supplier, "createdAt" | "updatedAt">
   ) => Promise<Supplier>;
+  onCreateWinesFromInvoice?: (
+    items: Array<{
+      tempKey: string;
+      nombre: string;
+      bodega: string;
+      varietal: string;
+      tipo: string;
+      volumen: string;
+      codigoBarra: string;
+      unidadesPorCaja: number;
+      costo: number | null;
+      supplierId: string;
+      supplierName: string;
+      notas: string;
+    }>
+  ) => Promise<Record<string, string>>;
   onGoToPayPurchase: (supplierId: string, purchaseId: string) => void;
   onGoToManualArticle: () => void;
   pendingPurchaseIds?: Set<string>;
@@ -159,6 +178,7 @@ export default function PurchasesView({
   onSavePurchase,
   onDeletePurchase,
   onQuickCreateSupplier,
+  onCreateWinesFromInvoice,
   onGoToPayPurchase,
   onGoToManualArticle,
   pendingPurchaseIds,
@@ -345,6 +365,82 @@ export default function PurchasesView({
     setLines([]);
     setTaxes(buildInitialTaxes(null));
   };
+
+  const applyImportedPurchaseDraft = useCallback(
+    (draft: ImportedPurchaseDraft) => {
+      onClearEditingPurchase();
+      setSupplierId(draft.supplierId);
+      setPurchaseDate(draft.purchaseDate);
+      setReceiptType(draft.receiptType);
+      setReceiptNumber(draft.receiptNumber);
+      setPaymentTerm(draft.paymentTerm);
+      setCustomTermDaysStr(String(draft.customTermDays || 30));
+      setDueDate(draft.dueDate || draft.purchaseDate);
+      setPaidImmediately(draft.paymentTerm === "immediate");
+      setAdvancePaidStr("");
+      setStockApplied(true);
+      setNotes(draft.notes);
+
+      const nextLines: DraftPurchaseLine[] = draft.lines.map((l, idx) => ({
+        lineId: `line_scan_${idx}_${Date.now()}`,
+        wineId: l.wineId,
+        nombre: l.nombre,
+        codigoBarra: l.codigoBarra,
+        entryMode: l.entryMode,
+        boxCount: l.boxCount,
+        unitsPerBox: l.unitsPerBox,
+        priceIncludesTax: l.priceIncludesTax,
+        priceInputMode: l.priceInputMode,
+        enteredPrice: l.enteredPrice,
+      }));
+      setLines(nextLines);
+      setTaxes(draft.taxes);
+
+      const activeTaxes = draft.taxes
+        .filter((t) => t.enabled)
+        .map((t) => ({
+          id: t.id,
+          label: t.label,
+          kind: t.kind,
+          rateOrAmount: Math.max(0, Number(t.rateOrAmount) || 0),
+        }));
+      const computed = computePurchaseTotals(
+        nextLines.map((l) => ({
+          wineId: l.wineId,
+          nombre: l.nombre,
+          codigoBarra: l.codigoBarra,
+          entryMode: l.entryMode,
+          boxCount: l.boxCount,
+          unitsPerBox: l.unitsPerBox,
+          priceIncludesTax: l.priceIncludesTax,
+          priceInputMode: l.priceInputMode,
+          enteredPrice: l.enteredPrice,
+        })),
+        activeTaxes
+      );
+
+      setPaymentSchedule(
+        draft.paymentTerm === "immediate"
+          ? []
+          : [
+              {
+                id: `sch_${Date.now()}`,
+                dueDate: draft.dueDate || draft.purchaseDate,
+                amount: computed.total,
+                note: formatPaymentTermLabel(draft.paymentTerm, draft.customTermDays),
+                paid: false,
+              },
+            ]
+      );
+
+      setNotice({
+        type: "ok",
+        text: "Comprobante escaneado transferido a Registro de compras. Revisá los valores y pulsá «Registrar compra» para sumar stock y revisar precios.",
+      });
+      onChangeSubTab("register");
+    },
+    [onChangeSubTab, onClearEditingPurchase]
+  );
 
   const resolvedTermDays = resolveTermDays(
     paymentTerm,
@@ -1034,7 +1130,7 @@ export default function PurchasesView({
           <button
             type="button"
             onClick={() => onChangeSubTab("register")}
-            className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+            className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
               activeSubTab === "register"
                 ? "bg-[#7A1C2E] text-white"
                 : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#564243] hover:bg-[#F2EEE8]"
@@ -1045,8 +1141,20 @@ export default function PurchasesView({
           </button>
           <button
             type="button"
+            onClick={() => onChangeSubTab("scan_invoice")}
+            className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+              activeSubTab === "scan_invoice"
+                ? "bg-[#7A1C2E] text-white"
+                : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#564243] hover:bg-[#F2EEE8]"
+            }`}
+          >
+            <ScanLine className="w-4 h-4" />
+            <span>Escanear factura</span>
+          </button>
+          <button
+            type="button"
             onClick={() => onChangeSubTab("control")}
-            className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+            className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
               activeSubTab === "control"
                 ? "bg-[#7A1C2E] text-white"
                 : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#564243] hover:bg-[#F2EEE8]"
@@ -2146,7 +2254,23 @@ export default function PurchasesView({
         </form>
       )}
 
-      {/* SUB-TAB 2: CONTROL DE COMPRAS */}
+      {/* SUB-TAB 2: ESCANEAR FACTURA (SUBANEXO INTELIGENTE) */}
+      {activeSubTab === "scan_invoice" && (
+        <PurchaseInvoiceScannerTab
+          suppliers={suppliers}
+          wines={wines}
+          onQuickCreateSupplier={onQuickCreateSupplier}
+          onCreateWinesFromInvoice={
+            onCreateWinesFromInvoice ??
+            (async () => {
+              throw new Error("No está habilitada la creación automática de artículos.");
+            })
+          }
+          onApplyDraftToRegister={applyImportedPurchaseDraft}
+        />
+      )}
+
+      {/* SUB-TAB 3: CONTROL DE COMPRAS */}
       {activeSubTab === "control" && (
         <div className="flex flex-col gap-4">
           {/* Filters */}

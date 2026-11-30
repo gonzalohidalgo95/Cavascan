@@ -508,6 +508,63 @@ function enqueueWineWrite<T>(wineId: string, task: () => Promise<T>): Promise<T>
   return next;
 }
 
+function isFirestoreTimestampValue(val: unknown): boolean {
+  return (
+    val instanceof Timestamp ||
+    Boolean(val && typeof (val as { toDate?: unknown }).toDate === "function")
+  );
+}
+
+function isValidScannedAtString(val: unknown): boolean {
+  return typeof val === "string" && val.trim().length >= 1 && val.trim().length <= 64;
+}
+
+const ALLOWED_WINE_DOC_KEYS = new Set<string>([
+  "id", "ownerId", "nombre", "bodega", "varietal", "tipo",
+  "cosecha", "region", "volumen",
+  "costo", "markupMode", "markupValue", "precio", "precioMayorista",
+  "wholesaleMarkupMode", "wholesaleMarkupValue", "precioSugeridoBodega", "precioEtiqueta",
+  "cantidad", "fuentePrecio", "productoUrl", "notas",
+  "scannedImageDataUrl", "storeImageDataUrl", "storeImageUrl",
+  "activeImage", "scannedAt", "enriched", "outOfStock", "codigoBarra",
+  "codigoBarraCaja", "unidadesPorCaja", "variants",
+  "supplierIds", "supplierNames", "priceHistory", "createdAt", "updatedAt",
+]);
+
+function buildWineUpdatePayload(
+  existingData: Record<string, unknown> | undefined,
+  mutableFields: Record<string, unknown>,
+  fallbackScannedAt: unknown
+): Record<string, unknown> {
+  const needsCreatedAtHeal =
+    !existingData || !isFirestoreTimestampValue(existingData.createdAt);
+  const needsScannedAtHeal =
+    !existingData || !isValidScannedAtString(existingData.scannedAt);
+  return {
+    ...mutableFields,
+    ...(needsCreatedAtHeal ? { createdAt: serverTimestamp() } : {}),
+    ...(needsScannedAtHeal ? { scannedAt: fallbackScannedAt } : {}),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function summarizeExistingWineDiag(
+  existingData: Record<string, unknown> | undefined,
+  expectedId: string,
+  expectedUid: string
+): string {
+  if (!existingData) return "existing=none";
+  const keys = Object.keys(existingData);
+  const extraKeys = keys.filter((k) => !ALLOWED_WINE_DOC_KEYS.has(k));
+  return [
+    `exIdMatch=${existingData.id === expectedId}`,
+    `exOwnerMatch=${existingData.ownerId === expectedUid}`,
+    `exCreatedTs=${isFirestoreTimestampValue(existingData.createdAt)}`,
+    `exScannedOk=${isValidScannedAtString(existingData.scannedAt)}`,
+    `extraKeys=${extraKeys.length > 0 ? extraKeys.slice(0, 5).join("|") : "0"}`,
+  ].join(",");
+}
+
 async function readWineDocPreferServer(
   ref: ReturnType<typeof doc>
 ) {
@@ -562,16 +619,10 @@ export async function createWineInFirestore(uid: string, wine: WineItem): Promis
         if (serverSnap && serverSnap.exists()) {
           stage = "existing_update";
           const existingData = serverSnap.data() as Record<string, unknown> | undefined;
-          await updateDoc(ref, {
-            ...mutableFields,
-            ...(existingData && existingData.createdAt === undefined
-              ? { createdAt: serverTimestamp() }
-              : {}),
-            ...(existingData && existingData.scannedAt === undefined
-              ? { scannedAt: fields.scannedAt }
-              : {}),
-            updatedAt: serverTimestamp(),
-          });
+          await updateDoc(
+            ref,
+            buildWineUpdatePayload(existingData, mutableFields, fields.scannedAt)
+          );
         } else {
           stage = "create_set";
           throw createErr;
@@ -612,6 +663,7 @@ export async function updateWineInFirestore(uid: string, wine: WineItem): Promis
       },
     ];
     let stage = "get_existing";
+    let existingDiag = "";
     try {
       const snap = await readWineDocPreferServer(ref);
       if (!snap.exists()) {
@@ -632,16 +684,11 @@ export async function updateWineInFirestore(uid: string, wine: WineItem): Promis
           if (serverSnap && serverSnap.exists()) {
             stage = "fallback_update";
             const existingData = serverSnap.data() as Record<string, unknown> | undefined;
-            await updateDoc(ref, {
-              ...mutableFields,
-              ...(existingData && existingData.createdAt === undefined
-                ? { createdAt: serverTimestamp() }
-                : {}),
-              ...(existingData && existingData.scannedAt === undefined
-                ? { scannedAt: fields.scannedAt }
-                : {}),
-              updatedAt: serverTimestamp(),
-            });
+            existingDiag = summarizeExistingWineDiag(existingData, id, uid);
+            await updateDoc(
+              ref,
+              buildWineUpdatePayload(existingData, mutableFields, fields.scannedAt)
+            );
           } else {
             throw writeErr;
           }
@@ -652,19 +699,21 @@ export async function updateWineInFirestore(uid: string, wine: WineItem): Promis
 
       stage = "update_doc";
       const existingData = snap.data() as Record<string, unknown> | undefined;
-      await updateDoc(ref, {
-        ...mutableFields,
-        ...(existingData && existingData.createdAt === undefined
-          ? { createdAt: serverTimestamp() }
-          : {}),
-        ...(existingData && existingData.scannedAt === undefined
-          ? { scannedAt: fields.scannedAt }
-          : {}),
-        updatedAt: serverTimestamp(),
-      });
+      existingDiag = summarizeExistingWineDiag(existingData, id, uid);
+      await updateDoc(
+        ref,
+        buildWineUpdatePayload(existingData, mutableFields, fields.scannedAt)
+      );
       void syncWineStockToPublishedCatalogs(uid, stockSyncPayload);
     } catch (error) {
-      const diag = `stage=${stage},ownerMatch=${auth.currentUser?.uid === uid},verified=${Boolean(auth.currentUser?.emailVerified)}`;
+      const diag = [
+        `stage=${stage}`,
+        `ownerMatch=${auth.currentUser?.uid === uid}`,
+        `verified=${Boolean(auth.currentUser?.emailVerified)}`,
+        existingDiag,
+      ]
+        .filter(Boolean)
+        .join(",");
       const wrappedError =
         error instanceof Error
           ? new Error(`${error.message} [${diag}]`)
@@ -2883,7 +2932,10 @@ export async function fetchPublicCatalog(
 const VALID_SINGLE_PAY_METHODS: readonly PosSinglePaymentMethod[] = [
   "Efectivo",
   "Transferencia",
-  "QR",
+  "QR Mercado Pago",
+  "QR Cuenta DNI",
+  "QR MODO",
+  "QR Otros",
   "Posnet Debito",
   "Posnet Credito",
   "Cuenta Corriente",
@@ -2963,8 +3015,9 @@ function docToPosSale(docId: string, data: Record<string, unknown>): PosSale {
   const rawPayments = Array.isArray(data.payments) ? data.payments : [];
   const payments: PosPaymentSplit[] = rawPayments.slice(0, 6).map((p) => {
     const row = (p ?? {}) as Record<string, unknown>;
-    const method = VALID_SINGLE_PAY_METHODS.includes(row.method as PosSinglePaymentMethod)
-      ? (row.method as PosSinglePaymentMethod)
+    const rawMethod = row.method === ("QR" as any) ? "QR Otros" : row.method;
+    const method = VALID_SINGLE_PAY_METHODS.includes(rawMethod as PosSinglePaymentMethod)
+      ? (rawMethod as PosSinglePaymentMethod)
       : "Efectivo";
     return {
       method,
@@ -2973,10 +3026,11 @@ function docToPosSale(docId: string, data: Record<string, unknown>): PosSale {
     };
   });
 
+  const rawPayMethod = data.paymentMethod === ("QR" as any) ? "QR Otros" : data.paymentMethod;
   const paymentMethod: PosPaymentMethod = VALID_PAY_METHODS.includes(
-    data.paymentMethod as PosPaymentMethod
+    rawPayMethod as PosPaymentMethod
   )
-    ? (data.paymentMethod as PosPaymentMethod)
+    ? (rawPayMethod as PosPaymentMethod)
     : "Efectivo";
 
   const createdAt = timestampToIso(data.createdAt);
@@ -4382,16 +4436,10 @@ export async function savePurchaseWithStockInFirestore(
         ...mutableWineFields
       } = fields;
 
-      batch.update(wineRef, {
-        ...mutableWineFields,
-        ...(existingData && existingData.createdAt === undefined
-          ? { createdAt: serverTimestamp() }
-          : {}),
-        ...(existingData && existingData.scannedAt === undefined
-          ? { scannedAt: normalizedScannedAt }
-          : {}),
-        updatedAt: serverTimestamp(),
-      });
+      batch.update(
+        wineRef,
+        buildWineUpdatePayload(existingData, mutableWineFields, normalizedScannedAt)
+      );
     }
 
     stage = "batch_commit";

@@ -36,11 +36,15 @@ import {
 import { formatARS } from "../lib/storage";
 import PosEditSaleModal from "./PosEditSaleModal";
 import ThermalReceiptPreview from "./ThermalReceiptPreview";
+import CashShiftModal from "./CashShiftModal";
 
 const SINGLE_PAYMENT_METHODS: PosSinglePaymentMethod[] = [
   "Efectivo",
   "Transferencia",
-  "QR",
+  "QR Mercado Pago",
+  "QR Cuenta DNI",
+  "QR MODO",
+  "QR Otros",
   "Posnet Debito",
   "Posnet Credito",
   "Cuenta Corriente",
@@ -53,6 +57,10 @@ function getPaymentIcon(method: PosPaymentMethod) {
     case "Transferencia":
       return <Smartphone className="w-4 h-4" />;
     case "QR":
+    case "QR Mercado Pago":
+    case "QR Cuenta DNI":
+    case "QR MODO":
+    case "QR Otros":
       return <QrCode className="w-4 h-4" />;
     case "Posnet Debito":
     case "Posnet Credito":
@@ -76,6 +84,8 @@ interface SalesViewProps {
   onVoidSale: (saleId: string) => Promise<void>;
   onTriggerSystemPrint: (sale: PosSale, overrideTpl?: PosTicketTemplate) => void;
   onGoToPos: () => void;
+  tenantUid?: string;
+  operatorName?: string;
 }
 
 export default function SalesView({
@@ -87,7 +97,10 @@ export default function SalesView({
   onVoidSale,
   onTriggerSystemPrint,
   onGoToPos,
+  tenantUid = "default",
+  operatorName = "Cajero",
 }: SalesViewProps) {
+  const [showCashShiftModal, setShowCashShiftModal] = useState(false);
   const [period, setPeriod] = useState<"today" | "7d" | "month" | "all">("month");
   const [paymentFilter, setPaymentFilter] = useState<
     "all" | PosSinglePaymentMethod
@@ -136,6 +149,10 @@ export default function SalesView({
       Efectivo: { amount: 0, count: 0 },
       Transferencia: { amount: 0, count: 0 },
       QR: { amount: 0, count: 0 },
+      "QR Mercado Pago": { amount: 0, count: 0 },
+      "QR Cuenta DNI": { amount: 0, count: 0 },
+      "QR MODO": { amount: 0, count: 0 },
+      "QR Otros": { amount: 0, count: 0 },
       "Posnet Debito": { amount: 0, count: 0 },
       "Posnet Credito": { amount: 0, count: 0 },
       "Cuenta Corriente": { amount: 0, count: 0 },
@@ -148,11 +165,12 @@ export default function SalesView({
       for (const it of s.items) totalUnits += it.qty;
       const seen = new Set<PosSinglePaymentMethod>();
       for (const p of s.payments) {
-        if (p.method in byMethod) {
-          byMethod[p.method].amount += p.amount;
-          if (p.amount > 0 && !seen.has(p.method)) {
-            byMethod[p.method].count += 1;
-            seen.add(p.method);
+        const normMethod = (p.method === ("QR" as any) ? "QR Otros" : p.method) as PosSinglePaymentMethod;
+        if (normMethod in byMethod) {
+          byMethod[normMethod].amount += p.amount;
+          if (p.amount > 0 && !seen.has(normMethod)) {
+            byMethod[normMethod].count += 1;
+            seen.add(normMethod);
           }
         }
       }
@@ -277,6 +295,15 @@ export default function SalesView({
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowCashShiftModal(true)}
+            className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 transition-colors"
+          >
+            <Banknote className="w-4 h-4 text-[#7A1C2E]" />
+            <span>Arqueos y Caja</span>
+          </button>
 
           <button
             type="button"
@@ -750,6 +777,16 @@ export default function SalesView({
           </div>
         </div>
       )}
+
+      {/* Cash Shift & Arqueos Modal */}
+      <CashShiftModal
+        isOpen={showCashShiftModal}
+        onClose={() => setShowCashShiftModal(false)}
+        tenantUid={tenantUid}
+        defaultOperatorName={operatorName}
+        sales={sales}
+        ticketTemplate={ticketTemplate}
+      />
     </div>
   );
 }

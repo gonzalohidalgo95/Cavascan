@@ -1,12 +1,14 @@
 import { useState, type FormEvent } from "react";
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
   Lock,
   PauseCircle,
   PlayCircle,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   UserPlus,
   Users,
@@ -16,12 +18,16 @@ import {
   addTenantEmployee,
   removeTenantEmployee,
   toggleTenantEmployeeActive,
+  updateEmployeeGranularPermissions,
 } from "../lib/saasStore";
 import { logTenantAuditEvent } from "../lib/auditLogStore";
 import { formatFirestoreUserError } from "../lib/firebase";
 import {
+  DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS,
+  GRANULAR_MODULE_DEFINITIONS,
   validateCanAddEmployee,
   type EmployeeLink,
+  type GranularPermissionsMap,
   type SaasTenant,
 } from "../types/saas";
 
@@ -55,6 +61,10 @@ export default function EmployeesView({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [okMsg, setOkMsg] = useState<string | null>(null);
+
+  const [editingGranularEmp, setEditingGranularEmp] = useState<EmployeeLink | null>(null);
+  const [tempGranular, setTempGranular] = useState<GranularPermissionsMap | null>(null);
+  const [savingGranular, setSavingGranular] = useState(false);
 
   const maxEmployees = tenant?.limite_empleados ?? 2;
   const quotaCheck = validateCanAddEmployee(
@@ -172,6 +182,37 @@ export default function EmployeesView({
     }
   };
 
+  const handleOpenGranularModal = (emp: EmployeeLink) => {
+    setEditingGranularEmp(emp);
+    setTempGranular(emp.granularPermissions ?? DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS);
+  };
+
+  const handleSaveGranularModal = async () => {
+    if (!editingGranularEmp || !tempGranular || savingGranular) return;
+    setSavingGranular(true);
+    setErrorMsg(null);
+    setOkMsg(null);
+    try {
+      await updateEmployeeGranularPermissions(editingGranularEmp.id, tempGranular);
+      void logTenantAuditEvent({
+        ownerId: ownerUid,
+        actorUid: actorUid || ownerUid,
+        actorEmail: actorEmail || ownerEmail,
+        actorRole: actorRole || (isSuperAdmin ? "superadmin" : "owner"),
+        action: "employee_toggle",
+        targetType: "employee",
+        targetId: editingGranularEmp.id,
+        summary: `Permisos granulares actualizados para empleado ${editingGranularEmp.displayName}`,
+      });
+      setOkMsg(`Permisos granulares actualizados para ${editingGranularEmp.displayName}.`);
+      setEditingGranularEmp(null);
+    } catch (err) {
+      setErrorMsg(formatFirestoreUserError(err, "No se pudieron actualizar los permisos del empleado."));
+    } finally {
+      setSavingGranular(false);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-5">
       {/* Header */}
@@ -204,10 +245,10 @@ export default function EmployeesView({
           <ShieldCheck className="w-5 h-5 text-[#1E6B43] shrink-0 mt-0.5" />
           <div className="text-xs text-[#6E655F] leading-relaxed">
             <p className="font-semibold text-[#171412] mb-1">
-              Accesos habilitados para empleados
+              Accesos configurables por empleado
             </p>
             <p>
-              Operan en tiempo real sobre tu <strong className="text-[#171412]">Caja / POS</strong>, gestión de <strong className="text-[#171412]">Pedidos Web</strong> y consulta de <strong className="text-[#171412]">Inventario (solo lectura)</strong> con descuento automático de stock al vender.
+              Podés habilitar o restringir con interruptores granulares cada acción (crear, editar, eliminar, ver costos, aplicar descuentos y exportar reportes) para cada cajero o vendedor.
             </p>
           </div>
         </div>
@@ -215,10 +256,10 @@ export default function EmployeesView({
           <Lock className="w-5 h-5 text-[#7A1C2E] shrink-0 mt-0.5" />
           <div className="text-xs text-[#6E655F] leading-relaxed">
             <p className="font-semibold text-[#171412] mb-1">
-              Bloqueos estrictos de seguridad
+              Control total en la nube
             </p>
             <p>
-              No pueden ver costos, márgenes ni utilidades; tampoco editar precios, borrar inventario, acceder a proveedores, compras, reportes globales, respaldos ni configuración comercial.
+              Cualquier cambio de permisos o pausa de acceso se aplica al instante en los dispositivos del personal vinculado.
             </p>
           </div>
         </div>
@@ -322,7 +363,7 @@ export default function EmployeesView({
 
         {employees.length === 0 ? (
           <div className="p-8 text-center text-sm text-[#6E655F]">
-            Todavía no vinculaste empleados. Agregá arriba el correo de Google de tu vendedor para que acceda a Caja POS y Pedidos Web.
+            Todavía no vinculaste empleados. Agregá arriba el correo de Google de tu vendedor para que acceda al sistema.
           </div>
         ) : (
           <div className="divide-y divide-[#F2EEE8]">
@@ -354,6 +395,15 @@ export default function EmployeesView({
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
+                    onClick={() => handleOpenGranularModal(emp)}
+                    className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#7A1C2E] hover:bg-white inline-flex items-center gap-1.5"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>Permisos granulares</span>
+                  </button>
+
+                  <button
+                    type="button"
                     disabled={busyId === emp.id}
                     onClick={() => void handleToggleActive(emp)}
                     className={`min-h-[38px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
@@ -383,7 +433,7 @@ export default function EmployeesView({
                         onClick={() => void handleRemove(emp)}
                         className="min-h-[38px] px-3 rounded-xl bg-[#B91C1C] text-white text-xs font-semibold hover:bg-[#991B1B]"
                       >
-                        Confirmar quitar
+                        Confirmar
                       </button>
                       <button
                         type="button"
@@ -410,6 +460,104 @@ export default function EmployeesView({
           </div>
         )}
       </div>
+
+      {/* Granular Permissions Modal */}
+      {editingGranularEmp && tempGranular && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-[#E6DFD5] max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 flex flex-col gap-5 shadow-xl">
+            <div className="flex items-center justify-between border-b border-[#E6DFD5] pb-3">
+              <div>
+                <h3 className="text-base font-bold text-[#171412]">
+                  Permisos granulares: {editingGranularEmp.displayName}
+                </h3>
+                <p className="text-xs text-[#6E655F] font-mono">
+                  {editingGranularEmp.email}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingGranularEmp(null)}
+                className="w-8 h-8 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-[#6E655F] hover:bg-[#F2EEE8] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-4">
+              {GRANULAR_MODULE_DEFINITIONS.map((modDef) => {
+                const modState = (tempGranular as any)[modDef.moduleKey] || {};
+                return (
+                  <div
+                    key={modDef.moduleKey}
+                    className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-2.5"
+                  >
+                    <p className="text-xs font-bold text-[#171412]">
+                      {modDef.title}
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                      {modDef.actions.map((act) => {
+                        const allowed = modState[act.key] !== false;
+                        return (
+                          <button
+                            key={act.key}
+                            type="button"
+                            onClick={() => {
+                              const nextModState = { ...modState, [act.key]: !allowed };
+                              const nextGranular = { ...tempGranular, [modDef.moduleKey]: nextModState };
+                              setTempGranular(nextGranular);
+                            }}
+                            className={`px-3 py-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors ${
+                              allowed
+                                ? "bg-white border-[#7A1C2E]/30 text-[#171412]"
+                                : "bg-[#F2EEE8] border-[#E6DFD5] text-[#6E655F]"
+                            }`}
+                          >
+                            <span className="text-xs font-medium truncate">
+                              {act.label}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                                allowed
+                                  ? "bg-[#7A1C2E] text-white"
+                                  : "bg-[#D9D0C3] text-[#564243]"
+                              }`}
+                            >
+                              {allowed ? "ON" : "OFF"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="pt-3 border-t border-[#E6DFD5] flex items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setEditingGranularEmp(null)}
+                className="min-h-[42px] px-4 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#6E655F] hover:bg-[#F2EEE8]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={savingGranular}
+                onClick={() => void handleSaveGranularModal()}
+                className="min-h-[42px] px-5 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-2 transition-colors disabled:opacity-50"
+              >
+                {savingGranular ? (
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Check className="w-4 h-4" />
+                )}
+                <span>{savingGranular ? "Guardando..." : "Guardar permisos"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

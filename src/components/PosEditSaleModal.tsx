@@ -25,7 +25,10 @@ import { formatARS } from "../lib/storage";
 const SINGLE_PAYMENT_METHODS: PosSinglePaymentMethod[] = [
   "Efectivo",
   "Transferencia",
-  "QR",
+  "QR Mercado Pago",
+  "QR Cuenta DNI",
+  "QR MODO",
+  "QR Otros",
   "Posnet Debito",
   "Posnet Credito",
   "Cuenta Corriente",
@@ -38,6 +41,10 @@ function getMethodIcon(method: PosPaymentMethod) {
     case "Transferencia":
       return <Smartphone className="w-3.5 h-3.5" />;
     case "QR":
+    case "QR Mercado Pago":
+    case "QR Cuenta DNI":
+    case "QR MODO":
+    case "QR Otros":
       return <QrCode className="w-3.5 h-3.5" />;
     case "Posnet Debito":
     case "Posnet Credito":
@@ -671,9 +678,17 @@ export default function PosEditSaleModal({
                           ? "Débito"
                           : method === "Posnet Credito"
                             ? "Crédito"
-                            : method === "Cuenta Corriente"
-                              ? "Cta. Cte."
-                              : method}
+                            : method === "QR Mercado Pago"
+                              ? "Mercado Pago"
+                              : method === "QR Cuenta DNI"
+                                ? "Cuenta DNI"
+                                : method === "QR MODO"
+                                  ? "MODO"
+                                  : method === "QR Otros"
+                                    ? "Otros QR"
+                                    : method === "Cuenta Corriente"
+                                      ? "Cta. Cte."
+                                      : method}
                       </span>
                     </button>
                   );
@@ -823,7 +838,7 @@ export default function PosEditSaleModal({
                           setSplits((prev) => [
                             ...prev,
                             {
-                              method: "QR",
+                              method: "QR Mercado Pago",
                               amount: Math.max(0, splitsDiff),
                               reference: "",
                             },
