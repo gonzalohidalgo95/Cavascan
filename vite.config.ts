@@ -28,6 +28,8 @@ export default defineConfig(() => {
           theme_color: '#7A1C2E',
           background_color: '#FAF8F5',
           display: 'standalone',
+          orientation: 'any',
+          categories: ['business', 'productivity', 'shopping'],
           start_url: '/',
           scope: '/',
           lang: 'es-AR',
@@ -57,7 +59,14 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           globIgnores: ['**/design.md'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/__\//],
+          navigateFallback: '/index.html',
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /^\/__\//,
+            /^\/manifest\.(?:json|webmanifest)$/,
+            /^\/sw\.js$/,
+            /^\/workbox-.*\.js$/,
+          ],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -81,6 +90,37 @@ export default defineConfig(() => {
                 expiration: {
                   maxEntries: 10,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: ({sameOrigin, request}) =>
+                sameOrigin &&
+                (request.destination === 'image' ||
+                  request.url.includes('/assets/')),
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'cavascan-local-assets-cache',
+                expiration: {
+                  maxEntries: 150,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /^https:\/\/.*\.(?:png|jpe?g|webp|gif|avif)(?:\?.*)?$/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'cavascan-product-images-cache',
+                expiration: {
+                  maxEntries: 250,
+                  maxAgeSeconds: 60 * 60 * 24 * 14,
                 },
                 cacheableResponse: {
                   statuses: [0, 200],

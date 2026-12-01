@@ -7,7 +7,10 @@ import {
   notifyPwaUpdateAvailable,
   setPwaRegistration,
 } from './lib/pwaUpdate';
+import {initStoragePersistenceProtection} from './lib/storagePersistence';
 import './index.css';
+
+void initStoragePersistenceProtection();
 
 const updateSW = registerSW({
   immediate: true,

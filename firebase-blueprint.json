@@ -653,6 +653,10 @@
           "type": "string",
           "maxLength": 32
         },
+        "region": {
+          "type": "string",
+          "maxLength": 150
+        },
         "precio": {
           "type": "number"
         },
@@ -792,7 +796,7 @@
         "total": { "type": "number" },
         "paymentMethod": {
           "type": "string",
-          "enum": ["Efectivo", "Transferencia", "QR", "Posnet Debito", "Posnet Credito", "Cuenta Corriente", "Mixto"]
+          "enum": ["Efectivo", "Transferencia", "QR", "QR Mercado Pago", "QR Cuenta DNI", "QR MODO", "QR Otros", "Posnet Debito", "Posnet Credito", "Cuenta Corriente", "Mixto"]
         },
         "priceTier": {
           "type": "string",
@@ -806,7 +810,7 @@
             "properties": {
               "method": {
                 "type": "string",
-                "enum": ["Efectivo", "Transferencia", "QR", "Posnet Debito", "Posnet Credito", "Cuenta Corriente"]
+                "enum": ["Efectivo", "Transferencia", "QR", "QR Mercado Pago", "QR Cuenta DNI", "QR MODO", "QR Otros", "Posnet Debito", "Posnet Credito", "Cuenta Corriente"]
               },
               "amount": { "type": "number" },
               "reference": { "type": "string", "maxLength": 80 }
@@ -821,6 +825,9 @@
           "type": "string",
           "enum": ["completed", "voided"]
         },
+        "soldByUid": { "type": "string", "maxLength": 128 },
+        "soldByName": { "type": "string", "maxLength": 120 },
+        "soldByRole": { "type": "string", "enum": ["owner", "employee", "superadmin"] },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -881,6 +888,7 @@
         "autoCut": { "type": "boolean" },
         "transferAlias": { "type": "string", "maxLength": 80 },
         "nextTicketNumber": { "type": "integer" },
+        "nextQuoteNumber": { "type": "integer" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -1250,13 +1258,17 @@
             "posSales": { "type": "boolean" },
             "publicCatalog": { "type": "boolean" },
             "webOrders": { "type": "boolean" },
-            "advancedReports": { "type": "boolean" }
+            "advancedReports": { "type": "boolean" },
+            "quotes": { "type": "boolean" }
           },
           "required": ["posSales", "publicCatalog", "webOrders", "advancedReports"]
         },
         "limite_productos": { "type": "integer" },
         "limite_ventas_mes": { "type": "integer" },
         "limite_empleados": { "type": "integer" },
+        "disablePdfArticleImport": { "type": "boolean" },
+        "disablePhotoPurchaseImport": { "type": "boolean" },
+        "disableGlobalCatalog": { "type": "boolean" },
         "notes": { "type": "string", "maxLength": 500 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -1471,6 +1483,147 @@
         "id", "ownerId", "actorUid", "actorEmail", "actorRole",
         "action", "targetType", "targetId", "summary", "createdAt"
       ]
+    },
+    "QuoteRecord": {
+      "title": "QuoteRecord",
+      "description": "Commercial quote / estimate for final consumer or registered customer that converts into a POS sale without deducting stock until billed",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "quoteNumber": { "type": "integer" },
+        "status": { "type": "string", "enum": ["draft", "pending", "confirmed", "invoiced", "expired", "cancelled"] },
+        "customerType": { "type": "string", "enum": ["final_consumer", "registered_customer"] },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "customerTaxId": { "type": "string", "maxLength": 40 },
+        "customerPhone": { "type": "string", "maxLength": 60 },
+        "customerEmail": { "type": "string", "maxLength": 200 },
+        "customerAddress": { "type": "string", "maxLength": 220 },
+        "priceTier": { "type": "string", "enum": ["retail", "wholesale"] },
+        "issueDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "validUntil": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "items": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "properties": {
+              "wineId": { "type": "string", "maxLength": 128 },
+              "variantId": { "type": "string", "maxLength": 128 },
+              "nombre": { "type": "string", "minLength": 1, "maxLength": 200 },
+              "variantLabel": { "type": "string", "maxLength": 120 },
+              "codigoBarra": { "type": "string", "maxLength": 64 },
+              "qty": { "type": "integer" },
+              "unitPrice": { "type": "number" },
+              "discountType": { "type": "string", "enum": ["percent", "amount"] },
+              "discountValue": { "type": "number" },
+              "discountAmount": { "type": "number" },
+              "lineTotal": { "type": "number" },
+              "isCustomItem": { "type": "boolean" },
+              "promoId": { "type": "string", "maxLength": 128 },
+              "promoName": { "type": "string", "maxLength": 150 },
+              "promoType": { "type": "string", "enum": ["combo", "product_qty", "winery_qty", "category_qty"] },
+              "comboComponents": { "type": "array", "maxItems": 30 }
+            },
+            "required": ["wineId", "variantId", "nombre", "variantLabel", "codigoBarra", "qty", "unitPrice", "lineTotal"]
+          }
+        },
+        "subtotal": { "type": "number" },
+        "adjustmentAmount": { "type": "number" },
+        "adjustmentLabel": { "type": "string", "maxLength": 80 },
+        "total": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "customerNotes": { "type": "string", "maxLength": 500 },
+        "confirmedAt": { "type": "string", "maxLength": 40 },
+        "invoicedAt": { "type": "string", "maxLength": 40 },
+        "posSaleId": { "type": "string", "maxLength": 128 },
+        "posTicketNumber": { "type": "integer" },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "ownerId", "quoteNumber", "status", "customerType", "customerName",
+        "priceTier", "issueDate", "validUntil", "items", "subtotal",
+        "adjustmentAmount", "adjustmentLabel", "total", "notes", "customerNotes",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "CashShift": {
+      "title": "CashShift",
+      "description": "Shared cash register shift with opening fund, manual cash movements, and closing arqueo",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shiftName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "operatorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "openedAt": { "type": "string", "maxLength": 64 },
+        "closedAt": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "openingCash": { "type": "number" },
+        "movements": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "maxLength": 128 },
+              "type": { "type": "string", "enum": ["cash_in", "cash_out"] },
+              "amount": { "type": "number" },
+              "reason": { "type": "string", "maxLength": 200 },
+              "operatorName": { "type": "string", "maxLength": 120 },
+              "createdAt": { "type": "string", "maxLength": 64 }
+            },
+            "required": ["id", "type", "amount", "reason", "operatorName", "createdAt"]
+          }
+        },
+        "summary": {
+          "type": "object",
+          "properties": {
+            "cash": { "type": "number" },
+            "transfer": { "type": "number" },
+            "qr": { "type": "number" },
+            "debit": { "type": "number" },
+            "credit": { "type": "number" },
+            "account": { "type": "number" },
+            "other": { "type": "number" },
+            "totalSales": { "type": "number" },
+            "salesCount": { "type": "integer" },
+            "cashSalesCount": { "type": "integer" }
+          },
+          "required": ["cash", "transfer", "qr", "debit", "credit", "account", "other", "totalSales", "salesCount", "cashSalesCount"]
+        },
+        "expectedCash": { "type": "number" },
+        "countedCash": { "type": "number" },
+        "difference": { "type": "number" },
+        "denominationBreakdown": { "type": "object" },
+        "openingNotes": { "type": "string", "maxLength": 500 },
+        "closingNotes": { "type": "string", "maxLength": 500 },
+        "openedByUid": { "type": "string", "maxLength": 128 },
+        "closedByUid": { "type": "string", "maxLength": 128 },
+        "closedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "ownerId", "shiftName", "operatorName", "openedAt", "closedAt",
+        "status", "openingCash", "movements", "summary", "expectedCash",
+        "countedCash", "difference", "createdAt", "updatedAt"
+      ]
+    },
+    "SaasGlobalConfig": {
+      "title": "SaasGlobalConfig",
+      "description": "Global SaaS platform feature flags controlled exclusively by the Super-Admin",
+      "type": "object",
+      "properties": {
+        "disablePdfArticleImportGlobal": { "type": "boolean" },
+        "disablePhotoPurchaseImportGlobal": { "type": "boolean" },
+        "disableGlobalCatalogGlobal": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["disablePdfArticleImportGlobal", "disablePhotoPurchaseImportGlobal", "updatedAt"]
     }
   },
   "firestore": {
@@ -1623,6 +1776,24 @@
         "$ref": "#/entities/AuditLog"
       },
       "description": "Append-only immutable audit log scoped to tenant owner and readable by owner or Super-Admin"
+    },
+    "/quotes/{quoteId}": {
+      "schema": {
+        "$ref": "#/entities/QuoteRecord"
+      },
+      "description": "Commercial quotes/estimates scoped to owner tenant with POS conversion tracking"
+    },
+    "/cashShifts/{shiftId}": {
+      "schema": {
+        "$ref": "#/entities/CashShift"
+      },
+      "description": "Shared cash register shifts (open, movements, closed arqueos) synchronized across owner and employees"
+    },
+    "/saasPlatformConfig/{configId}": {
+      "schema": {
+        "$ref": "#/entities/SaasGlobalConfig"
+      },
+      "description": "Global platform configuration flags readable by signed-in users and writable strictly by Super-Admin"
     }
   }
 }

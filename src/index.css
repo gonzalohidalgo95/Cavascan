@@ -91,3 +91,36 @@
   }
 }
 
+/* A4 Commercial Quote / Estimate Printing */
+.quote-a4-print-only {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: auto;
+  }
+
+  body.pos-printing-quote-a4 {
+    background: #ffffff !important;
+    color: #171412 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  body.pos-printing-quote-a4 #root {
+    display: none !important;
+  }
+
+  body.pos-printing-quote-a4 .quote-a4-print-only {
+    display: block !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 8mm 10mm !important;
+    background: #ffffff !important;
+    color: #171412 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+}
+

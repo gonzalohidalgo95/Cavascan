@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   ScanBarcode,
+  Smartphone,
   Sparkles,
   Tag,
   Trash2,
@@ -32,6 +33,7 @@ import { formatARS, getDisplayImage } from "../lib/storage";
 import ArticlePricingEditor, {
   type ArticlePricingValues,
 } from "./ArticlePricingEditor";
+import ArticlePhotoCameraModal from "./ArticlePhotoCameraModal";
 import BarcodeCameraModal from "./BarcodeCameraModal";
 import GlobalCatalogModal from "./GlobalCatalogModal";
 
@@ -40,6 +42,7 @@ interface ManualArticleViewProps {
   suppliers?: Supplier[];
   userUid?: string | null;
   isSuperAdmin?: boolean;
+  disableGlobalCatalog?: boolean;
   onCreateWine: (wine: WineItem) => Promise<void>;
   onOpenWineDetail: (wine: WineItem) => void;
   onGoToInventory: () => void;
@@ -50,6 +53,7 @@ export default function ManualArticleView({
   suppliers = [],
   userUid = null,
   isSuperAdmin = false,
+  disableGlobalCatalog = false,
   onCreateWine,
   onOpenWineDetail,
   onGoToInventory,
@@ -87,11 +91,13 @@ export default function ManualArticleView({
 
   const [saving, setSaving] = useState(false);
   const [showBarcodeCam, setShowBarcodeCam] = useState<"unit" | "box" | null>(null);
+  const [showPhotoCameraModal, setShowPhotoCameraModal] = useState(false);
   const [showGlobalPicker, setShowGlobalPicker] = useState(false);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(
     null
   );
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraDirectInputRef = useRef<HTMLInputElement | null>(null);
   const nombreInputRef = useRef<HTMLInputElement | null>(null);
 
   const duplicateWarning = useMemo(() => {
@@ -310,14 +316,16 @@ export default function ManualArticleView({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowGlobalPicker(true)}
-            className="min-h-[40px] px-3.5 rounded-xl border border-[#7A1C2E]/30 bg-[#7A1C2E]/[0.06] text-xs font-semibold text-[#7A1C2E] hover:bg-[#7A1C2E]/10 inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <Globe className="w-4 h-4" />
-            <span>Autocompletar desde Base Global</span>
-          </button>
+          {!disableGlobalCatalog && (
+            <button
+              type="button"
+              onClick={() => setShowGlobalPicker(true)}
+              className="min-h-[40px] px-3.5 rounded-xl border border-[#7A1C2E]/30 bg-[#7A1C2E]/[0.06] text-xs font-semibold text-[#7A1C2E] hover:bg-[#7A1C2E]/10 inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Globe className="w-4 h-4" />
+              <span>Autocompletar desde Base Global</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onGoToInventory}
@@ -791,9 +799,29 @@ export default function ManualArticleView({
         {/* Image Upload & Recent Articles */}
         <div className="flex flex-col gap-4">
           <div className="bg-white border border-[#E6DFD5] rounded-2xl p-4 flex flex-col gap-3">
-            <span className="text-xs font-semibold text-[#171412]">
-              Imagen del producto (opcional)
-            </span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5">
+                <Camera className="w-4 h-4 text-[#7A1C2E]" />
+                <span>Imagen del producto (opcional)</span>
+              </span>
+              {imageDataUrl && (
+                <span className="text-[11px] text-[#166534] font-medium inline-flex items-center gap-1">
+                  <Check className="w-3.5 h-3.5" /> Foto lista
+                </span>
+              )}
+            </div>
+
+            {/* Hidden native mobile camera input */}
+            <input
+              ref={cameraDirectInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={(e) => void handleImagePick(e)}
+              className="hidden"
+            />
+
+            {/* Hidden gallery / file picker input */}
             <input
               ref={fileInputRef}
               type="file"
@@ -801,38 +829,87 @@ export default function ManualArticleView({
               onChange={(e) => void handleImagePick(e)}
               className="hidden"
             />
+
             {imageDataUrl ? (
-              <div className="relative rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] overflow-hidden aspect-[4/3] flex items-center justify-center">
-                <img
-                  src={imageDataUrl}
-                  alt="Vista previa del artículo"
-                  className="w-full h-full object-contain"
-                />
-                <button
-                  type="button"
-                  onClick={() => setImageDataUrl("")}
-                  aria-label="Quitar imagen"
-                  className="absolute top-2 right-2 h-8 w-8 rounded-lg bg-white/90 border border-[#E6DFD5] text-[#B91C1C] flex items-center justify-center hover:bg-white"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+              <div className="flex flex-col gap-2">
+                <div className="relative rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] overflow-hidden aspect-[4/3] flex items-center justify-center">
+                  <img
+                    src={imageDataUrl}
+                    alt="Vista previa del artículo"
+                    className="w-full h-full object-contain"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setImageDataUrl("")}
+                    aria-label="Quitar imagen"
+                    className="absolute top-2 right-2 h-8 w-8 rounded-lg bg-white/90 border border-[#E6DFD5] text-[#B91C1C] flex items-center justify-center hover:bg-white shadow-xs transition-colors"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowPhotoCameraModal(true)}
+                    className="min-h-[40px] px-2.5 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Camera className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                    <span>Cambiar con cámara</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="min-h-[40px] px-2.5 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                    <span>Cambiar de archivo</span>
+                  </button>
+                </div>
               </div>
             ) : (
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="rounded-xl border border-dashed border-[#D6CEC2] bg-[#FAF8F5] hover:bg-[#F2EEE8] py-8 px-4 flex flex-col items-center justify-center gap-2 text-center transition-colors"
-              >
-                <ImagePlus className="w-7 h-7 text-[#7A1C2E]" />
-                <span className="text-xs font-medium text-[#171412]">
-                  {profile.isWine
-                    ? "Subir foto de botella o etiqueta"
-                    : "Subir foto del artículo"}
-                </span>
-                <span className="text-[11px] text-[#6E655F]">
-                  JPG, PNG o WebP (se comprime automáticamente)
-                </span>
-              </button>
+              <div className="flex flex-col gap-2.5">
+                {/* Primary Button: In-app camera viewfinder */}
+                <button
+                  type="button"
+                  onClick={() => setShowPhotoCameraModal(true)}
+                  className="w-full min-h-[50px] py-3 px-4 rounded-xl border-2 border-[#7A1C2E]/25 bg-[#FAF3F0] hover:bg-[#F5E6E1] flex items-center justify-center gap-2.5 text-center transition-colors group cursor-pointer"
+                >
+                  <div className="w-8 h-8 rounded-lg bg-[#7A1C2E] text-white flex items-center justify-center shrink-0 shadow-xs group-hover:scale-105 transition-transform">
+                    <Camera className="w-4 h-4" />
+                  </div>
+                  <div className="flex flex-col items-start text-left min-w-0">
+                    <span className="text-xs font-semibold text-[#7A1C2E]">
+                      Sacar foto con la cámara
+                    </span>
+                    <span className="text-[11px] text-[#6E655F]">
+                      Visor en pantalla con captura inmediata
+                    </span>
+                  </div>
+                </button>
+
+                <div className="grid grid-cols-2 gap-2">
+                  {/* Secondary: Direct mobile phone camera */}
+                  <button
+                    type="button"
+                    onClick={() => cameraDirectInputRef.current?.click()}
+                    className="min-h-[42px] px-2.5 py-2 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    title="Abre la cámara nativa de tu teléfono Android / iOS"
+                  >
+                    <Smartphone className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
+                    <span className="truncate">Cámara del celular</span>
+                  </button>
+
+                  {/* Tertiary: Gallery / Disk upload */}
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="min-h-[42px] px-2.5 py-2 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
+                    <span className="truncate">Subir de archivo</span>
+                  </button>
+                </div>
+              </div>
             )}
           </div>
 
@@ -917,7 +994,7 @@ export default function ManualArticleView({
         />
       )}
 
-      {showGlobalPicker && (
+      {!disableGlobalCatalog && showGlobalPicker && (
         <GlobalCatalogModal
           mode="pick"
           wines={wines}
@@ -955,6 +1032,13 @@ export default function ManualArticleView({
             });
           }}
           onClose={() => setShowGlobalPicker(false)}
+        />
+      )}
+
+      {showPhotoCameraModal && (
+        <ArticlePhotoCameraModal
+          onCapture={(compressedDataUrl) => setImageDataUrl(compressedDataUrl)}
+          onClose={() => setShowPhotoCameraModal(false)}
         />
       )}
     </div>

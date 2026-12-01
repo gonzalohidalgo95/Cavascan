@@ -18,16 +18,21 @@ import {
   createWineInFirestore,
   deleteCustomerDebtMovementInFirestore,
   deleteCustomerInFirestore,
+  deleteCashShiftInFirestore,
   deletePosSaleInFirestore,
   deletePromotionInFirestore,
   deletePurchaseWithStockInFirestore,
+  deleteQuoteInFirestore,
   deleteSupplierInFirestore,
   deleteSupplierPaymentInFirestore,
   deleteWineInFirestore,
+  markQuoteInvoicedInFirestore,
   sanitizeFirestoreId,
+  saveCashShiftInFirestore,
   saveCustomerInFirestore,
   savePromotionInFirestore,
   savePurchaseWithStockInFirestore,
+  saveQuoteInFirestore,
   saveSupplierInFirestore,
   updateCustomerDebtCheckStatusInFirestore,
   updatePosSaleInFirestore,
@@ -54,7 +59,9 @@ import {
   type SupplierPayment,
   type SupplierPaymentMethod,
 } from "../types/erp";
+import type { CashShift } from "../types/cashShift";
 import type { PromotionRule } from "../types/promotions";
+import type { QuoteRecord } from "../types/quotes";
 import type { PosSale, WineItem } from "../types/wine";
 
 export type ErpSnapshotSlice =
@@ -64,7 +71,9 @@ export type ErpSnapshotSlice =
   | "customers"
   | "customerDebtMovements"
   | "promotions"
-  | "creditNotes";
+  | "creditNotes"
+  | "quotes"
+  | "cashShifts";
 
 export type SyncErrorKind = "offline" | "quota" | "permission" | "other";
 
@@ -89,7 +98,12 @@ export type QueuedSyncOpType =
   | "update_pos_sale"
   | "delete_pos_sale"
   | "save_promotion"
-  | "delete_promotion";
+  | "delete_promotion"
+  | "save_quote"
+  | "mark_quote_invoiced"
+  | "delete_quote"
+  | "save_cash_shift"
+  | "delete_cash_shift";
 
 export interface QueuedSyncOp {
   id: string;
@@ -179,9 +193,28 @@ export function formatPendingSyncNotice(kind: SyncErrorKind): string {
     return "Guardado en esta PC. Firebase alcanzó su límite temporal: se subirá automáticamente cuando se libere el cupo.";
   }
   if (kind === "permission") {
-    return "Guardado en esta PC. Pendiente de sincronizar con Firebase (reintento en cola).";
+    return "Guardado en esta PC. Firebase rechazó esta operación por permisos o validación. Tocá el cartel para revisar o reintentar.";
   }
   return "Guardado en esta PC. Pendiente de subir a Firebase (en cola de reintento).";
+}
+
+export function formatSyncErrorExplanation(
+  kind?: SyncErrorKind,
+  rawError?: string
+): string {
+  const cleanRaw = typeof rawError === "string" ? rawError.trim() : "";
+  if (kind === "offline") {
+    return cleanRaw || "Sin conexión a internet al momento de guardar.";
+  }
+  if (kind === "quota") {
+    return cleanRaw || "Cuota temporal de Firebase alcanzada. Reintentar en unos minutos.";
+  }
+  if (kind === "permission") {
+    return cleanRaw
+      ? `Permiso o regla de validación rechazada: ${cleanRaw}`
+      : "Firebase rechazó la escritura por permisos o formato de datos.";
+  }
+  return cleanRaw || "Error temporal al intentar guardar en la nube.";
 }
 
 function getErpSnapshotKey(tenantUid: string, slice: ErpSnapshotSlice): string {
@@ -232,6 +265,38 @@ export async function saveLocalErpSnapshot<T>(
     }
   }
   await idbSaveTenantSnapshot(tenantUid, slice, items);
+}
+
+export async function loadLocalWinesIdbSnapshot(
+  tenantUid: string
+): Promise<WineItem[]> {
+  if (!tenantUid) return [];
+  const rows = await idbGetTenantSnapshot<WineItem[]>(tenantUid, "wines");
+  return Array.isArray(rows) ? rows : [];
+}
+
+export async function saveLocalWinesIdbSnapshot(
+  tenantUid: string,
+  items: WineItem[]
+): Promise<void> {
+  if (!tenantUid) return;
+  await idbSaveTenantSnapshot(tenantUid, "wines", items);
+}
+
+export async function loadLocalPosSalesIdbSnapshot(
+  tenantUid: string
+): Promise<PosSale[]> {
+  if (!tenantUid) return [];
+  const rows = await idbGetTenantSnapshot<PosSale[]>(tenantUid, "posSales");
+  return Array.isArray(rows) ? rows : [];
+}
+
+export async function saveLocalPosSalesIdbSnapshot(
+  tenantUid: string,
+  items: PosSale[]
+): Promise<void> {
+  if (!tenantUid) return;
+  await idbSaveTenantSnapshot(tenantUid, "posSales", items);
 }
 
 function readQueueFromLocalStorage(tenantUid: string): QueuedSyncOp[] {
@@ -732,6 +797,30 @@ async function executeQueuedOpRemote(
       await deletePromotionInFirestore(String(p.promoId || op.entityId));
       return;
     }
+    case "save_quote": {
+      await saveQuoteInFirestore(uid, p.quote as QuoteRecord);
+      return;
+    }
+    case "mark_quote_invoiced": {
+      await markQuoteInvoicedInFirestore(
+        String(p.quoteId || op.entityId),
+        String(p.posSaleId || ""),
+        Number(p.posTicketNumber) || 0
+      );
+      return;
+    }
+    case "delete_quote": {
+      await deleteQuoteInFirestore(String(p.quoteId || op.entityId));
+      return;
+    }
+    case "save_cash_shift": {
+      await saveCashShiftInFirestore(uid, p.shift as CashShift);
+      return;
+    }
+    case "delete_cash_shift": {
+      await deleteCashShiftInFirestore(String(p.shiftId || op.entityId));
+      return;
+    }
   }
 }
 
@@ -826,6 +915,334 @@ export async function flushPendingSyncQueue(
   } finally {
     flushingUids.delete(tenantUid);
     notifySyncListeners(tenantUid);
+  }
+}
+
+export interface QueuedOpDescription {
+  category: string;
+  title: string;
+  detail: string;
+}
+
+function fmtMoneyShort(val: unknown): string {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return "";
+  return `$${Math.round(n).toLocaleString("es-AR")}`;
+}
+
+export function describeQueuedSyncOp(op: QueuedSyncOp): QueuedOpDescription {
+  const p = op.payload || {};
+  switch (op.opType) {
+    case "commit_pos_sale": {
+      const sale = (p.sale as PosSale | undefined) ?? undefined;
+      const ticketLabel = sale?.ticketNumber
+        ? `Ticket #${String(sale.ticketNumber).padStart(6, "0")}`
+        : `Venta ${op.entityId.slice(-6)}`;
+      const customerLabel = sale?.customerName ? ` · ${sale.customerName}` : "";
+      const methodLabel = sale?.paymentMethod ? ` (${sale.paymentMethod})` : "";
+      const amountLabel = sale?.total !== undefined ? fmtMoneyShort(sale.total) : "";
+      const sellerLabel = sale?.soldByName ? ` · Cobró: ${sale.soldByName}` : "";
+      return {
+        category: "Venta POS",
+        title: `${ticketLabel}${customerLabel}`,
+        detail: [amountLabel, methodLabel.trim(), sellerLabel.trim()].filter(Boolean).join(" "),
+      };
+    }
+    case "void_pos_sale":
+      return {
+        category: "Venta POS",
+        title: `Anular venta ${op.entityId.slice(-8)}`,
+        detail: "Cambio de estado a anulada",
+      };
+    case "update_pos_sale": {
+      const sale = (p.sale as PosSale | undefined) ?? undefined;
+      return {
+        category: "Venta POS",
+        title: sale?.ticketNumber
+          ? `Editar Ticket #${String(sale.ticketNumber).padStart(6, "0")}`
+          : `Editar venta ${op.entityId.slice(-6)}`,
+        detail: sale?.total !== undefined ? fmtMoneyShort(sale.total) : "Actualización de venta",
+      };
+    }
+    case "delete_pos_sale":
+      return {
+        category: "Venta POS",
+        title: `Eliminar venta ${op.entityId.slice(-8)}`,
+        detail: "Eliminación definitiva de registro",
+      };
+    case "save_cash_shift": {
+      const shift = (p.shift as CashShift | undefined) ?? undefined;
+      const statusLabel = shift?.status === "closed" ? "Cierre y Arqueo" : "Caja Abierta / Movimiento";
+      return {
+        category: "Caja / Turno",
+        title: `${shift?.shiftName || "Turno General"} · ${statusLabel}`,
+        detail: shift
+          ? `Responsable: ${shift.operatorName}${shift.status === "closed" ? ` · Contado: ${fmtMoneyShort(shift.countedCash ?? 0)}` : ` · Fondo: ${fmtMoneyShort(shift.openingCash)}`}`
+          : "Sincronización de turno",
+      };
+    }
+    case "delete_cash_shift":
+      return {
+        category: "Caja / Turno",
+        title: `Eliminar turno histórico ${op.entityId.slice(-8)}`,
+        detail: "Eliminación de arqueo guardado",
+      };
+    case "save_wine": {
+      const wine = (p.wine as WineItem | undefined) ?? undefined;
+      return {
+        category: "Artículos",
+        title: wine?.nombre || `Artículo ${op.entityId.slice(-6)}`,
+        detail: [wine?.bodega, wine?.cantidad !== undefined ? `Stock: ${wine.cantidad}` : ""]
+          .filter(Boolean)
+          .join(" · "),
+      };
+    }
+    case "delete_wine":
+      return {
+        category: "Artículos",
+        title: `Eliminar artículo ${op.entityId.slice(-6)}`,
+        detail: "Baja de catálogo",
+      };
+    case "save_customer": {
+      const customer = (p.customer as Customer | undefined) ?? undefined;
+      return {
+        category: "Clientes",
+        title: customer?.name || `Cliente ${op.entityId.slice(-6)}`,
+        detail: customer?.taxId ? `CUIT/DNI ${customer.taxId}` : "Alta o edición de cliente",
+      };
+    }
+    case "delete_customer":
+      return {
+        category: "Clientes",
+        title: `Eliminar cliente ${op.entityId.slice(-6)}`,
+        detail: "Baja de cliente",
+      };
+    case "create_customer_debt": {
+      const mov = (p.movement as CustomerDebtMovement | undefined) ?? undefined;
+      return {
+        category: "Cuenta Corriente",
+        title: `${mov?.kind === "payment" ? "Pago" : "Cargo"} · ${mov?.customerName || "Cliente"}`,
+        detail: mov ? `${fmtMoneyShort(mov.amount)} (${mov.paymentMethod})` : "Movimiento de cuenta",
+      };
+    }
+    case "update_customer_debt":
+      return {
+        category: "Cuenta Corriente",
+        title: `Actualizar cheque/movimiento ${op.entityId.slice(-6)}`,
+        detail: `Estado: ${String(p.nextStatus || "actualizado")}`,
+      };
+    case "delete_customer_debt":
+      return {
+        category: "Cuenta Corriente",
+        title: `Eliminar movimiento ${op.entityId.slice(-6)}`,
+        detail: "Baja de movimiento",
+      };
+    case "create_credit_note": {
+      const nc = (p.creditNote as CreditNote | undefined) ?? undefined;
+      return {
+        category: "Nota de Crédito",
+        title: nc ? `NC #${nc.noteNumber} · ${nc.customerName || "Consumidor Final"}` : "Nota de Crédito",
+        detail: nc ? fmtMoneyShort(nc.total) : "Devolución y restock",
+      };
+    }
+    case "save_quote": {
+      const q = (p.quote as QuoteRecord | undefined) ?? undefined;
+      return {
+        category: "Presupuestos",
+        title: q ? `Presupuesto #${q.quoteNumber} · ${q.customerName}` : "Presupuesto",
+        detail: q ? fmtMoneyShort(q.total) : "Guardado de presupuesto",
+      };
+    }
+    case "mark_quote_invoiced":
+      return {
+        category: "Presupuestos",
+        title: `Presupuesto facturado ${op.entityId.slice(-6)}`,
+        detail: p.posTicketNumber ? `Ticket #${String(p.posTicketNumber).padStart(6, "0")}` : "Pasado a POS",
+      };
+    case "delete_quote":
+      return {
+        category: "Presupuestos",
+        title: `Eliminar presupuesto ${op.entityId.slice(-6)}`,
+        detail: "Baja de presupuesto",
+      };
+    case "save_supplier": {
+      const sup = (p.supplier as Supplier | undefined) ?? undefined;
+      return {
+        category: "Proveedores",
+        title: sup?.name || `Proveedor ${op.entityId.slice(-6)}`,
+        detail: sup?.cuit || "Alta o edición de proveedor",
+      };
+    }
+    case "delete_supplier":
+      return {
+        category: "Proveedores",
+        title: `Eliminar proveedor ${op.entityId.slice(-6)}`,
+        detail: "Baja de proveedor",
+      };
+    case "save_purchase": {
+      const purchase = (p.purchase as PurchaseRecord | undefined) ?? undefined;
+      return {
+        category: "Compras",
+        title: purchase ? `Compra · ${purchase.supplierName}` : "Compra a proveedor",
+        detail: purchase ? fmtMoneyShort(purchase.total) : "Ingreso de mercadería",
+      };
+    }
+    case "delete_purchase":
+      return {
+        category: "Compras",
+        title: `Eliminar compra ${op.entityId.slice(-6)}`,
+        detail: "Baja de comprobante de compra",
+      };
+    case "create_supplier_payment": {
+      const pay = (p.payment as SupplierPayment | undefined) ?? undefined;
+      return {
+        category: "Pagos Proveedor",
+        title: pay?.supplierName || "Pago a proveedor",
+        detail: pay ? `${fmtMoneyShort(pay.amount)} (${pay.method})` : "Pago registrado",
+      };
+    }
+    case "update_supplier_payment":
+      return {
+        category: "Pagos Proveedor",
+        title: `Actualizar cheque ${op.entityId.slice(-6)}`,
+        detail: `Estado: ${String(p.nextStatus || "actualizado")}`,
+      };
+    case "delete_supplier_payment":
+      return {
+        category: "Pagos Proveedor",
+        title: `Eliminar pago ${op.entityId.slice(-6)}`,
+        detail: "Baja de pago a proveedor",
+      };
+    case "save_promotion": {
+      const promo = (p.promotion as PromotionRule | undefined) ?? undefined;
+      return {
+        category: "Promociones",
+        title: promo?.name || "Promoción",
+        detail: "Regla comercial",
+      };
+    }
+    case "delete_promotion":
+      return {
+        category: "Promociones",
+        title: `Eliminar promoción ${op.entityId.slice(-6)}`,
+        detail: "Baja de promoción",
+      };
+  }
+}
+
+export async function retrySingleQueuedOp(
+  tenantUid: string,
+  opId: string,
+  getLatestWines: () => WineItem[]
+): Promise<{ synced: boolean; errorKind?: SyncErrorKind; errorMessage?: string }> {
+  if (!tenantUid || !opId) {
+    return { synced: false, errorMessage: "Identificador inválido." };
+  }
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    return {
+      synced: false,
+      errorKind: "offline",
+      errorMessage: formatPendingSyncNotice("offline"),
+    };
+  }
+
+  const ops = await loadSyncQueueOps(tenantUid);
+  const op = ops.find((o) => o.id === opId);
+  if (!op) {
+    return { synced: true };
+  }
+
+  try {
+    await executeQueuedOpRemote(op, getLatestWines);
+    await removeQueuedOp(tenantUid, op.id);
+    lastSyncedAtByUid.set(tenantUid, Date.now());
+    const remaining = getSyncQueueOpsSync(tenantUid);
+    if (remaining.length === 0) {
+      lastErrorByUid.set(tenantUid, { kind: null, message: null });
+    }
+    notifySyncListeners(tenantUid);
+    return { synced: true };
+  } catch (err) {
+    const kind = classifySyncError(err);
+    const rawMsg = extractFirestoreErrorMessage(err);
+    const retryCount = op.retryCount + 1;
+    const failedOp: QueuedSyncOp = {
+      ...op,
+      updatedAt: Date.now(),
+      retryCount,
+      nextRetryAt: Date.now() + getRetryCooldownMs(kind, retryCount),
+      errorKind: kind,
+      lastError: rawMsg || formatPendingSyncNotice(kind),
+    };
+    await upsertQueuedOp(failedOp);
+    lastErrorByUid.set(tenantUid, { kind, message: formatPendingSyncNotice(kind) });
+    notifySyncListeners(tenantUid);
+    return {
+      synced: false,
+      errorKind: kind,
+      errorMessage: rawMsg || formatPendingSyncNotice(kind),
+    };
+  }
+}
+
+export async function discardQueuedOp(tenantUid: string, opId: string): Promise<void> {
+  if (!tenantUid || !opId) return;
+  await removeQueuedOp(tenantUid, opId);
+  const remaining = getSyncQueueOpsSync(tenantUid);
+  if (remaining.length === 0) {
+    lastErrorByUid.set(tenantUid, { kind: null, message: null });
+  }
+  notifySyncListeners(tenantUid);
+}
+
+export async function clearQueuedOps(
+  tenantUid: string,
+  mode: "all" | "permission_only"
+): Promise<number> {
+  if (!tenantUid) return 0;
+  const existing = await loadSyncQueueOps(tenantUid);
+  const toDelete =
+    mode === "permission_only"
+      ? existing.filter((o) => o.errorKind === "permission")
+      : existing;
+  if (toDelete.length === 0) return 0;
+
+  for (const op of toDelete) {
+    await idbDeleteSyncQueueOp(op.id).catch(() => undefined);
+  }
+  const deleteIds = new Set(toDelete.map((o) => o.id));
+  const kept = existing.filter((o) => !deleteIds.has(o.id));
+  await persistQueueOpsList(tenantUid, kept);
+  if (kept.length === 0) {
+    lastErrorByUid.set(tenantUid, { kind: null, message: null });
+  }
+  notifySyncListeners(tenantUid);
+  return toDelete.length;
+}
+
+const SYNC_RULE_EPOCH_LS_PREFIX = "cavascan_sync_epoch_v4:";
+
+export async function runSyncRuleEpochMigrationIfNeeded(
+  tenantUid: string,
+  getLatestWines: () => WineItem[]
+): Promise<FlushQueueResult | null> {
+  if (!tenantUid || typeof localStorage === "undefined") return null;
+  if (typeof navigator !== "undefined" && !navigator.onLine) return null;
+  const epochKey = `${SYNC_RULE_EPOCH_LS_PREFIX}${tenantUid}`;
+  try {
+    if (localStorage.getItem(epochKey) === "done") {
+      return null;
+    }
+    const ops = await loadSyncQueueOps(tenantUid);
+    if (ops.length === 0) {
+      localStorage.setItem(epochKey, "done");
+      return null;
+    }
+    const res = await flushPendingSyncQueue(tenantUid, getLatestWines, { force: true });
+    localStorage.setItem(epochKey, "done");
+    return res;
+  } catch {
+    return null;
   }
 }
 

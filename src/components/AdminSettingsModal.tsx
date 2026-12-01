@@ -8,6 +8,7 @@ import {
   Copy,
   ExternalLink,
   FileText,
+  Globe,
   Image as ImageIcon,
   Instagram,
   MapPin,
@@ -42,9 +43,14 @@ import {
 } from "../lib/pwaUpdate";
 import { formatFirestoreUserError } from "../lib/firebase";
 import { formatARS } from "../lib/storage";
+import StoragePersistencePanel from "./StoragePersistencePanel";
 
 interface AdminSettingsModalProps {
   publishedCatalog: PublicCatalogSummary | null;
+  globalCatalogEnabled?: boolean;
+  globalCatalogLockedBySuperAdmin?: boolean;
+  localProductCount?: number;
+  pendingSyncCount?: number;
   onSaveSettings: (input: {
     storeName: string;
     ntfyTopic: string;
@@ -60,6 +66,7 @@ interface AdminSettingsModalProps {
     defaultShippingCost?: number;
     freeShippingEnabled?: boolean;
     freeShippingThreshold?: number;
+    globalCatalogEnabled?: boolean;
   }) => Promise<PublicCatalogSummary>;
   onOpenPublishCatalog: () => void;
   onClose: () => void;
@@ -67,6 +74,10 @@ interface AdminSettingsModalProps {
 
 export default function AdminSettingsModal({
   publishedCatalog,
+  globalCatalogEnabled = true,
+  globalCatalogLockedBySuperAdmin = false,
+  localProductCount,
+  pendingSyncCount,
   onSaveSettings,
   onOpenPublishCatalog,
   onClose,
@@ -115,6 +126,13 @@ export default function AdminSettingsModal({
   const [ntfyTopic, setNtfyTopic] = useState(
     publishedCatalog?.ntfyTopic || DEFAULT_NTFY_TOPIC
   );
+  const [globalCatalogEnabledState, setGlobalCatalogEnabledState] = useState(
+    globalCatalogEnabled
+  );
+
+  useEffect(() => {
+    setGlobalCatalogEnabledState(globalCatalogEnabled);
+  }, [globalCatalogEnabled]);
 
   const [processingLogo, setProcessingLogo] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -237,6 +255,7 @@ export default function AdminSettingsModal({
         : "0"
     );
     setNtfyTopic(publishedCatalog?.ntfyTopic || DEFAULT_NTFY_TOPIC);
+    setGlobalCatalogEnabledState(globalCatalogEnabled);
     setError(null);
     setSavedNotice(null);
     setTestNotice(null);
@@ -399,11 +418,12 @@ export default function AdminSettingsModal({
         defaultShippingCost: Math.round(parsedDefaultShipping * 100) / 100,
         freeShippingEnabled,
         freeShippingThreshold: Math.round(parsedFreeThreshold * 100) / 100,
+        globalCatalogEnabled: globalCatalogEnabledState,
       });
       setInstagramUrl(normalizedInstagramUrl);
       setNtfyTopic(cleanTopicPreview);
       setSavedNotice(
-        "Configuración del comercio guardada. Tu catálogo público ya refleja estos cambios."
+        "Configuración del comercio guardada correctamente."
       );
     } catch (err) {
       setError(
@@ -896,15 +916,65 @@ export default function AdminSettingsModal({
               </div>
             </section>
 
-            {/* Sección 5: Actualizaciones del sistema */}
+            {/* Sección 5: Base Global de Productos (Artículos) */}
             <section className="rounded-2xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-3">
-              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-[#7A1C2E]">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>Versión y actualizaciones del sistema</span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-[#7A1C2E]">
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>Base Global de Productos</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={globalCatalogEnabledState && !globalCatalogLockedBySuperAdmin}
+                  disabled={globalCatalogLockedBySuperAdmin}
+                  onClick={() => {
+                    setGlobalCatalogEnabledState((prev) => !prev);
+                    clearFeedback();
+                  }}
+                  className={`min-h-[30px] px-3 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-50 ${
+                    globalCatalogEnabledState && !globalCatalogLockedBySuperAdmin
+                      ? "bg-[#1E6B43] border-[#1E6B43] text-white"
+                      : "bg-white border-[#E6DFD5] text-[#6E655F]"
+                  }`}
+                >
+                  {globalCatalogLockedBySuperAdmin
+                    ? "Bloqueado por plataforma"
+                    : globalCatalogEnabledState
+                      ? "Habilitada"
+                      : "Deshabilitada"}
+                </button>
               </div>
 
               <p className="text-xs text-[#6E655F] leading-relaxed">
-                Cuando publiquemos mejoras, las actualizaciones solo renuevan la aplicación en tu dispositivo. Tu base de datos en la nube (artículos, ventas, clientes y proveedores) no se modifica ni se borra.
+                Controla si el sub-anexo <strong className="text-[#171412]">Base Global</strong> aparece en la sección Artículos para buscar e importar productos o bodegas completas directo a tu inventario.
+              </p>
+
+              {globalCatalogLockedBySuperAdmin && (
+                <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2 text-xs font-medium text-[#92400E] flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>
+                    Esta función fue desactivada globalmente por la administración de la plataforma.
+                  </span>
+                </div>
+              )}
+            </section>
+
+            {/* Sección 6: PWA, Almacenamiento protegido y Actualizaciones del sistema */}
+            <section className="rounded-2xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-3">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-[#7A1C2E]">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>App instalada (PWA), datos locales y actualizaciones</span>
+              </div>
+
+              <StoragePersistencePanel
+                localProductCount={localProductCount}
+                pendingSyncCount={pendingSyncCount}
+                surface="white"
+              />
+
+              <p className="text-xs text-[#6E655F] leading-relaxed">
+                Cuando publiquemos mejoras, las actualizaciones solo renuevan la aplicación en tu dispositivo. Tu base de datos en la nube e IndexedDB local no se modifican ni se borran.
               </p>
 
               <div className="flex flex-wrap items-center gap-2">

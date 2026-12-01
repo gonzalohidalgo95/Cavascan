@@ -237,21 +237,23 @@ export function calculateShiftLiveMetrics(
   };
 }
 
-export function openCashShift(params: {
+export function createOpenCashShiftRecord(params: {
   tenantUid: string;
   shiftName?: string;
   operatorName: string;
+  openedByUid?: string;
   openingCash: number;
   openingNotes?: string;
 }): CashShift {
   const nowIso = new Date().toISOString();
   const safeInitial = Math.max(0, Math.round((Number(params.openingCash) || 0) * 100) / 100);
 
-  const newShift: CashShift = {
+  return {
     id: `shift_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     tenantUid: params.tenantUid || "default",
     shiftName: (params.shiftName || "").trim() || "Turno General",
     operatorName: (params.operatorName || "").trim() || "Cajero",
+    ...(params.openedByUid ? { openedByUid: params.openedByUid } : {}),
     openedAt: nowIso,
     closedAt: null,
     status: "open",
@@ -276,7 +278,119 @@ export function openCashShift(params: {
     createdAt: nowIso,
     updatedAt: nowIso,
   };
+}
 
+export function appendMovementToCashShift(
+  shift: CashShift,
+  params: {
+    type: CashMovementType;
+    amount: number;
+    reason: string;
+    operatorName: string;
+    currentSales?: PosSale[];
+  }
+): { shift: CashShift; movement: CashMovement } | null {
+  if (!shift || shift.status !== "open") return null;
+
+  const movementAmount = Math.max(0, Math.round((Number(params.amount) || 0) * 100) / 100);
+  if (movementAmount <= 0) return null;
+
+  const movement: CashMovement = {
+    id: `mov_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    type: params.type,
+    amount: movementAmount,
+    reason:
+      (params.reason || "").trim() ||
+      (params.type === "cash_in" ? "Ingreso de efectivo" : "Retiro de efectivo"),
+    operatorName: (params.operatorName || "").trim() || shift.operatorName,
+    createdAt: new Date().toISOString(),
+  };
+
+  const draftShift: CashShift = {
+    ...shift,
+    movements: [...(shift.movements || []), movement],
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (params.currentSales) {
+    const metrics = calculateShiftLiveMetrics(draftShift, params.currentSales);
+    draftShift.summary = metrics.summary;
+    draftShift.expectedCash = metrics.expectedCash;
+  }
+
+  return { shift: draftShift, movement };
+}
+
+export function buildClosedCashShiftRecord(params: {
+  shift: CashShift;
+  countedCash: number;
+  closingNotes?: string;
+  denominationBreakdown?: CashDenominationBreakdown;
+  currentSales: PosSale[];
+  closedByUid?: string;
+  closedByName?: string;
+}): CashShift | null {
+  const { shift } = params;
+  if (!shift || shift.status !== "open") return null;
+
+  const nowIso = new Date().toISOString();
+  const metrics = calculateShiftLiveMetrics(shift, params.currentSales);
+  const counted = Math.max(0, Math.round((Number(params.countedCash) || 0) * 100) / 100);
+  const diff = Math.round((counted - metrics.expectedCash) * 100) / 100;
+
+  return {
+    ...shift,
+    status: "closed",
+    closedAt: nowIso,
+    summary: metrics.summary,
+    expectedCash: metrics.expectedCash,
+    countedCash: counted,
+    difference: diff,
+    ...(params.denominationBreakdown
+      ? { denominationBreakdown: params.denominationBreakdown }
+      : {}),
+    ...(params.closingNotes && params.closingNotes.trim()
+      ? { closingNotes: params.closingNotes.trim() }
+      : {}),
+    ...(params.closedByUid ? { closedByUid: params.closedByUid } : {}),
+    ...(params.closedByName && params.closedByName.trim()
+      ? { closedByName: params.closedByName.trim() }
+      : {}),
+    updatedAt: nowIso,
+  };
+}
+
+export function splitActiveAndClosedCashShifts(shifts: CashShift[]): {
+  activeShift: CashShift | null;
+  closedShifts: CashShift[];
+} {
+  const openShifts = shifts
+    .filter((s) => s.status === "open")
+    .sort((a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime());
+
+  const closedShifts = shifts
+    .filter((s) => s.status === "closed")
+    .sort(
+      (a, b) =>
+        new Date(b.closedAt || b.openedAt).getTime() -
+        new Date(a.closedAt || a.openedAt).getTime()
+    );
+
+  return {
+    activeShift: openShifts[0] ?? null,
+    closedShifts,
+  };
+}
+
+export function openCashShift(params: {
+  tenantUid: string;
+  shiftName?: string;
+  operatorName: string;
+  openedByUid?: string;
+  openingCash: number;
+  openingNotes?: string;
+}): CashShift {
+  const newShift = createOpenCashShiftRecord(params);
   saveActiveShift(params.tenantUid, newShift);
   return newShift;
 }
@@ -293,26 +407,11 @@ export function recordCashMovement(
   const active = loadActiveShift(tenantUid);
   if (!active || active.status !== "open") return null;
 
-  const movementAmount = Math.max(0, Math.round((Number(params.amount) || 0) * 100) / 100);
-  if (movementAmount <= 0) return null;
+  const res = appendMovementToCashShift(active, params);
+  if (!res) return null;
 
-  const movement: CashMovement = {
-    id: `mov_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    type: params.type,
-    amount: movementAmount,
-    reason: (params.reason || "").trim() || (params.type === "cash_in" ? "Ingreso de efectivo" : "Retiro de efectivo"),
-    operatorName: (params.operatorName || "").trim() || active.operatorName,
-    createdAt: new Date().toISOString(),
-  };
-
-  const updatedShift: CashShift = {
-    ...active,
-    movements: [...(active.movements || []), movement],
-    updatedAt: new Date().toISOString(),
-  };
-
-  saveActiveShift(tenantUid, updatedShift);
-  return { shift: updatedShift, movement };
+  saveActiveShift(tenantUid, res.shift);
+  return res;
 }
 
 export function closeCashShift(params: {
@@ -321,27 +420,22 @@ export function closeCashShift(params: {
   closingNotes?: string;
   denominationBreakdown?: CashDenominationBreakdown;
   currentSales: PosSale[];
+  closedByUid?: string;
+  closedByName?: string;
 }): CashShift | null {
   const active = loadActiveShift(params.tenantUid);
   if (!active || active.status !== "open") return null;
 
-  const nowIso = new Date().toISOString();
-  const metrics = calculateShiftLiveMetrics(active, params.currentSales);
-  const counted = Math.max(0, Math.round((Number(params.countedCash) || 0) * 100) / 100);
-  const diff = Math.round((counted - metrics.expectedCash) * 100) / 100;
-
-  const closedShift: CashShift = {
-    ...active,
-    status: "closed",
-    closedAt: nowIso,
-    summary: metrics.summary,
-    expectedCash: metrics.expectedCash,
-    countedCash: counted,
-    difference: diff,
+  const closedShift = buildClosedCashShiftRecord({
+    shift: active,
+    countedCash: params.countedCash,
+    closingNotes: params.closingNotes,
     denominationBreakdown: params.denominationBreakdown,
-    closingNotes: (params.closingNotes || "").trim() || undefined,
-    updatedAt: nowIso,
-  };
+    currentSales: params.currentSales,
+    closedByUid: params.closedByUid,
+    closedByName: params.closedByName,
+  });
+  if (!closedShift) return null;
 
   // 1. Remove active shift
   saveActiveShift(params.tenantUid, null);

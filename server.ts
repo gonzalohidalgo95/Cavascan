@@ -1094,13 +1094,36 @@ async function searchArgentineStores(
 
 function isQuotaOrModelError(err: unknown): {
   isQuota: boolean;
+  isRateLimitBurst: boolean;
+  isAuthError: boolean;
   isModelNotFound: boolean;
   isTransient: boolean;
   message: string;
 } {
   const name = err instanceof Error ? err.name : "";
   const msg = err instanceof Error ? err.message : String(err || "");
-  const isQuota = msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("quota");
+  const lower = msg.toLowerCase();
+  const isAuthError =
+    msg.includes("403") ||
+    msg.includes("401") ||
+    msg.includes("API_KEY_INVALID") ||
+    msg.includes("PERMISSION_DENIED") ||
+    lower.includes("api key not valid") ||
+    lower.includes("api_key_invalid");
+  const isQuota =
+    !isAuthError &&
+    (msg.includes("429") ||
+      msg.includes("RESOURCE_EXHAUSTED") ||
+      lower.includes("quota") ||
+      lower.includes("too many requests") ||
+      lower.includes("rate limit"));
+  const isRateLimitBurst =
+    isQuota &&
+    (lower.includes("per minute") ||
+      lower.includes("rpm") ||
+      lower.includes("tpm") ||
+      lower.includes("rate limit") ||
+      lower.includes("too many requests"));
   const isModelNotFound = msg.includes("404") || msg.includes("NOT_FOUND");
   const isTransient =
     name === "TimeoutError" ||
@@ -1109,12 +1132,19 @@ function isQuotaOrModelError(err: unknown): {
     msg.includes("504") ||
     msg.includes("UNAVAILABLE") ||
     msg.includes("DEADLINE_EXCEEDED") ||
-    msg.includes("high demand") ||
-    msg.includes("overloaded") ||
+    lower.includes("high demand") ||
+    lower.includes("overloaded") ||
     msg.includes("500") ||
     msg.includes("INTERNAL") ||
     /timeout|aborted/i.test(msg);
-  return { isQuota, isModelNotFound, isTransient, message: msg };
+  return {
+    isQuota,
+    isRateLimitBurst,
+    isAuthError,
+    isModelNotFound,
+    isTransient,
+    message: msg,
+  };
 }
 
 interface ImageSearchCandidate {
@@ -2193,8 +2223,8 @@ async function createAppServer() {
   const requireAuth = createRequireFirebaseAuth(firebaseAppletConfig.projectId);
   const aiRateLimiter = createRateLimiter({
     windowMs: 60_000,
-    maxPerUid: 45,
-    maxPerIp: 90,
+    maxPerUid: 90,
+    maxPerIp: 180,
     bucketName: "ia",
   });
   const standardRateLimiter = createRateLimiter({
@@ -2273,17 +2303,17 @@ async function createAppServer() {
           },
         },
         {
-          text: `Analizá la botella o lata de bebida en primer plano (puede ser vino, espumante, cerveza, vermut, aperitivo, gin, whisky, vodka, ron, tequila, cognac, licor o cualquier destilado, incluso con vidrio transparente o estantería detrás).
-Si se ve una botella/lata o marca/etiqueta aunque sea parcial, devolvé isWineLabel: true y extraé lo que se lea.
-Devolvé isWineLabel: false ÚNICAMENTE si no hay ninguna botella/envase de bebida ni marca legible (explicá breve en reason).
+          text: `Analizá la botella, lata, frasco, caja o paquete del producto en primer plano (vinos, espumantes, cervezas, destilados, licores, o productos de almacén/gourmet como conservas, salsas, cremas, aceites, pastas, galletitas, chocolates o snacks).
+Si se ve un producto comercial, botella, frasco, lata o paquete con marca/etiqueta legible (incluso parcial o en góndola), devolvé isWineLabel: true y extraé lo que se lea.
+Devolvé isWineLabel: false ÚNICAMENTE si no hay ningún producto comercial ni marca legible (explicá breve en reason).
 Campos:
-- nombre: nombre completo del producto/marca con estilo o variedad si aparece (ej: "Puna Rosé de Malbec", "Gin Bombay Sapphire", "Cerveza Patagonia 24.7 IPA", "Vermut Carpano Rosso").
-- bodega: bodega, destilería, cervecería o marca principal.
-- varietal: cepa o estilo (ej: Malbec, Extra Brut, London Dry, IPA, Single Malt, Rosso).
-- tipo: elegí exactamente uno de: "Tinto"|"Blanco"|"Rosado"|"Espumante"|"Dulce"|"Vermut"|"Aperitivo"|"Cerveza"|"Whisky"|"Gin"|"Vodka"|"Ron"|"Tequila"|"Cognac"|"Licor"|"Destilado"|"Otro".
+- nombre: nombre completo del producto/marca con estilo o variedad si aparece (ej: "Puna Rosé de Malbec", "Gin Bombay Sapphire", "Casa Rinaldi cremoso al pistacchio", "Albahaca & Oliva", "Cerveza Patagonia 24.7 IPA").
+- bodega: marca, bodega, fabricante, destilería o elaborador principal.
+- varietal: cepa, sabor, estilo o variedad (ej: Malbec, Extra Brut, Pistacchio, Albahaca, IPA, Single Malt).
+- tipo: elegí la categoría más adecuada: "Tinto"|"Blanco"|"Rosado"|"Espumante"|"Dulce"|"Vermut"|"Aperitivo"|"Cerveza"|"Whisky"|"Gin"|"Vodka"|"Ron"|"Tequila"|"Cognac"|"Licor"|"Destilado"|"Conservas"|"Aceites"|"Galletitas"|"Quesos"|"Chacinados"|"Snacks"|"Gourmet"|"Accesorio"|"Otro".
 - cosecha: año de 4 dígitos si figura.
 - region: origen/región/país si figura.
-- volumen: ej "750 ml", "700 ml", "473 ml" (por defecto "750 ml" si no figura).
+- volumen: ej "750 ml", "700 ml", "473 ml", "200 g", "350 g" (por defecto "750 ml" para botellas o unidad para paquetes).
 - precioEtiqueta: entero ARS si hay cartel o sticker de precio, sino null.
 - notas: menciones breves (Reserva, roble, añejado, edición, etc.).`,
         },
@@ -2320,13 +2350,13 @@ Campos:
             contents: { parts: promptParts },
             config: {
               systemInstruction:
-                "Sos experto en lectura OCR de etiquetas de vinos, cervezas, aperitivos y destilados. Priorizá la botella principal en primer plano (mano o frente de cámara), ignorando botellas desenfocadas del fondo. Devolvé JSON compacto.",
+                "Sos experto en lectura OCR de etiquetas de vinoteca, bodega y productos gourmet (vinos, bebidas, conservas, aceites y delicatessen). Priorizá el producto principal en primer plano, ignorando el fondo. Devolvé JSON compacto.",
               responseMimeType: "application/json",
               responseSchema,
               mediaResolution: isPrimaryLite
                 ? MediaResolution.MEDIA_RESOLUTION_MEDIUM
                 : MediaResolution.MEDIA_RESOLUTION_HIGH,
-              abortSignal: AbortSignal.timeout(isPrimaryLite ? 12000 : 18000),
+              abortSignal: AbortSignal.timeout(isPrimaryLite ? 18000 : 25000),
               thinkingConfig: {
                 thinkingLevel: isPrimaryLite
                   ? ThinkingLevel.MINIMAL
@@ -2361,10 +2391,19 @@ Campos:
 
       if (lastErr) {
         const info = isQuotaOrModelError(lastErr);
-        if (info.isQuota) {
-          res.status(429).json({
+        if (info.isAuthError) {
+          res.status(403).json({
             error:
-              "Se alcanzó el límite diario gratuito de lecturas con Gemini. Podés cargar vinos manualmente o buscar precios desde Tiendas Web.",
+              "La clave de Gemini no es válida o no tiene permisos. Verificala en Settings > Secrets.",
+          });
+          return;
+        }
+        if (info.isQuota) {
+          res.setHeader("Retry-After", "4");
+          res.status(429).json({
+            error: info.isRateLimitBurst
+              ? "Se alcanzó momentáneamente el límite por minuto de Gemini. Intentá nuevamente en unos segundos."
+              : "La clave de Gemini alcanzó su cuota disponible. Podés cargar vinos manualmente, usar Tiendas Web o verificar la cuota en Settings > Secrets.",
           });
           return;
         }
@@ -2436,10 +2475,19 @@ Campos:
     } catch (error: unknown) {
       console.error("Scan error:", error);
       const info = isQuotaOrModelError(error);
-      if (info.isQuota) {
-        res.status(429).json({
+      if (info.isAuthError) {
+        res.status(403).json({
           error:
-            "Se alcanzó el límite diario gratuito de lecturas con Gemini. Podés cargar vinos manualmente o desde Tiendas Web.",
+            "La clave de Gemini no es válida o no tiene permisos. Verificala en Settings > Secrets.",
+        });
+        return;
+      }
+      if (info.isQuota) {
+        res.setHeader("Retry-After", "4");
+        res.status(429).json({
+          error: info.isRateLimitBurst
+            ? "Se alcanzó momentáneamente el límite por minuto de Gemini. Intentá nuevamente en unos segundos."
+            : "La clave de Gemini alcanzó su cuota disponible. Podés cargar vinos manualmente, usar Tiendas Web o verificar la cuota en Settings > Secrets.",
         });
         return;
       }
@@ -2806,59 +2854,79 @@ REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
         required: ["items"],
       };
 
-      const candidateModels = isImage
-        ? (["gemini-4-hydrogen", "gemini-3.1-flash-lite"] as const)
-        : (["gemini-3.1-flash-lite", "gemini-4-hydrogen"] as const);
+      const candidateModels = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"] as const;
       let responseText = "";
       let lastErr: unknown = null;
 
-      for (const model of candidateModels) {
-        const tStart = Date.now();
-        try {
-          const response = await ai.models.generateContent({
-            model,
-            contents: { parts: promptParts },
-            config: {
-              systemInstruction:
-                "Sos un extractor experto de listas y catálogos argentinos de vinos, bebidas, alimentos y estuches en JSON exacto. Distinguí con precisión EAN vs código interno, Costo vs Sugerido, C/IVA vs SIN IVA, precios tachados vs precio con descuento, y SIN STOCK/Consultar.",
-              responseMimeType: "application/json",
-              responseSchema,
-              abortSignal: AbortSignal.timeout(52000),
-              thinkingConfig: {
-                thinkingLevel:
-                  model === "gemini-3.1-flash-lite"
+      // Try models with backoff between attempts, and up to 2 passes if 429 occurs
+      const maxPasses = 2;
+      outerLoop: for (let pass = 0; pass < maxPasses; pass++) {
+        for (const model of candidateModels) {
+          const tStart = Date.now();
+          try {
+            const isLite = model === "gemini-3.1-flash-lite";
+            const response = await ai.models.generateContent({
+              model,
+              contents: { parts: promptParts },
+              config: {
+                systemInstruction:
+                  "Sos un extractor experto de listas y catálogos argentinos de vinos, bebidas, alimentos y estuches en JSON exacto. Distinguí con precisión EAN vs código interno, Costo vs Sugerido, C/IVA vs SIN IVA, precios tachados vs precio con descuento, y SIN STOCK/Consultar.",
+                responseMimeType: "application/json",
+                responseSchema,
+                abortSignal: AbortSignal.timeout(52000),
+                thinkingConfig: {
+                  thinkingLevel: isLite
                     ? ThinkingLevel.MINIMAL
-                    : isImage
-                      ? ThinkingLevel.MEDIUM
-                      : ThinkingLevel.LOW,
+                    : ThinkingLevel.LOW,
+                },
               },
-            },
-          });
-          responseText = (response.text ?? "{}").trim();
-          console.log(
-            `[import-list] ${model} (${normalizedMime}${pageHint}) succeeded in ${Date.now() - tStart}ms`
-          );
-          lastErr = null;
-          break;
-        } catch (err) {
-          console.warn(
-            `[import-list] ${model} (${normalizedMime}) failed in ${Date.now() - tStart}ms:`,
-            err instanceof Error ? err.message : String(err)
-          );
-          lastErr = err;
-          const info = isQuotaOrModelError(err);
-          if (!info.isQuota && !info.isModelNotFound && !info.isTransient) {
-            throw err;
+            });
+            responseText = (response.text ?? "{}").trim();
+            console.log(
+              `[import-list] ${model} (${normalizedMime}${pageHint}) succeeded in ${Date.now() - tStart}ms`
+            );
+            lastErr = null;
+            break outerLoop;
+          } catch (err) {
+            console.warn(
+              `[import-list] ${model} (${normalizedMime}) failed in ${Date.now() - tStart}ms:`,
+              err instanceof Error ? err.message : String(err)
+            );
+            lastErr = err;
+            const info = isQuotaOrModelError(err);
+            if (!info.isQuota && !info.isModelNotFound && !info.isTransient) {
+              throw err;
+            }
+            if (info.isQuota || info.isTransient) {
+              // Pause before trying next candidate model to avoid instantly hitting quota again
+              await new Promise((r) => setTimeout(r, 1200 + Math.random() * 800));
+            }
+          }
+        }
+        if (pass < maxPasses - 1 && lastErr) {
+          const info = isQuotaOrModelError(lastErr);
+          if (info.isQuota || info.isTransient) {
+            // Wait 2.2s before second round
+            await new Promise((r) => setTimeout(r, 2200));
           }
         }
       }
 
       if (lastErr) {
         const info = isQuotaOrModelError(lastErr);
-        if (info.isQuota) {
-          res.status(429).json({
+        if (info.isAuthError) {
+          res.status(403).json({
             error:
-              "Se alcanzó momentáneamente el límite de lecturas de Gemini. Intentá nuevamente en unos minutos.",
+              "La clave de Gemini no es válida o no tiene permisos. Verificala en Settings > Secrets.",
+          });
+          return;
+        }
+        if (info.isQuota) {
+          res.setHeader("Retry-After", "4");
+          res.status(429).json({
+            error: info.isRateLimitBurst
+              ? "Se alcanzó momentáneamente el límite por minuto de Gemini. Esperá unos segundos y presioná 'Reintentar'."
+              : "La clave de Gemini alcanzó su cuota disponible en este proyecto. Verificala en Settings > Secrets o importá planillas Excel/CSV/PDF digitales.",
           });
           return;
         }
@@ -3060,10 +3128,19 @@ REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
     } catch (error: unknown) {
       console.error("List import error:", error);
       const info = isQuotaOrModelError(error);
-      if (info.isQuota) {
-        res.status(429).json({
+      if (info.isAuthError) {
+        res.status(403).json({
           error:
-            "Se alcanzó momentáneamente el límite de lecturas de Gemini. Intentá nuevamente en unos minutos.",
+            "La clave de Gemini no es válida o no tiene permisos. Verificala en Settings > Secrets.",
+        });
+        return;
+      }
+      if (info.isQuota) {
+        res.setHeader("Retry-After", "4");
+        res.status(429).json({
+          error: info.isRateLimitBurst
+            ? "Se alcanzó momentáneamente el límite por minuto de Gemini. Esperá unos segundos y presioná 'Reintentar'."
+            : "La clave de Gemini alcanzó su cuota disponible en este proyecto. Verificala en Settings > Secrets o importá planillas Excel/CSV/PDF digitales.",
         });
         return;
       }
@@ -3413,7 +3490,7 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
       };
 
       const ai = getAiClient();
-      const candidateModels = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"] as const;
+      const candidateModels = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"] as const;
       let responseText = "";
       let lastErr: unknown = null;
 
@@ -3446,15 +3523,27 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
           if (!info.isQuota && !info.isModelNotFound && !info.isTransient) {
             throw err;
           }
+          if (info.isQuota || info.isTransient) {
+            await new Promise((r) => setTimeout(r, 1500));
+          }
         }
       }
 
       if (lastErr) {
         const info = isQuotaOrModelError(lastErr);
-        if (info.isQuota) {
-          res.status(429).json({
+        if (info.isAuthError) {
+          res.status(403).json({
             error:
-              "Se alcanzó momentáneamente el límite de lecturas con Gemini. Intentá nuevamente en unos minutos.",
+              "La clave de Gemini no es válida o no tiene permisos. Verificala en Settings > Secrets.",
+          });
+          return;
+        }
+        if (info.isQuota) {
+          res.setHeader("Retry-After", "4");
+          res.status(429).json({
+            error: info.isRateLimitBurst
+              ? "Se alcanzó momentáneamente el límite por minuto de Gemini. Intentá nuevamente en unos segundos."
+              : "La clave de Gemini alcanzó su cuota disponible en este proyecto. Verificala en Settings > Secrets.",
           });
           return;
         }
@@ -3697,10 +3786,19 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
     } catch (error: unknown) {
       console.error("Invoice scan error:", error);
       const info = isQuotaOrModelError(error);
-      if (info.isQuota) {
-        res.status(429).json({
+      if (info.isAuthError) {
+        res.status(403).json({
           error:
-            "Se alcanzó momentáneamente el límite de lecturas con Gemini. Intentá nuevamente en unos minutos.",
+            "La clave de Gemini no es válida o no tiene permisos. Verificala en Settings > Secrets.",
+        });
+        return;
+      }
+      if (info.isQuota) {
+        res.setHeader("Retry-After", "4");
+        res.status(429).json({
+          error: info.isRateLimitBurst
+            ? "Se alcanzó momentáneamente el límite por minuto de Gemini. Intentá nuevamente en unos segundos."
+            : "La clave de Gemini alcanzó su cuota disponible en este proyecto. Verificala en Settings > Secrets.",
         });
         return;
       }
@@ -4356,6 +4454,10 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
     if (lastSeg.includes(".")) return false;
     return true;
   }
+
+  app.get("/manifest.json", (_req: Request, res: Response) => {
+    res.redirect(302, "/manifest.webmanifest");
+  });
 
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");

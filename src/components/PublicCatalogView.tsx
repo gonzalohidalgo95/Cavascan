@@ -59,6 +59,11 @@ import {
   type PromoStockEntry,
 } from "../lib/promotionsEngine";
 import { formatARS, normalizeSearchText } from "../lib/storage";
+import {
+  buildRegionFilterOptions,
+  makeZoneFilterValue,
+  matchesRegionAndZoneFilter,
+} from "../lib/regionFilter";
 import { usePWAInstall } from "../hooks/usePWAInstall";
 
 const NTFY_TOPIC = "hermelinda-pedidos";
@@ -493,9 +498,11 @@ function PublicWineCard({
             </p>
           )}
 
-          {(displayVarietal || displayCosecha) && (
+          {(displayVarietal || displayCosecha || item.region?.trim()) && (
             <p className="text-xs text-[#6E655F] leading-snug">
-              {[displayVarietal, displayCosecha].filter(Boolean).join(" · ")}
+              {[displayVarietal, displayCosecha, item.region?.trim()]
+                .filter(Boolean)
+                .join(" · ")}
               {activeVariant && activeVariant.tipo !== item.tipo
                 ? ` · ${activeVariant.tipo}`
                 : ""}
@@ -668,6 +675,8 @@ export default function PublicCatalogView() {
   const [typeFilter, setTypeFilter] = useState<"Todos" | WineCategory>("Todos");
   const [wineryFilter, setWineryFilter] = useState<string>("all");
   const [varietalFilter, setVarietalFilter] = useState<string>("all");
+  const [regionFilter, setRegionFilter] = useState<string>("all");
+  const [zoneFilter, setZoneFilter] = useState<string>("all");
   const [sortBy, setSortBy] = useState<"default" | "price_asc" | "price_desc" | "name_asc">(
     "default"
   );
@@ -910,8 +919,17 @@ export default function PublicCatalogView() {
     const varietals = Array.from(varietalSet).sort((a, b) =>
       a.localeCompare(b, "es")
     );
-    return { wineries, varietals };
+    const regionCatalog = buildRegionFilterOptions(items);
+    return { wineries, varietals, regionCatalog };
   }, [items]);
+
+  const availableZoneOptions = useMemo(
+    () =>
+      regionFilter === "all"
+        ? filterOptions.regionCatalog.allZones
+        : filterOptions.regionCatalog.zonesByRegion[regionFilter] ?? [],
+    [filterOptions.regionCatalog, regionFilter]
+  );
 
   const filteredItems = useMemo(() => {
     const normQuery = normalizeSearchText(search);
@@ -933,6 +951,9 @@ export default function PublicCatalogView() {
       ) {
         return false;
       }
+      if (!matchesRegionAndZoneFilter(item.region, regionFilter, zoneFilter)) {
+        return false;
+      }
 
       if (tokens.length > 0) {
         const variantsText = Array.isArray(item.variants)
@@ -941,7 +962,7 @@ export default function PublicCatalogView() {
               .join(" ")
           : "";
         const haystack = normalizeSearchText(
-          `${item.nombre} ${item.bodega} ${item.varietal} ${variantsText}`
+          `${item.nombre} ${item.bodega} ${item.varietal} ${item.tipo} ${item.region || ""} ${variantsText}`
         );
         const matchesAll = tokens.every((tok) => {
           if (tok === "rose" || tok === "rosado") {
@@ -965,7 +986,16 @@ export default function PublicCatalogView() {
       return [...matched].sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
     }
     return matched;
-  }, [items, search, sortBy, typeFilter, varietalFilter, wineryFilter]);
+  }, [
+    items,
+    regionFilter,
+    search,
+    sortBy,
+    typeFilter,
+    varietalFilter,
+    wineryFilter,
+    zoneFilter,
+  ]);
 
   const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
 
@@ -1444,6 +1474,8 @@ export default function PublicCatalogView() {
     typeFilter !== "Todos" ||
     wineryFilter !== "all" ||
     varietalFilter !== "all" ||
+    regionFilter !== "all" ||
+    zoneFilter !== "all" ||
     sortBy !== "default";
 
   const resetFilters = () => {
@@ -1451,6 +1483,8 @@ export default function PublicCatalogView() {
     setTypeFilter("Todos");
     setWineryFilter("all");
     setVarietalFilter("all");
+    setRegionFilter("all");
+    setZoneFilter("all");
     setSortBy("default");
   };
 
@@ -1971,8 +2005,8 @@ export default function PublicCatalogView() {
                   type="search"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  aria-label="Buscar producto, marca o categoría"
-                  placeholder="Buscar producto, marca o categoría..."
+                  aria-label="Buscar producto, marca, región o categoría"
+                  placeholder="Buscar producto, marca, región o zona..."
                   className="w-full min-h-[44px] pl-10 pr-10 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                 />
                 {search && (
@@ -2023,15 +2057,23 @@ export default function PublicCatalogView() {
                     type="button"
                     onClick={() => setShowMobileExtraFilters((v) => !v)}
                     className={`sm:hidden min-h-[36px] px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 ${
-                      wineryFilter !== "all" || varietalFilter !== "all"
+                      wineryFilter !== "all" ||
+                      varietalFilter !== "all" ||
+                      regionFilter !== "all" ||
+                      zoneFilter !== "all"
                         ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.06] text-[#7A1C2E]"
                         : "border-[#E6DFD5] bg-[#FAF8F5] text-[#171412]"
                     }`}
                   >
                     <SlidersHorizontal className="w-3.5 h-3.5" />
                     <span>
-                      Marca / Variante
-                      {wineryFilter !== "all" || varietalFilter !== "all" ? " •" : ""}
+                      Marca / Región
+                      {wineryFilter !== "all" ||
+                      varietalFilter !== "all" ||
+                      regionFilter !== "all" ||
+                      zoneFilter !== "all"
+                        ? " •"
+                        : ""}
                     </span>
                   </button>
 
@@ -2069,11 +2111,11 @@ export default function PublicCatalogView() {
                 </select>
               </div>
 
-              {/* Dropdowns: Marca y Variante (always visible on sm+, toggleable on mobile) */}
+              {/* Dropdowns: Marca, Variante, Región y Zona (always visible on sm+, toggleable on mobile) */}
               <div
                 className={`${
                   showMobileExtraFilters ? "grid" : "hidden sm:grid"
-                } grid-cols-1 sm:grid-cols-2 gap-2.5 pt-0.5`}
+                } grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-0.5`}
               >
                 <select
                   value={wineryFilter}
@@ -2101,6 +2143,74 @@ export default function PublicCatalogView() {
                       {v}
                     </option>
                   ))}
+                </select>
+
+                <div className="relative flex items-center">
+                  <MapPin className="w-3.5 h-3.5 text-[#7A1C2E] absolute left-3 pointer-events-none" />
+                  <select
+                    value={regionFilter}
+                    onChange={(e) => {
+                      const nextRegion = e.target.value;
+                      setRegionFilter(nextRegion);
+                      if (nextRegion !== "all" && zoneFilter !== "all") {
+                        const validInRegion = (
+                          filterOptions.regionCatalog.zonesByRegion[nextRegion] ?? []
+                        ).some(
+                          (z) => makeZoneFilterValue(z.regionKey, z.key) === zoneFilter
+                        );
+                        if (!validInRegion) setZoneFilter("all");
+                      }
+                    }}
+                    aria-label="Filtrar por región o provincia"
+                    className={`w-full min-h-[42px] pl-8 pr-3 rounded-xl border text-xs font-medium tabular-nums ${
+                      regionFilter !== "all"
+                        ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.06] text-[#7A1C2E]"
+                        : "border-[#E6DFD5] bg-[#FAF8F5] text-[#171412]"
+                    }`}
+                  >
+                    <option value="all">
+                      {filterOptions.regionCatalog.regions.length > 0
+                        ? "Todas las regiones"
+                        : "Región: Sin regiones"}
+                    </option>
+                    {filterOptions.regionCatalog.regions.map((r) => (
+                      <option key={r.key} value={r.key}>
+                        {r.label} ({r.count})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <select
+                  value={zoneFilter}
+                  disabled={availableZoneOptions.length === 0}
+                  onChange={(e) => setZoneFilter(e.target.value)}
+                  aria-label="Filtrar por zona o subregión"
+                  className={`min-h-[42px] px-3 rounded-xl border text-xs font-medium tabular-nums disabled:opacity-60 disabled:cursor-not-allowed ${
+                    zoneFilter !== "all"
+                      ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.06] text-[#7A1C2E]"
+                      : "border-[#E6DFD5] bg-[#FAF8F5] text-[#171412]"
+                  }`}
+                >
+                  <option value="all">
+                    {availableZoneOptions.length === 0
+                      ? regionFilter === "all"
+                        ? "Todas las zonas"
+                        : "Sin subzonas en esta región"
+                      : regionFilter === "all"
+                        ? "Todas las zonas"
+                        : "Todas las zonas de la región"}
+                  </option>
+                  {availableZoneOptions.map((z) => {
+                    const val = makeZoneFilterValue(z.regionKey, z.key);
+                    return (
+                      <option key={val} value={val}>
+                        {regionFilter === "all"
+                          ? `${z.label} · ${z.regionLabel} (${z.count})`
+                          : `${z.label} (${z.count})`}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
             </section>

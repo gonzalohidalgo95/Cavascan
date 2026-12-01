@@ -1,11 +1,18 @@
 import type { PosSale, PosTicketTemplate } from "../types/wine";
 import type { CreditNote } from "../types/erp";
+import {
+  formatQuoteNumber,
+  getEffectiveQuoteStatus,
+  type QuoteRecord,
+} from "../types/quotes";
+import { formatIsoDateAr } from "../lib/quoteExport";
 import { formatARS } from "../lib/storage";
 import { formatTicketNumber } from "../lib/posPrinter";
 
 interface ThermalReceiptPreviewProps {
   sale?: PosSale;
   creditNote?: CreditNote;
+  quote?: QuoteRecord;
   template: PosTicketTemplate;
   printMode?: boolean;
 }
@@ -13,6 +20,7 @@ interface ThermalReceiptPreviewProps {
 export default function ThermalReceiptPreview({
   sale,
   creditNote,
+  quote,
   template,
   printMode = false,
 }: ThermalReceiptPreviewProps) {
@@ -40,6 +48,202 @@ export default function ThermalReceiptPreview({
   const monoFamilyStyle = printMode
     ? { fontFamily: 'ui-monospace, "Consolas", "Liberation Mono", "Courier New", monospace' }
     : undefined;
+
+  if (quote) {
+    const effectiveStatus = getEffectiveQuoteStatus(quote);
+    const customerLabel =
+      quote.customerType === "final_consumer"
+        ? quote.customerName && quote.customerName !== "Consumidor Final"
+          ? `Consumidor Final (${quote.customerName})`
+          : "Consumidor Final"
+        : quote.customerName;
+
+    return (
+      <div
+        style={
+          printMode
+            ? {
+                width: widthCss,
+                margin: 0,
+                padding: "2.5mm 3mm",
+                color: "#000000",
+                backgroundColor: "#ffffff",
+                ...monoFamilyStyle,
+              }
+            : { color: "#000000" }
+        }
+        className={`${
+          printMode
+            ? "bg-white text-black font-mono"
+            : `${screenWidthClass} mx-auto bg-white text-black font-mono px-4 py-5 border border-[#E6DFD5] shadow-sm rounded-sm`
+        } ${fontSizeClass} select-text antialiased-none`}
+      >
+        {/* Header */}
+        <div className="text-center flex flex-col items-center gap-0.5 text-black">
+          {template.showLogoMonogram && (
+            <div className="w-8 h-8 rounded-full border-2 border-black flex items-center justify-center font-serif font-bold text-base text-black mb-1">
+              {initialMonogram}
+            </div>
+          )}
+          {template.storeTitle.trim() && (
+            <p className={`${titleClass} font-bold tracking-tight text-black`}>
+              {template.storeTitle}
+            </p>
+          )}
+          {template.storeSubtitle.trim() && (
+            <p className="text-[0.92em] font-medium text-black">
+              {template.storeSubtitle}
+            </p>
+          )}
+          {template.address.trim() && (
+            <p className="text-[0.95em] font-medium text-black">{template.address}</p>
+          )}
+          {template.phone.trim() && (
+            <p className="text-[0.95em] font-medium text-black">Tel: {template.phone}</p>
+          )}
+          {template.cuitOrSocial.trim() && (
+            <p className="text-[0.95em] font-medium text-black">
+              {template.cuitOrSocial}
+            </p>
+          )}
+        </div>
+
+        {/* Presupuesto Banner */}
+        <div className="my-2.5 py-1.5 border-y-[1.5px] border-dashed border-black text-center font-bold tracking-wide text-[0.95em] uppercase text-black">
+          PRESUPUESTO COMERCIAL
+          <div className="text-[0.85em] font-semibold mt-0.5">
+            DOCUMENTO NO VÁLIDO COMO FACTURA
+          </div>
+        </div>
+
+        {/* Meta */}
+        <div className="pb-2 mb-2 border-b-[1.5px] border-dashed border-black flex flex-col gap-0.5 text-black">
+          <div className="flex items-center justify-between gap-2 text-[0.95em] font-semibold">
+            <span>{formatQuoteNumber(quote.quoteNumber)}</span>
+            <span className="tabular-nums">{formatIsoDateAr(quote.issueDate)}</span>
+          </div>
+          <div className="flex items-center justify-between gap-2 text-[0.9em]">
+            <span>Válido hasta:</span>
+            <span className="tabular-nums font-semibold">
+              {formatIsoDateAr(quote.validUntil)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2 text-[0.9em]">
+            <span>Lista:</span>
+            <span className="font-semibold">
+              {quote.priceTier === "wholesale" ? "Mayorista" : "Minorista"}
+            </span>
+          </div>
+          <p className="text-[0.95em] font-medium text-black">
+            Cliente: {customerLabel}
+          </p>
+          {quote.customerTaxId?.trim() && (
+            <p className="text-[0.9em] text-black">
+              CUIT/DNI: {quote.customerTaxId}
+            </p>
+          )}
+          {effectiveStatus === "expired" && (
+            <p className="mt-1 text-center font-bold uppercase text-black">
+              *** PRESUPUESTO VENCIDO ***
+            </p>
+          )}
+          {effectiveStatus === "cancelled" && (
+            <p className="mt-1 text-center font-bold uppercase text-black">
+              *** PRESUPUESTO ANULADO ***
+            </p>
+          )}
+        </div>
+
+        {/* Items */}
+        <div className="flex flex-col gap-2 pb-2 border-b-[1.5px] border-dashed border-black text-black">
+          <div className="flex items-center justify-between text-[0.88em] font-bold uppercase text-black">
+            <span>Descripción</span>
+            <span>Importe</span>
+          </div>
+          {quote.items.map((item, idx) => {
+            const fullName = item.variantLabel
+              ? `${item.nombre} (${item.variantLabel})`
+              : item.nombre;
+            const itemDto =
+              item.discountAmount && item.discountAmount > 0
+                ? item.discountAmount
+                : 0;
+            return (
+              <div
+                key={`${item.wineId}_${item.variantId}_${idx}`}
+                className="flex flex-col"
+              >
+                <span className="font-bold text-black leading-snug">{fullName}</span>
+                {item.comboComponents &&
+                  item.comboComponents.map((comp, cIdx) => (
+                    <span
+                      key={`${comp.wineId}_${comp.variantId}_${cIdx}`}
+                      className="pl-2 text-[0.88em] text-black leading-tight"
+                    >
+                      - {comp.qty * item.qty}x {comp.nombre}
+                      {comp.variantLabel ? ` (${comp.variantLabel})` : ""}
+                    </span>
+                  ))}
+                <div className="flex items-baseline justify-between gap-2 tabular-nums font-medium text-black">
+                  <span className="pl-2 text-[0.95em]">
+                    {item.qty} x {formatARS(item.unitPrice)}
+                  </span>
+                  <span className="font-bold">{formatARS(item.lineTotal)}</span>
+                </div>
+                {itemDto > 0 && (
+                  <span className="pl-2 text-[0.88em] font-semibold text-black tabular-nums">
+                    {item.discountType === "percent" && item.discountValue
+                      ? `Dto. ${item.discountValue}% (-${formatARS(itemDto)})`
+                      : `Dto. -${formatARS(itemDto)}`}
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Totals */}
+        <div className="py-2 flex flex-col gap-1 tabular-nums text-black">
+          {quote.adjustmentAmount !== 0 && (
+            <>
+              <div className="flex items-center justify-between text-[0.95em] font-medium">
+                <span>Subtotal</span>
+                <span className="font-semibold">{formatARS(quote.subtotal)}</span>
+              </div>
+              <div className="flex items-center justify-between text-[0.95em] font-medium">
+                <span>
+                  {quote.adjustmentLabel.trim() ||
+                    (quote.adjustmentAmount < 0 ? "Descuento" : "Recargo")}
+                </span>
+                <span className="font-semibold">
+                  {quote.adjustmentAmount > 0 ? "+" : "-"}
+                  {formatARS(Math.abs(quote.adjustmentAmount))}
+                </span>
+              </div>
+            </>
+          )}
+          <div className="flex items-baseline justify-between text-[1.22em] font-bold pt-0.5 text-black">
+            <span>TOTAL</span>
+            <span>{formatARS(quote.total)}</span>
+          </div>
+        </div>
+
+        {quote.customerNotes.trim() && (
+          <div className="pt-2 border-t-[1.5px] border-dashed border-black text-[0.92em] text-black">
+            <p className="font-bold">Observaciones:</p>
+            <p>{quote.customerNotes}</p>
+          </div>
+        )}
+
+        <div className="mt-2.5 pt-2 border-t-[1.5px] border-dashed border-black text-center flex flex-col gap-1 text-[0.9em] text-black">
+          <p className="font-bold">
+            No reserva stock hasta confirmar compra en caja.
+          </p>
+          {template.footerLine1.trim() && <p>{template.footerLine1}</p>}
+        </div>
+      </div>
+    );
+  }
 
   if (creditNote) {
     const formattedNcDate = new Date(creditNote.createdAt).toLocaleString("es-AR", {
@@ -256,6 +460,7 @@ export default function ThermalReceiptPreview({
       {(template.showTicketNumber ||
         template.showTimestamp ||
         (template.showCustomerName && sale.customerName.trim()) ||
+        Boolean(sale.soldByName?.trim()) ||
         sale.status === "voided") && (
         <div className="pb-2 mb-2 border-b-[1.5px] border-dashed border-black flex flex-col gap-0.5 text-black">
           {(template.showTicketNumber || template.showTimestamp) && (
@@ -273,6 +478,11 @@ export default function ThermalReceiptPreview({
           {template.showCustomerName && sale.customerName.trim() && (
             <p className="text-[0.95em] font-medium text-black">
               Cliente: {sale.customerName}
+            </p>
+          )}
+          {sale.soldByName?.trim() && (
+            <p className="text-[0.9em] text-black">
+              Atendió: {sale.soldByName}
             </p>
           )}
           {sale.status === "voided" && (

@@ -9,6 +9,7 @@ import {
   ChevronUp,
   Cloud,
   CreditCard,
+  Globe,
   ListChecks,
   PackagePlus,
   Pencil,
@@ -19,6 +20,7 @@ import {
   ScanLine,
   Search,
   Trash2,
+  Wine,
   X,
 } from "lucide-react";
 import {
@@ -50,6 +52,11 @@ import {
   playPosBeep,
 } from "../lib/barcodeUtils";
 import { formatARS, matchesWineSearch } from "../lib/storage";
+import {
+  buildWineItemFromGlobalProduct,
+  findGlobalProductByBarcode,
+  type GlobalCatalogProduct,
+} from "../lib/globalCatalog";
 import BarcodeCameraModal from "./BarcodeCameraModal";
 import PurchaseInvoiceScannerTab from "./PurchaseInvoiceScannerTab";
 
@@ -121,6 +128,11 @@ interface PurchasesViewProps {
   onGoToPayPurchase: (supplierId: string, purchaseId: string) => void;
   onGoToManualArticle: () => void;
   pendingPurchaseIds?: Set<string>;
+  disablePhotoPurchaseImport?: boolean;
+  disableGlobalCatalog?: boolean;
+  onQuickCreateFromGlobalCatalog?: (
+    wine: WineItem
+  ) => Promise<WineItem | null> | WineItem | null;
 }
 
 function buildInitialTaxes(fromPurchase?: PurchaseRecord | null): DraftTaxConfig[] {
@@ -182,7 +194,15 @@ export default function PurchasesView({
   onGoToPayPurchase,
   onGoToManualArticle,
   pendingPurchaseIds,
+  disablePhotoPurchaseImport,
+  disableGlobalCatalog = false,
+  onQuickCreateFromGlobalCatalog,
 }: PurchasesViewProps) {
+  useEffect(() => {
+    if (disablePhotoPurchaseImport && activeSubTab === "scan_invoice") {
+      onChangeSubTab("register");
+    }
+  }, [disablePhotoPurchaseImport, activeSubTab, onChangeSubTab]);
   interface ReviewItemRow {
     wineId: string;
     nombre: string;
@@ -278,6 +298,11 @@ export default function PurchasesView({
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(
     null
   );
+  const [globalBarcodeCandidate, setGlobalBarcodeCandidate] = useState<{
+    code: string;
+    product: GlobalCatalogProduct;
+    creating: boolean;
+  } | null>(null);
 
   // Sync when preselectedSupplierId changes
   useEffect(() => {
@@ -597,12 +622,103 @@ export default function PurchasesView({
     []
   );
 
+  const lookupMissingBarcodeInGlobalPurchase = useCallback(
+    async (normCode: string) => {
+      if (
+        disableGlobalCatalog ||
+        !onQuickCreateFromGlobalCatalog ||
+        normCode.length < 4
+      ) {
+        return;
+      }
+      try {
+        const gp = await findGlobalProductByBarcode(normCode);
+        if (!gp) return;
+        setGlobalBarcodeCandidate({
+          code: normCode,
+          product: gp,
+          creating: false,
+        });
+        setNotice({
+          type: "ok",
+          text: `Encontrado en Base Global: «${gp.nombre}». Podés crearlo y sumarlo a esta compra en 1 clic.`,
+        });
+      } catch {
+        // Ignore silent lookup errors
+      }
+    },
+    [disableGlobalCatalog, onQuickCreateFromGlobalCatalog]
+  );
+
+  const handleCreateAndAddFromGlobalCandidate = async () => {
+    if (
+      !globalBarcodeCandidate ||
+      globalBarcodeCandidate.creating ||
+      !onQuickCreateFromGlobalCatalog
+    ) {
+      return;
+    }
+    setGlobalBarcodeCandidate((prev) =>
+      prev ? { ...prev, creating: true } : null
+    );
+    try {
+      const gp = globalBarcodeCandidate.product;
+      const baseWine = buildWineItemFromGlobalProduct(gp, "data_only", 0);
+      const isBoxCode =
+        normalizeBarcode(gp.codigoBarraCaja || "") ===
+        normalizeBarcode(globalBarcodeCandidate.code);
+      const created = await onQuickCreateFromGlobalCatalog({
+        ...baseWine,
+        cantidad: 0,
+        outOfStock: true,
+        codigoBarra:
+          gp.codigoBarra || (!isBoxCode ? globalBarcodeCandidate.code : ""),
+        codigoBarraCaja:
+          gp.codigoBarraCaja || (isBoxCode ? globalBarcodeCandidate.code : ""),
+      });
+      if (!created) {
+        setNotice({
+          type: "err",
+          text: "No se pudo crear el artículo en el inventario (revisá permisos o límites).",
+        });
+        setGlobalBarcodeCandidate((prev) =>
+          prev ? { ...prev, creating: false } : null
+        );
+        return;
+      }
+      addWineToLines(
+        created,
+        isBoxCode ? "box" : "unit",
+        globalBarcodeCandidate.code
+      );
+      playPosBeep("ok");
+      setProductSearch("");
+      setGlobalBarcodeCandidate(null);
+      setNotice({
+        type: "ok",
+        text: `«${created.nombre}» creado desde Base Global y sumado a la boleta de compra.`,
+      });
+    } catch (err) {
+      setNotice({
+        type: "err",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Error al crear artículo desde Base Global.",
+      });
+      setGlobalBarcodeCandidate((prev) =>
+        prev ? { ...prev, creating: false } : null
+      );
+    }
+  };
+
   const handleBarcodeMatch = useCallback(
     (rawCode: string): boolean => {
       const norm = normalizeBarcode(rawCode);
       if (!norm) return false;
       const match = findWineByBarcode(wines, norm);
       if (match) {
+        setGlobalBarcodeCandidate(null);
         playPosBeep("ok");
         if (match.isBox) {
           const qtyPerBox = Math.max(
@@ -629,11 +745,12 @@ export default function PurchasesView({
       setProductSearch(rawCode);
       setNotice({
         type: "err",
-        text: `No se encontró ningún artículo con código ${rawCode}. Podés crearlo en Artículos -> Agregar manual.`,
+        text: `No se encontró código «${norm}» en tu inventario. Buscando en Base Global...`,
       });
+      void lookupMissingBarcodeInGlobalPurchase(norm);
       return false;
     },
-    [addWineToLines, wines]
+    [addWineToLines, lookupMissingBarcodeInGlobalPurchase, wines]
   );
 
   // Global USB / Bluetooth HID keyboard-wedge scanner listener while registering purchases
@@ -1139,18 +1256,20 @@ export default function PurchasesView({
             <PackagePlus className="w-4 h-4" />
             <span>{editingPurchase ? "Editar boleta" : "Registro de compras"}</span>
           </button>
-          <button
-            type="button"
-            onClick={() => onChangeSubTab("scan_invoice")}
-            className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              activeSubTab === "scan_invoice"
-                ? "bg-[#7A1C2E] text-white"
-                : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#564243] hover:bg-[#F2EEE8]"
-            }`}
-          >
-            <ScanLine className="w-4 h-4" />
-            <span>Escanear factura</span>
-          </button>
+          {!disablePhotoPurchaseImport && (
+            <button
+              type="button"
+              onClick={() => onChangeSubTab("scan_invoice")}
+              className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                activeSubTab === "scan_invoice"
+                  ? "bg-[#7A1C2E] text-white"
+                  : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#564243] hover:bg-[#F2EEE8]"
+              }`}
+            >
+              <ScanLine className="w-4 h-4" />
+              <span>Escanear factura</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onChangeSubTab("control")}
@@ -1656,6 +1775,12 @@ export default function PurchasesView({
                       } else if (wineResults.length === 1) {
                         addWineToLines(wineResults[0], "box");
                         setProductSearch("");
+                      } else if (
+                        /^[A-Za-z0-9_-]{4,}$/.test(
+                          normalizeBarcode(productSearch.trim())
+                        )
+                      ) {
+                        handleBarcodeMatch(productSearch.trim());
                       }
                     }
                   }}
@@ -1663,6 +1788,72 @@ export default function PurchasesView({
                   className="w-full min-h-[42px] pl-10 pr-4 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
                 />
               </div>
+
+              {globalBarcodeCandidate && (
+                <div className="rounded-xl border border-[#7A1C2E]/35 bg-[#7A1C2E]/[0.05] p-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <div className="w-11 h-12 rounded-lg border border-[#E6DFD5] bg-white overflow-hidden flex items-center justify-center shrink-0">
+                      {globalBarcodeCandidate.product.imageDataUrl ||
+                      globalBarcodeCandidate.product.imageUrl ? (
+                        <img
+                          src={
+                            globalBarcodeCandidate.product.imageDataUrl ||
+                            globalBarcodeCandidate.product.imageUrl
+                          }
+                          alt={globalBarcodeCandidate.product.nombre}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-contain"
+                        />
+                      ) : (
+                        <Wine className="w-5 h-5 text-[#7A1C2E]" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[#7A1C2E] inline-flex items-center gap-1">
+                        <Globe className="w-3.5 h-3.5" />
+                        <span>Coincidencia en Base Global · Cód. {globalBarcodeCandidate.code}</span>
+                      </p>
+                      <p className="text-sm font-semibold text-[#171412] truncate">
+                        {globalBarcodeCandidate.product.nombre}
+                      </p>
+                      <p className="text-[11px] text-[#6E655F] truncate">
+                        {[
+                          globalBarcodeCandidate.product.bodega,
+                          globalBarcodeCandidate.product.varietal,
+                          globalBarcodeCandidate.product.volumen,
+                          `${globalBarcodeCandidate.product.unidadesPorCaja} u/caja`,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={globalBarcodeCandidate.creating}
+                      onClick={() => void handleCreateAndAddFromGlobalCandidate()}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 shadow-xs whitespace-nowrap"
+                    >
+                      {globalBarcodeCandidate.creating ? (
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Plus className="w-3.5 h-3.5" />
+                      )}
+                      <span>Crear artículo y sumar a la compra</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGlobalBarcodeCandidate(null)}
+                      aria-label="Descartar sugerencia de Base Global"
+                      className="min-h-[38px] min-w-[38px] rounded-xl border border-[#E6DFD5] bg-white text-[#6E655F] hover:text-[#171412] flex items-center justify-center"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {selectedSupplierObj && supplierMatchedWineIds.size > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -2255,7 +2446,7 @@ export default function PurchasesView({
       )}
 
       {/* SUB-TAB 2: ESCANEAR FACTURA (SUBANEXO INTELIGENTE) */}
-      {activeSubTab === "scan_invoice" && (
+      {activeSubTab === "scan_invoice" && !disablePhotoPurchaseImport && (
         <PurchaseInvoiceScannerTab
           suppliers={suppliers}
           wines={wines}

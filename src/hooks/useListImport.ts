@@ -215,6 +215,87 @@ function cropBoxFromImage(
   });
 }
 
+async function callImportListWithRetry(
+  bodyPayload: Record<string, unknown>,
+  signal: AbortSignal,
+  onStatusUpdate?: (status: string) => void,
+  maxRetries = 2
+): Promise<{
+  ok: boolean;
+  status: number;
+  payload: {
+    totalFound?: number;
+    items?: ExtractedListItem[];
+    error?: string;
+  };
+}> {
+  let lastStatus = 0;
+  let lastPayload: { totalFound?: number; items?: ExtractedListItem[]; error?: string } = {};
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await authFetch("/api/wine/import-list", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal,
+        body: JSON.stringify(bodyPayload),
+      });
+
+      lastStatus = res.status;
+      const rawBody = await res.text();
+      try {
+        lastPayload = rawBody ? (JSON.parse(rawBody) as typeof lastPayload) : {};
+      } catch {
+        lastPayload = {};
+      }
+
+      if (res.ok) {
+        return { ok: true, status: res.status, payload: lastPayload };
+      }
+
+      // If it's 429 (rate limit / quota) or 503 (transient overload), retry with backoff
+      if ((res.status === 429 || res.status === 503) && attempt < maxRetries) {
+        const retryHeader = res.headers.get("Retry-After");
+        const parsedSec = retryHeader ? parseInt(retryHeader, 10) : NaN;
+        const waitSec = Number.isFinite(parsedSec) && parsedSec > 0 && parsedSec <= 10
+          ? parsedSec
+          : 2.5 + attempt * 1.5;
+
+        if (onStatusUpdate) {
+          onStatusUpdate(
+            `Límite momentáneo alcanzado. Reintentando lectura en ${Math.round(waitSec)}s (intento ${attempt + 1}/${maxRetries})...`
+          );
+        }
+        await new Promise((r) => setTimeout(r, waitSec * 1000));
+        continue;
+      }
+
+      return { ok: false, status: res.status, payload: lastPayload };
+    } catch (err) {
+      if (attempt < maxRetries && !(err instanceof DOMException && err.name === "AbortError")) {
+        const waitSec = 2 + attempt * 1.5;
+        if (onStatusUpdate) {
+          onStatusUpdate(`Aguardando conexión para reintentar (${waitSec}s)...`);
+        }
+        await new Promise((r) => setTimeout(r, waitSec * 1000));
+        continue;
+      }
+      return {
+        ok: false,
+        status: 0,
+        payload: {
+          error:
+            err instanceof Error
+              ? err.message
+              : "Error de conexión al procesar el archivo.",
+        },
+      };
+    }
+  }
+
+  return { ok: false, status: lastStatus, payload: lastPayload };
+}
+
 export interface PdfInspectionInfo {
   file: File;
   totalPages: number;
@@ -809,6 +890,108 @@ async function parseSpreadsheetFile(file: File): Promise<ExtractedListItem[]> {
   return out;
 }
 
+/**
+ * Deterministic local parser for digital/tabular PDF text pages (exported from Excel/ERP).
+ * Extracts lines that clearly carry a product name and at least one ARS price (e.g. "$ 4.800" or "$ 12.500,50")
+ * so clean digital distributor lists do not waste Gemini quota before AI is even needed.
+ */
+function parseDigitalPdfTextItems(ocrText: string): ExtractedListItem[] {
+  const lines = (ocrText || "")
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, " ").trim())
+    .filter((l) => l.length >= 6);
+
+  if (lines.length < 3) return [];
+
+  const priceTokenRegex = /(?:\$\s*)?\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?(?!\d)|(?:\$\s*)\d{3,7}(?:[.,]\d{1,2})?/g;
+  const out: ExtractedListItem[] = [];
+
+  for (const rawLine of lines) {
+    if (
+      /^(página|page|lista de precios|fecha|cuit|tel|whatsapp|subtotal|total|iva|condiciones|observaciones|bonificacion)/i.test(
+        rawLine
+      )
+    ) {
+      continue;
+    }
+
+    const priceMatches: Array<{ raw: string; index: number; value: number }> = [];
+    let m: RegExpExecArray | null;
+    priceTokenRegex.lastIndex = 0;
+    while ((m = priceTokenRegex.exec(rawLine)) !== null) {
+      const val = parseFlexibleArsNumber(m[0]);
+      if (val !== null && val >= 50 && val <= 50_000_000) {
+        priceMatches.push({ raw: m[0], index: m.index, value: val });
+      }
+    }
+
+    if (priceMatches.length === 0) continue;
+
+    // Extract candidate name before the first price token
+    const firstPriceIdx = priceMatches[0].index;
+    let descPart = rawLine.slice(0, firstPriceIdx).trim();
+    if (descPart.length < 4) continue;
+
+    // Detect optional leading EAN (8-14 digits) or short supplier code
+    let codigoBarra = "";
+    let codigoProveedor = "";
+    const leadingCodeMatch = descPart.match(/^(\d{3,14})\s+(.+)$/);
+    if (leadingCodeMatch) {
+      const code = leadingCodeMatch[1];
+      if (code.length >= 8 && code.length <= 14) {
+        codigoBarra = code;
+      } else {
+        codigoProveedor = code;
+      }
+      descPart = leadingCodeMatch[2].trim();
+    }
+
+    // Detect pack pattern like "6x750" or "x6" or "750ml"
+    let unidadesPorCaja: number | undefined;
+    let volumen = "750 ml";
+    const packMatch = descPart.match(/\b(\d{1,2})\s*[xX×]\s*(\d{2,4})\s*(?:ml|cc|g|gr)?\b/i);
+    if (packMatch) {
+      const u = Number(packMatch[1]);
+      const v = Number(packMatch[2]);
+      if (u >= 2 && u <= 100) unidadesPorCaja = u;
+      if (v >= 50 && v <= 5000) volumen = `${v} ml`;
+    } else {
+      const volMatch = descPart.match(/\b(\d{2,4})\s*(?:ml|cc)\b/i);
+      if (volMatch) volumen = `${volMatch[1]} ml`;
+    }
+
+    const cleanNombre = descPart
+      .replace(/\s*[-–|]+\s*$/, "")
+      .trim()
+      .slice(0, 180);
+    if (cleanNombre.length < 3 || /^\d+$/.test(cleanNombre)) continue;
+
+    const mainPrice = priceMatches[priceMatches.length - 1].value;
+    const altCost = priceMatches.length >= 2 ? priceMatches[0].value : null;
+
+    out.push({
+      nombre: cleanNombre,
+      bodega: "",
+      varietal: "",
+      tipo: inferBeverageCategory(cleanNombre),
+      cosecha: "",
+      region: "",
+      volumen,
+      ...(codigoBarra ? { codigoBarra } : {}),
+      ...(codigoProveedor ? { codigoProveedor } : {}),
+      ...(unidadesPorCaja ? { unidadesPorCaja } : {}),
+      costo: altCost !== null && altCost < mainPrice ? Math.round(altCost * 100) / 100 : null,
+      costoCaja: null,
+      precio: Math.round(mainPrice),
+      precioSugeridoBodega: null,
+      cantidad: 1,
+      notas: "",
+    });
+  }
+
+  return out.length >= 3 ? out : [];
+}
+
 export function useListImport({
   existingWines,
   onImportWine,
@@ -835,6 +1018,8 @@ export function useListImport({
   } | null>(null);
   const [extractProgress, setExtractProgress] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [partialWarning, setPartialWarning] = useState<string | null>(null);
+  const [canRetry, setCanRetry] = useState<boolean>(false);
   const [items, setItems] = useState<ListImportItem[]>([]);
   const [importWithPrices, setImportWithPrices] = useState<boolean>(true);
   const [priceImportMode, setPriceImportMode] =
@@ -847,6 +1032,7 @@ export function useListImport({
     useState<ListImportDuplicateMode>("update_existing");
 
   const runTokenRef = useRef(0);
+  const lastAttemptRef = useRef<{ file: File; pdfRange?: PdfBatchProcessRange } | null>(null);
   const existingWinesRef = useRef(existingWines);
   existingWinesRef.current = existingWines;
 
@@ -896,12 +1082,15 @@ export function useListImport({
 
   const resetImport = useCallback(() => {
     runTokenRef.current += 1;
+    lastAttemptRef.current = null;
     setPhase("idle");
     setFileName("");
     setPendingPdfConfig(null);
     setLastPdfSession(null);
     setExtractProgress(null);
     setErrorMessage(null);
+    setPartialWarning(null);
+    setCanRetry(false);
     setItems([]);
     setDuplicateMode("update_existing");
     setReplaceExistingImages(false);
@@ -984,9 +1173,12 @@ export function useListImport({
       const token = ++runTokenRef.current;
       const appendExisting = Boolean(pdfRange?.appendToExisting);
       const prevItemsSnapshot = appendExisting ? items : [];
+      lastAttemptRef.current = { file, pdfRange };
       setFileName(file.name);
       setExtractProgress(null);
       setErrorMessage(null);
+      setPartialWarning(null);
+      setCanRetry(false);
       if (!appendExisting) {
         setItems([]);
       }
@@ -1055,80 +1247,97 @@ export function useListImport({
               `Analizando página ${renderedPages[0].pageNumber} de ${actualEndPage} (productos, precios, EAN y fotos)...`
             );
 
-            const pageConcurrency = useTextOnly ? Math.min(3, renderedPages.length) : Math.min(2, renderedPages.length);
-            await Promise.all(
-              Array.from({ length: pageConcurrency }, async () => {
-                while (
-                  nextPageIdx < renderedPages.length &&
-                  runTokenRef.current === token
-                ) {
-                  const idx = nextPageIdx++;
-                  const page = renderedPages[idx];
-                  const sendAsText = useTextOnly && !page.dataUrl && page.ocrText.length >= 200;
-                  try {
-                    const res = await authFetch("/api/wine/import-list", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      signal: AbortSignal.timeout(60000),
-                      body: JSON.stringify({
-                        fileBase64: sendAsText ? page.ocrText : page.dataUrl,
-                        mimeType: sendAsText ? "text/plain" : "image/jpeg",
-                        fileName: file.name,
-                        pageNumber: page.pageNumber,
-                        totalPages,
-                        ocrTextHint: !sendAsText ? page.ocrText : undefined,
-                      }),
-                    });
+            // Process sequentially (1 page at a time) to avoid bursting Gemini RPM/TPM limits,
+            // and parse clean digital tabular text locally first when available.
+            let geminiCallsDone = 0;
+            let failedPagesCount = 0;
+            for (let idx = 0; idx < renderedPages.length; idx++) {
+              if (runTokenRef.current !== token) return;
+              const page = renderedPages[idx];
+              const sendAsText = useTextOnly && !page.dataUrl && page.ocrText.length >= 200;
 
-                    const rawBody = await res.text();
-                    let payload: {
-                      totalFound?: number;
-                      items?: ExtractedListItem[];
-                      error?: string;
-                    } = {};
-                    try {
-                      payload = rawBody ? (JSON.parse(rawBody) as typeof payload) : {};
-                    } catch {
-                      payload = {};
-                    }
-
-                    if (!res.ok) {
-                      lastApiError =
-                        payload.error ||
-                        `Error leyendo página ${page.pageNumber} (${res.status})`;
-                    } else {
-                      anyPageSucceeded = true;
-                      const pageItems = payload.items || [];
-                      const croppedRows = await Promise.all(
-                        pageItems.map(async (extracted) => {
-                          let croppedImageDataUrl = "";
-                          if (extracted.imageBox && page.dataUrl) {
-                            croppedImageDataUrl = await cropBoxFromImage(
-                              page.dataUrl,
-                              extracted.imageBox
-                            );
-                          }
-                          return { extracted, croppedImageDataUrl };
-                        })
-                      );
-                      perPageResults[idx] = croppedRows;
-                    }
-                  } catch (pageErr) {
-                    lastApiError =
-                      pageErr instanceof Error
-                        ? pageErr.message
-                        : `Error leyendo página ${page.pageNumber}`;
-                  } finally {
-                    completedPages++;
-                    if (runTokenRef.current === token) {
-                      setExtractProgress(
-                        `Analizadas ${completedPages} de ${renderedPages.length} páginas del rango...`
-                      );
-                    }
+              if (sendAsText) {
+                const localItems = parseDigitalPdfTextItems(page.ocrText);
+                if (localItems.length >= 3) {
+                  anyPageSucceeded = true;
+                  perPageResults[idx] = localItems.map((extracted) => ({
+                    extracted,
+                    croppedImageDataUrl: "",
+                  }));
+                  completedPages++;
+                  if (runTokenRef.current === token) {
+                    setExtractProgress(
+                      `Analizadas ${completedPages} de ${renderedPages.length} páginas (lectura local rápida)...`
+                    );
                   }
+                  continue;
                 }
-              })
-            );
+              }
+
+              if (geminiCallsDone > 0) {
+                await new Promise((r) => setTimeout(r, 850));
+                if (runTokenRef.current !== token) return;
+              }
+              geminiCallsDone++;
+
+              try {
+                const outcome = await callImportListWithRetry(
+                  {
+                    fileBase64: sendAsText ? page.ocrText : page.dataUrl,
+                    mimeType: sendAsText ? "text/plain" : "image/jpeg",
+                    fileName: file.name,
+                    pageNumber: page.pageNumber,
+                    totalPages,
+                    ocrTextHint: !sendAsText ? page.ocrText : undefined,
+                  },
+                  AbortSignal.timeout(65000),
+                  (statusMsg) => {
+                    if (runTokenRef.current === token) {
+                      setExtractProgress(`Página ${page.pageNumber}: ${statusMsg}`);
+                    }
+                  },
+                  2
+                );
+
+                if (runTokenRef.current !== token) return;
+
+                if (!outcome.ok) {
+                  failedPagesCount++;
+                  lastApiError =
+                    outcome.payload.error ||
+                    `Error leyendo página ${page.pageNumber} (${outcome.status})`;
+                } else {
+                  anyPageSucceeded = true;
+                  const pageItems = outcome.payload.items || [];
+                  const croppedRows = await Promise.all(
+                    pageItems.map(async (extracted) => {
+                      let croppedImageDataUrl = "";
+                      if (extracted.imageBox && page.dataUrl) {
+                        croppedImageDataUrl = await cropBoxFromImage(
+                          page.dataUrl,
+                          extracted.imageBox
+                        );
+                      }
+                      return { extracted, croppedImageDataUrl };
+                    })
+                  );
+                  perPageResults[idx] = croppedRows;
+                }
+              } catch (pageErr) {
+                failedPagesCount++;
+                lastApiError =
+                  pageErr instanceof Error
+                    ? pageErr.message
+                    : `Error leyendo página ${page.pageNumber}`;
+              } finally {
+                completedPages++;
+                if (runTokenRef.current === token) {
+                  setExtractProgress(
+                    `Analizadas ${completedPages} de ${renderedPages.length} páginas del rango...`
+                  );
+                }
+              }
+            }
 
             if (runTokenRef.current !== token) return;
 
@@ -1136,8 +1345,14 @@ export function useListImport({
 
             if (!anyPageSucceeded && lastApiError) {
               setPhase("error");
+              setCanRetry(true);
               setErrorMessage(lastApiError);
               return;
+            }
+            if (failedPagesCount > 0 && lastApiError) {
+              setPartialWarning(
+                `Se extrajeron ${extractedWithCrops.length} productos, pero ${failedPagesCount} página(s) no pudieron leerse (${lastApiError}).`
+              );
             }
           }
 
@@ -1147,43 +1362,34 @@ export function useListImport({
             const rawDataUrl = await readFileAsDataUrl(file);
             if (runTokenRef.current !== token) return;
 
-            const res = await authFetch("/api/wine/import-list", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              signal: AbortSignal.timeout(65000),
-              body: JSON.stringify({
+            const outcome = await callImportListWithRetry(
+              {
                 fileBase64: rawDataUrl,
                 mimeType: "application/pdf",
                 fileName: file.name,
-              }),
-            });
-
-            const rawBody = await res.text();
-            let payload: {
-              totalFound?: number;
-              items?: ExtractedListItem[];
-              error?: string;
-            } = {};
-            try {
-              payload = rawBody ? (JSON.parse(rawBody) as typeof payload) : {};
-            } catch {
-              payload = {};
-            }
+              },
+              AbortSignal.timeout(70000),
+              (statusMsg) => {
+                if (runTokenRef.current === token) setExtractProgress(statusMsg);
+              },
+              2
+            );
 
             if (runTokenRef.current !== token) return;
 
-            if (!res.ok) {
+            if (!outcome.ok) {
               setPhase("error");
+              setCanRetry(outcome.status === 429 || outcome.status === 503 || outcome.status === 0);
               setErrorMessage(
-                payload.error ||
-                  (res.status === 413
+                outcome.payload.error ||
+                  (outcome.status === 413
                     ? "El archivo es demasiado pesado para procesar. Probá con uno más liviano."
                     : "No se pudo leer el archivo seleccionado.")
               );
               return;
             }
 
-            const directItems = payload.items || [];
+            const directItems = outcome.payload.items || [];
             if (directItems.length === 0) {
               setPhase("error");
               setErrorMessage(
@@ -1217,43 +1423,34 @@ export function useListImport({
             file.type || "image/jpeg"
           );
 
-          const res = await authFetch("/api/wine/import-list", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            signal: AbortSignal.timeout(60000),
-            body: JSON.stringify({
+          const outcome = await callImportListWithRetry(
+            {
               fileBase64: preparedDataUrl,
               mimeType: actualMimeType,
               fileName: file.name,
-            }),
-          });
-
-          const rawBody = await res.text();
-          let payload: {
-            totalFound?: number;
-            items?: ExtractedListItem[];
-            error?: string;
-          } = {};
-          try {
-            payload = rawBody ? (JSON.parse(rawBody) as typeof payload) : {};
-          } catch {
-            payload = {};
-          }
+            },
+            AbortSignal.timeout(65000),
+            (statusMsg) => {
+              if (runTokenRef.current === token) setExtractProgress(statusMsg);
+            },
+            2
+          );
 
           if (runTokenRef.current !== token) return;
 
-          if (!res.ok) {
+          if (!outcome.ok) {
             setPhase("error");
+            setCanRetry(outcome.status === 429 || outcome.status === 503 || outcome.status === 0);
             setErrorMessage(
-              payload.error ||
-                (res.status === 413
+              outcome.payload.error ||
+                (outcome.status === 413
                   ? "El archivo es demasiado pesado para procesar. Probá con uno más liviano."
                   : "No se pudo leer el archivo seleccionado.")
             );
             return;
           }
 
-          const imgItems = payload.items || [];
+          const imgItems = outcome.payload.items || [];
           if (imgItems.length === 0) {
             setPhase("error");
             setErrorMessage(
@@ -1995,6 +2192,12 @@ export function useListImport({
     };
   }, [phase, resolvedItems]);
 
+  const retryLastImport = useCallback(async () => {
+    const last = lastAttemptRef.current;
+    if (!last) return;
+    await executeFileExtraction(last.file, last.pdfRange);
+  }, [executeFileExtraction]);
+
   return {
     phase,
     fileName,
@@ -2002,6 +2205,8 @@ export function useListImport({
     lastPdfSession,
     extractProgress,
     errorMessage,
+    partialWarning,
+    canRetry,
     items: resolvedItems,
     stats,
     importWithPrices,
@@ -2021,6 +2226,7 @@ export function useListImport({
     processFile,
     confirmPdfRangeExtraction,
     processNextPdfBatch,
+    retryLastImport,
     confirmImportSelected,
     toggleItemSelected,
     selectAllNonDuplicates,

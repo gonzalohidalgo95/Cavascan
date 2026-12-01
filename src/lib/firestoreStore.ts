@@ -50,6 +50,20 @@ import type {
   PublicCatalogPromotion,
 } from "../types/promotions";
 import {
+  addDaysToIsoDate,
+  getTodayQuoteIsoDate,
+  type QuoteCustomerType,
+  type QuoteItem,
+  type QuoteRecord,
+  type QuoteStatus,
+} from "../types/quotes";
+import type {
+  CashDenominationBreakdown,
+  CashMovement,
+  CashShift,
+  CashShiftPaymentSummary,
+} from "../types/cashShift";
+import {
   CUSTOMER_PAYMENT_METHODS,
   DEFAULT_ERP_ALERT_CONFIG,
   getEffectiveCheckStatus,
@@ -104,9 +118,24 @@ export function sanitizeFirestoreId(raw: string, fallbackPrefix = "id"): string 
   return `${fallbackPrefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function clampString(val: unknown, maxLen: number): string {
+const utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+
+function utf8ByteLength(str: string): number {
+  return utf8Encoder ? utf8Encoder.encode(str).length : str.length;
+}
+
+function clampString(val: unknown, maxBytes: number): string {
   if (typeof val !== "string") return "";
-  return val.trim().slice(0, maxLen);
+  let out = val.trim();
+  if (out.length === 0 || maxBytes <= 0) return "";
+  if (out.length > maxBytes) {
+    out = out.slice(0, maxBytes);
+  }
+  if (!utf8Encoder) return out;
+  while (out.length > 0 && utf8Encoder.encode(out).length > maxBytes) {
+    out = out.slice(0, -1);
+  }
+  return out;
 }
 
 function clampNumberOrNull(val: unknown): number | null {
@@ -516,7 +545,7 @@ function isFirestoreTimestampValue(val: unknown): boolean {
 }
 
 function isValidScannedAtString(val: unknown): boolean {
-  return typeof val === "string" && val.trim().length >= 1 && val.trim().length <= 64;
+  return typeof val === "string" && val.length >= 1 && val.length <= 64;
 }
 
 const ALLOWED_WINE_DOC_KEYS = new Set<string>([
@@ -540,7 +569,35 @@ function buildWineUpdatePayload(
     !existingData || !isFirestoreTimestampValue(existingData.createdAt);
   const needsScannedAtHeal =
     !existingData || !isValidScannedAtString(existingData.scannedAt);
+
+  // Guarantee all required string fields exist with default values if existing doc missed them
+  const baseFill: Record<string, unknown> = {};
+  if (existingData) {
+    if (typeof existingData.scannedImageDataUrl !== "string" && !("scannedImageDataUrl" in mutableFields)) {
+      baseFill.scannedImageDataUrl = "";
+    }
+    if (typeof existingData.storeImageDataUrl !== "string" && !("storeImageDataUrl" in mutableFields)) {
+      baseFill.storeImageDataUrl = "";
+    }
+    if (typeof existingData.storeImageUrl !== "string" && !("storeImageUrl" in mutableFields)) {
+      baseFill.storeImageUrl = "";
+    }
+    if (typeof existingData.fuentePrecio !== "string" && !("fuentePrecio" in mutableFields)) {
+      baseFill.fuentePrecio = "";
+    }
+    if (typeof existingData.productoUrl !== "string" && !("productoUrl" in mutableFields)) {
+      baseFill.productoUrl = "";
+    }
+    if (typeof existingData.notas !== "string" && !("notas" in mutableFields)) {
+      baseFill.notas = "";
+    }
+    if (typeof existingData.activeImage !== "string" && !("activeImage" in mutableFields)) {
+      baseFill.activeImage = "scanned";
+    }
+  }
+
   return {
+    ...baseFill,
     ...mutableFields,
     ...(needsCreatedAtHeal ? { createdAt: serverTimestamp() } : {}),
     ...(needsScannedAtHeal ? { scannedAt: fallbackScannedAt } : {}),
@@ -551,17 +608,32 @@ function buildWineUpdatePayload(
 function summarizeExistingWineDiag(
   existingData: Record<string, unknown> | undefined,
   expectedId: string,
-  expectedUid: string
+  expectedUid: string,
+  incomingFields?: Record<string, unknown>
 ): string {
   if (!existingData) return "existing=none";
   const keys = Object.keys(existingData);
   const extraKeys = keys.filter((k) => !ALLOWED_WINE_DOC_KEYS.has(k));
+  const incExtraKeys = incomingFields
+    ? Object.keys(incomingFields).filter((k) => !ALLOWED_WINE_DOC_KEYS.has(k))
+    : [];
+  const incTipo = incomingFields ? String(incomingFields.tipo ?? "") : "";
+  const incNotas = incomingFields ? String(incomingFields.notas ?? "") : "";
+  const incCant = incomingFields ? incomingFields.cantidad : undefined;
   return [
     `exIdMatch=${existingData.id === expectedId}`,
     `exOwnerMatch=${existingData.ownerId === expectedUid}`,
     `exCreatedTs=${isFirestoreTimestampValue(existingData.createdAt)}`,
     `exScannedOk=${isValidScannedAtString(existingData.scannedAt)}`,
     `extraKeys=${extraKeys.length > 0 ? extraKeys.slice(0, 5).join("|") : "0"}`,
+    ...(incomingFields
+      ? [
+          `incExtra=${incExtraKeys.length > 0 ? incExtraKeys.slice(0, 5).join("|") : "0"}`,
+          `incTipoB=${utf8ByteLength(incTipo)}`,
+          `incNotasB=${utf8ByteLength(incNotas)}`,
+          `incCantInt=${typeof incCant === "number" && Number.isInteger(incCant)}`,
+        ]
+      : []),
   ].join(",");
 }
 
@@ -684,7 +756,7 @@ export async function updateWineInFirestore(uid: string, wine: WineItem): Promis
           if (serverSnap && serverSnap.exists()) {
             stage = "fallback_update";
             const existingData = serverSnap.data() as Record<string, unknown> | undefined;
-            existingDiag = summarizeExistingWineDiag(existingData, id, uid);
+            existingDiag = summarizeExistingWineDiag(existingData, id, uid, fields);
             await updateDoc(
               ref,
               buildWineUpdatePayload(existingData, mutableFields, fields.scannedAt)
@@ -699,7 +771,7 @@ export async function updateWineInFirestore(uid: string, wine: WineItem): Promis
 
       stage = "update_doc";
       const existingData = snap.data() as Record<string, unknown> | undefined;
-      existingDiag = summarizeExistingWineDiag(existingData, id, uid);
+      existingDiag = summarizeExistingWineDiag(existingData, id, uid, fields);
       await updateDoc(
         ref,
         buildWineUpdatePayload(existingData, mutableFields, fields.scannedAt)
@@ -2427,6 +2499,7 @@ export function subscribePublicCatalogItems(
           varietal: String(data.varietal || ""),
           tipo: sanitizeArticleCategory(data.tipo, "Tinto"),
           cosecha: String(data.cosecha || ""),
+          region: String(data.region || ""),
           precio,
           imageDataUrl: String(data.imageDataUrl || ""),
           imageUrl: String(data.imageUrl || ""),
@@ -2487,6 +2560,7 @@ export async function publishListToPublicCatalog(
       varietal: string;
       tipo: WineCategory;
       cosecha: string;
+      region: string;
       precio: number;
       imageDataUrl: string;
       imageUrl: string;
@@ -2528,6 +2602,7 @@ export async function publishListToPublicCatalog(
         varietal: clampString(w.varietal, 120),
         tipo: safeTipo,
         cosecha: clampString(w.cosecha, 32),
+        region: clampString(w.region, 150),
         precio: safePrice,
         imageDataUrl,
         imageUrl: imageDataUrl ? "" : remoteUrl,
@@ -2569,6 +2644,7 @@ export async function publishListToPublicCatalog(
         String(prev.varietal || "") !== next.varietal ||
         String(prev.tipo || "") !== next.tipo ||
         String(prev.cosecha || "") !== next.cosecha ||
+        String(prev.region || "") !== next.region ||
         Number(prev.precio ?? 0) !== next.precio ||
         String(prev.imageDataUrl || "") !== next.imageDataUrl ||
         String(prev.imageUrl || "") !== next.imageUrl ||
@@ -2646,6 +2722,7 @@ export async function publishListToPublicCatalog(
           varietal: op.item.varietal,
           tipo: op.item.tipo,
           cosecha: op.item.cosecha,
+          region: op.item.region,
           precio: op.item.precio,
           imageDataUrl: op.item.imageDataUrl,
           imageUrl: op.item.imageUrl,
@@ -2666,6 +2743,7 @@ export async function publishListToPublicCatalog(
           varietal: op.item.varietal,
           tipo: op.item.tipo,
           cosecha: op.item.cosecha,
+          region: op.item.region,
           precio: op.item.precio,
           imageDataUrl: op.item.imageDataUrl,
           imageUrl: op.item.imageUrl,
@@ -2694,6 +2772,7 @@ export async function publishListToPublicCatalog(
             varietal: op.item.varietal,
             tipo: op.item.tipo,
             cosecha: op.item.cosecha,
+            region: op.item.region,
             precio: op.item.precio,
             imageDataUrl: op.item.imageDataUrl,
             imageUrl: op.item.imageUrl,
@@ -2714,6 +2793,7 @@ export async function publishListToPublicCatalog(
             varietal: op.item.varietal,
             tipo: op.item.tipo,
             cosecha: op.item.cosecha,
+            region: op.item.region,
             precio: op.item.precio,
             imageDataUrl: op.item.imageDataUrl,
             imageUrl: op.item.imageUrl,
@@ -2864,7 +2944,8 @@ export async function fetchPublicCatalog(
       localCached &&
       localCached.updatedAt === headerSummary.updatedAt &&
       localCached.itemCount === headerSummary.itemCount &&
-      localCached.items.length > 0
+      localCached.items.length > 0 &&
+      localCached.items.some((it) => it.region !== undefined)
     ) {
       return {
         catalog: headerSummary,
@@ -2897,6 +2978,7 @@ export async function fetchPublicCatalog(
         varietal: String(data.varietal || ""),
         tipo: sanitizeArticleCategory(data.tipo, "Tinto"),
         cosecha: String(data.cosecha || ""),
+        region: String(data.region || ""),
         precio,
         imageDataUrl: String(data.imageDataUrl || ""),
         imageUrl: String(data.imageUrl || ""),
@@ -2932,6 +3014,7 @@ export async function fetchPublicCatalog(
 const VALID_SINGLE_PAY_METHODS: readonly PosSinglePaymentMethod[] = [
   "Efectivo",
   "Transferencia",
+  "QR",
   "QR Mercado Pago",
   "QR Cuenta DNI",
   "QR MODO",
@@ -3035,6 +3118,14 @@ function docToPosSale(docId: string, data: Record<string, unknown>): PosSale {
 
   const createdAt = timestampToIso(data.createdAt);
   const customerId = clampString(data.customerId, 128);
+  const soldByUid = clampString(data.soldByUid, 128);
+  const soldByName = clampString(data.soldByName, 120);
+  const soldByRole =
+    data.soldByRole === "employee" ||
+    data.soldByRole === "owner" ||
+    data.soldByRole === "superadmin"
+      ? data.soldByRole
+      : undefined;
   return {
     id: String(data.id || docId),
     ticketNumber: Math.max(1, Math.round(Number(data.ticketNumber) || 1)),
@@ -3061,6 +3152,9 @@ function docToPosSale(docId: string, data: Record<string, unknown>): PosSale {
     changeDue: clampNumberOrNull(data.changeDue),
     stockUpdated: Boolean(data.stockUpdated),
     status: data.status === "voided" ? "voided" : "completed",
+    ...(soldByUid ? { soldByUid } : {}),
+    ...(soldByName ? { soldByName } : {}),
+    ...(soldByRole ? { soldByRole } : {}),
     createdAt,
     updatedAt: timestampToIso(data.updatedAt, createdAt),
   };
@@ -3169,6 +3263,15 @@ export async function commitPosSaleWithStockUpdate(
     .filter((p) => p.method === "Cuenta Corriente")
     .reduce((acc, p) => acc + p.amount, 0);
 
+  const safeSoldByUid = clampString(sale.soldByUid, 128);
+  const safeSoldByName = clampString(sale.soldByName, 120);
+  const safeSoldByRole =
+    sale.soldByRole === "employee" ||
+    sale.soldByRole === "owner" ||
+    sale.soldByRole === "superadmin"
+      ? sale.soldByRole
+      : undefined;
+
   try {
     const batch = writeBatch(db);
     batch.set(doc(db, "posSales", safeSaleId), {
@@ -3198,6 +3301,9 @@ export async function commitPosSaleWithStockUpdate(
       changeDue: clampNumberOrNull(sale.changeDue),
       stockUpdated: Boolean(sale.stockUpdated),
       status: "completed",
+      ...(safeSoldByUid ? { soldByUid: safeSoldByUid } : {}),
+      ...(safeSoldByName ? { soldByName: safeSoldByName } : {}),
+      ...(safeSoldByRole ? { soldByRole: safeSoldByRole } : {}),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -3421,6 +3527,7 @@ export async function savePosConfigToFirestore(
     autoCut: clean.autoCut,
     transferAlias: clean.transferAlias,
     nextTicketNumber: clean.nextTicketNumber,
+    nextQuoteNumber: clean.nextQuoteNumber ?? 1,
     updatedAt: serverTimestamp(),
   };
 
@@ -3447,9 +3554,59 @@ export async function incrementPosTicketNumberInFirestore(
   const safeUid = sanitizeFirestoreId(uid, "user");
   const path = `posConfigs/${safeUid}`;
   const cleanNum = Math.min(99_999_999, Math.max(1, Math.round(nextTicketNumber)));
+  const ref = doc(db, "posConfigs", safeUid);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        nextTicketNumber: cleanNum,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const defaults = sanitizePosTicketTemplate({ nextTicketNumber: cleanNum });
+      const batch = writeBatch(db);
+      batch.set(ref, {
+        ownerId: safeUid,
+        paperWidthMm: defaults.paperWidthMm,
+        fontSize: defaults.fontSize,
+        storeTitle: defaults.storeTitle,
+        storeSubtitle: defaults.storeSubtitle,
+        address: defaults.address,
+        phone: defaults.phone,
+        cuitOrSocial: defaults.cuitOrSocial,
+        nonFiscalLegend: defaults.nonFiscalLegend,
+        footerLine1: defaults.footerLine1,
+        footerLine2: defaults.footerLine2,
+        showLogoMonogram: defaults.showLogoMonogram,
+        showTicketNumber: defaults.showTicketNumber,
+        showTimestamp: defaults.showTimestamp,
+        showCustomerName: defaults.showCustomerName,
+        showSku: defaults.showSku,
+        showUnitBreakdown: defaults.showUnitBreakdown,
+        showPaymentBreakdown: defaults.showPaymentBreakdown,
+        autoCut: defaults.autoCut,
+        transferAlias: defaults.transferAlias,
+        nextTicketNumber: cleanNum,
+        nextQuoteNumber: defaults.nextQuoteNumber ?? 1,
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function incrementPosQuoteNumberInFirestore(
+  uid: string,
+  nextQuoteNumber: number
+): Promise<void> {
+  const safeUid = sanitizeFirestoreId(uid, "user");
+  const path = `posConfigs/${safeUid}`;
+  const cleanNum = Math.min(99_999_999, Math.max(1, Math.round(nextQuoteNumber)));
   try {
     await updateDoc(doc(db, "posConfigs", safeUid), {
-      nextTicketNumber: cleanNum,
+      nextQuoteNumber: cleanNum,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -6367,5 +6524,620 @@ export async function publishPromotionsToPublicCatalog(
       return { synced: 0 };
     }
     handleFirestoreError(error, OperationType.WRITE, "publicCatalogs/promotions");
+  }
+}
+
+// ============================================================
+// Presupuestos (Commercial Quotes / Estimates)
+// ============================================================
+
+const VALID_QUOTE_STATUSES: QuoteStatus[] = [
+  "draft",
+  "pending",
+  "confirmed",
+  "invoiced",
+  "expired",
+  "cancelled",
+];
+
+function sanitizeIsoDateOnly(raw: unknown, fallback: string): string {
+  const val = clampString(raw, 10);
+  return /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(val) ? val : fallback;
+}
+
+function sanitizeQuoteItemForFirestore(item: QuoteItem): QuoteItem {
+  const safeQty = Math.min(10_000, Math.max(1, Math.round(Number(item.qty) || 1)));
+  const safeUnitPrice = clampAmount(item.unitPrice);
+  const safeDiscountType: PosItemDiscountType | undefined =
+    item.discountType === "percent" || item.discountType === "amount"
+      ? item.discountType
+      : undefined;
+  const safeDiscountValue =
+    safeDiscountType && item.discountValue !== undefined
+      ? clampAmount(item.discountValue)
+      : undefined;
+  const computed = computePosItemLineTotals(
+    safeQty,
+    safeUnitPrice,
+    safeDiscountType,
+    safeDiscountValue
+  );
+  const safePromoType = sanitizePromoType(item.promoType);
+  const safeComboComponents = parsePromoComboComponents(item.comboComponents);
+
+  return {
+    wineId: clampString(item.wineId, 128),
+    variantId: clampString(item.variantId, 128),
+    nombre: clampString(item.nombre, 200) || "Producto",
+    variantLabel: clampString(item.variantLabel, 120),
+    codigoBarra: clampString(item.codigoBarra, 64),
+    qty: safeQty,
+    unitPrice: safeUnitPrice,
+    ...(safeDiscountType
+      ? {
+          discountType: safeDiscountType,
+          discountValue: safeDiscountValue ?? 0,
+          discountAmount: computed.discountAmount,
+        }
+      : {}),
+    lineTotal: computed.netTotal,
+    ...(item.isCustomItem ? { isCustomItem: true } : {}),
+    ...(item.promoId ? { promoId: clampString(item.promoId, 128) } : {}),
+    ...(item.promoName ? { promoName: clampString(item.promoName, 150) } : {}),
+    ...(safePromoType ? { promoType: safePromoType } : {}),
+    ...(safeComboComponents.length > 0
+      ? { comboComponents: safeComboComponents }
+      : {}),
+  };
+}
+
+export function buildNormalizedQuoteRecord(
+  uid: string,
+  quote: Omit<QuoteRecord, "createdAt" | "updatedAt"> & {
+    createdAt?: string;
+    updatedAt?: string;
+  }
+): QuoteRecord {
+  const nowIso = new Date().toISOString();
+  const today = getTodayQuoteIsoDate();
+  const safeId = sanitizeFirestoreId(quote.id || `quo_${Date.now()}`, "quo");
+  const safeOwnerId = sanitizeFirestoreId(quote.ownerId || uid, "user");
+  const safeStatus: QuoteStatus = VALID_QUOTE_STATUSES.includes(quote.status)
+    ? quote.status
+    : "pending";
+  const safeCustomerType: QuoteCustomerType =
+    quote.customerType === "registered_customer"
+      ? "registered_customer"
+      : "final_consumer";
+  const issueDate = sanitizeIsoDateOnly(quote.issueDate, today);
+  const validUntil = sanitizeIsoDateOnly(
+    quote.validUntil,
+    addDaysToIsoDate(issueDate, 15)
+  );
+  const safeItems = Array.isArray(quote.items)
+    ? quote.items.slice(0, 100).map(sanitizeQuoteItemForFirestore)
+    : [];
+  const subtotal =
+    Math.round(
+      safeItems.reduce((sum, item) => sum + (Number(item.lineTotal) || 0), 0) * 100
+    ) / 100;
+  const adjustmentAmount = Math.max(
+    -1_000_000_000,
+    Math.min(
+      1_000_000_000,
+      Math.round((Number(quote.adjustmentAmount) || 0) * 100) / 100
+    )
+  );
+  const total = Math.max(
+    0,
+    Math.min(
+      1_000_000_000,
+      Math.round((subtotal + adjustmentAmount) * 100) / 100
+    )
+  );
+
+  return {
+    id: safeId,
+    ownerId: safeOwnerId,
+    quoteNumber: Math.min(99_999_999, Math.max(1, Math.round(Number(quote.quoteNumber) || 1))),
+    status: safeStatus,
+    customerType: safeCustomerType,
+    customerId: clampString(quote.customerId, 128),
+    customerName:
+      clampString(quote.customerName, 150) ||
+      (safeCustomerType === "final_consumer" ? "Consumidor Final" : "Cliente"),
+    customerTaxId: clampString(quote.customerTaxId, 40),
+    customerPhone: clampString(quote.customerPhone, 60),
+    customerEmail: clampString(quote.customerEmail, 200),
+    customerAddress: clampString(quote.customerAddress, 220),
+    priceTier: quote.priceTier === "wholesale" ? "wholesale" : "retail",
+    issueDate,
+    validUntil,
+    items: safeItems,
+    subtotal,
+    adjustmentAmount,
+    adjustmentLabel: clampString(quote.adjustmentLabel, 80),
+    total,
+    notes: clampString(quote.notes, 500),
+    customerNotes: clampString(quote.customerNotes, 500),
+    confirmedAt: clampString(quote.confirmedAt, 40),
+    invoicedAt: clampString(quote.invoicedAt, 40),
+    posSaleId: clampString(quote.posSaleId, 128),
+    posTicketNumber:
+      quote.posTicketNumber && Number(quote.posTicketNumber) > 0
+        ? Math.min(99_999_999, Math.round(Number(quote.posTicketNumber)))
+        : 0,
+    createdByName: clampString(quote.createdByName, 120),
+    createdAt: quote.createdAt || nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+function docToQuoteRecord(docId: string, data: Record<string, unknown>): QuoteRecord {
+  const createdAt = timestampToIso(data.createdAt);
+  const today = getTodayQuoteIsoDate();
+  const rawItems = Array.isArray(data.items)
+    ? (data.items as QuoteItem[]).slice(0, 100).map(sanitizeQuoteItemForFirestore)
+    : [];
+  const rawStatus = String(data.status || "pending") as QuoteStatus;
+  return {
+    id: String(data.id || docId),
+    ownerId: clampString(data.ownerId, 128),
+    quoteNumber: Math.max(1, Math.round(Number(data.quoteNumber) || 1)),
+    status: VALID_QUOTE_STATUSES.includes(rawStatus) ? rawStatus : "pending",
+    customerType:
+      data.customerType === "registered_customer"
+        ? "registered_customer"
+        : "final_consumer",
+    customerId: clampString(data.customerId, 128),
+    customerName: clampString(data.customerName, 150) || "Consumidor Final",
+    customerTaxId: clampString(data.customerTaxId, 40),
+    customerPhone: clampString(data.customerPhone, 60),
+    customerEmail: clampString(data.customerEmail, 200),
+    customerAddress: clampString(data.customerAddress, 220),
+    priceTier: data.priceTier === "wholesale" ? "wholesale" : "retail",
+    issueDate: sanitizeIsoDateOnly(data.issueDate, today),
+    validUntil: sanitizeIsoDateOnly(data.validUntil, addDaysToIsoDate(today, 15)),
+    items: rawItems,
+    subtotal: clampAmount(data.subtotal),
+    adjustmentAmount: Math.round((Number(data.adjustmentAmount) || 0) * 100) / 100,
+    adjustmentLabel: clampString(data.adjustmentLabel, 80),
+    total: clampAmount(data.total),
+    notes: clampString(data.notes, 500),
+    customerNotes: clampString(data.customerNotes, 500),
+    confirmedAt: clampString(data.confirmedAt, 40),
+    invoicedAt: clampString(data.invoicedAt, 40),
+    posSaleId: clampString(data.posSaleId, 128),
+    posTicketNumber: Math.max(0, Math.round(Number(data.posTicketNumber) || 0)),
+    createdByName: clampString(data.createdByName, 120),
+    createdAt,
+    updatedAt: timestampToIso(data.updatedAt, createdAt),
+  };
+}
+
+export function subscribeUserQuotes(
+  uid: string,
+  onData: (quotes: QuoteRecord[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = "quotes";
+  const q = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeResilientQuery(
+    q,
+    (snapshot) => {
+      const items = snapshot.docs.map((d) =>
+        docToQuoteRecord(d.id, d.data() as Record<string, unknown>)
+      );
+      items.sort((a, b) => {
+        if (b.quoteNumber !== a.quoteNumber) return b.quoteNumber - a.quoteNumber;
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      });
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) onError(wrapped);
+      }
+    },
+    path
+  );
+}
+
+export async function saveQuoteInFirestore(
+  uid: string,
+  quote: Omit<QuoteRecord, "createdAt" | "updatedAt"> & {
+    createdAt?: string;
+    updatedAt?: string;
+  }
+): Promise<QuoteRecord> {
+  const normalized = buildNormalizedQuoteRecord(uid, quote);
+  if (normalized.items.length === 0) {
+    throw new Error("El presupuesto debe incluir al menos un artículo.");
+  }
+  const safeId = normalized.id;
+  const path = `quotes/${safeId}`;
+  const ref = doc(db, "quotes", safeId);
+
+  const mutable = {
+    status: normalized.status,
+    customerType: normalized.customerType,
+    customerId: normalized.customerId ?? "",
+    customerName: normalized.customerName,
+    customerTaxId: normalized.customerTaxId ?? "",
+    customerPhone: normalized.customerPhone ?? "",
+    customerEmail: normalized.customerEmail ?? "",
+    customerAddress: normalized.customerAddress ?? "",
+    priceTier: normalized.priceTier,
+    issueDate: normalized.issueDate,
+    validUntil: normalized.validUntil,
+    items: normalized.items,
+    subtotal: normalized.subtotal,
+    adjustmentAmount: normalized.adjustmentAmount,
+    adjustmentLabel: normalized.adjustmentLabel,
+    total: normalized.total,
+    notes: normalized.notes,
+    customerNotes: normalized.customerNotes,
+    confirmedAt: normalized.confirmedAt ?? "",
+    invoicedAt: normalized.invoicedAt ?? "",
+    posSaleId: normalized.posSaleId ?? "",
+    posTicketNumber: normalized.posTicketNumber ?? 0,
+    createdByName: normalized.createdByName ?? "",
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, mutable);
+    } else {
+      const createStatus: QuoteStatus =
+        normalized.status === "draft" ||
+        normalized.status === "pending" ||
+        normalized.status === "confirmed"
+          ? normalized.status
+          : "pending";
+      const batch = writeBatch(db);
+      batch.set(ref, {
+        id: safeId,
+        ownerId: uid,
+        quoteNumber: normalized.quoteNumber,
+        ...mutable,
+        status: createStatus,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+    }
+    return normalized;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function markQuoteInvoicedInFirestore(
+  quoteId: string,
+  posSaleId: string,
+  posTicketNumber: number
+): Promise<void> {
+  const safeQuoteId = sanitizeFirestoreId(quoteId, "quo");
+  const safeSaleId = clampString(posSaleId, 128);
+  const safeTicketNum = Math.min(
+    99_999_999,
+    Math.max(0, Math.round(Number(posTicketNumber) || 0))
+  );
+  const path = `quotes/${safeQuoteId}`;
+  try {
+    await updateDoc(doc(db, "quotes", safeQuoteId), {
+      status: "invoiced",
+      invoicedAt: new Date().toISOString().slice(0, 40),
+      posSaleId: safeSaleId,
+      posTicketNumber: safeTicketNum,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteQuoteInFirestore(quoteId: string): Promise<void> {
+  const safeId = sanitizeFirestoreId(quoteId, "quo");
+  const path = `quotes/${safeId}`;
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, "quotes", safeId));
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ============================================================
+// Shared Cash Register Shifts & Arqueos (Caja Compartida)
+// ============================================================
+
+function sanitizeCashMovementForFirestore(raw: unknown): CashMovement | null {
+  if (!raw || typeof raw !== "object") return null;
+  const row = raw as Record<string, unknown>;
+  const amount = clampAmount(row.amount);
+  if (amount <= 0) return null;
+  const type = row.type === "cash_in" ? "cash_in" : "cash_out";
+  return {
+    id: sanitizeFirestoreId(String(row.id || `mov_${Date.now()}`), "mov"),
+    type,
+    amount,
+    reason:
+      clampString(row.reason, 200) ||
+      (type === "cash_in" ? "Ingreso de efectivo" : "Retiro de efectivo"),
+    operatorName: clampString(row.operatorName, 120) || "Cajero",
+    createdAt: clampString(row.createdAt, 64) || new Date().toISOString(),
+  };
+}
+
+function sanitizeCashShiftSummaryForFirestore(raw: unknown): CashShiftPaymentSummary {
+  const row = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  return {
+    cash: clampAmount(row.cash),
+    transfer: clampAmount(row.transfer),
+    qr: clampAmount(row.qr),
+    debit: clampAmount(row.debit),
+    credit: clampAmount(row.credit),
+    account: clampAmount(row.account),
+    other: clampAmount(row.other),
+    totalSales: clampAmount(row.totalSales),
+    salesCount: Math.min(100_000, Math.max(0, Math.round(Number(row.salesCount) || 0))),
+    cashSalesCount: Math.min(100_000, Math.max(0, Math.round(Number(row.cashSalesCount) || 0))),
+  };
+}
+
+function sanitizeDenominationBreakdownForFirestore(
+  raw: unknown
+): CashDenominationBreakdown | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const row = raw as Record<string, unknown>;
+  const keys = [
+    "b20000",
+    "b10000",
+    "b2000",
+    "b1000",
+    "b500",
+    "b200",
+    "b100",
+    "b50",
+    "coins",
+  ] as const;
+  const out: CashDenominationBreakdown = {};
+  let hasAny = false;
+  for (const k of keys) {
+    if (row[k] !== undefined && row[k] !== null && row[k] !== "") {
+      const n = Number(row[k]);
+      if (Number.isFinite(n) && n >= 0) {
+        out[k] = k === "coins"
+          ? Math.min(100_000_000, Math.round(n * 100) / 100)
+          : Math.min(1_000_000, Math.round(n));
+        hasAny = true;
+      }
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function docToCashShift(docId: string, data: Record<string, unknown>): CashShift {
+  const createdAt = timestampToIso(data.createdAt);
+  const movementsRaw = Array.isArray(data.movements) ? data.movements : [];
+  const movements = movementsRaw
+    .slice(0, 200)
+    .map(sanitizeCashMovementForFirestore)
+    .filter((m): m is CashMovement => Boolean(m));
+  const denominationBreakdown = sanitizeDenominationBreakdownForFirestore(
+    data.denominationBreakdown
+  );
+  const openingNotes = clampString(data.openingNotes, 500);
+  const closingNotes = clampString(data.closingNotes, 500);
+  const openedByUid = clampString(data.openedByUid, 128);
+  const closedByUid = clampString(data.closedByUid, 128);
+  const closedByName = clampString(data.closedByName, 120);
+  const closedAt =
+    typeof data.closedAt === "string" && data.closedAt.trim()
+      ? data.closedAt.trim().slice(0, 64)
+      : null;
+
+  return {
+    id: String(data.id || docId),
+    tenantUid: clampString(data.ownerId, 128),
+    shiftName: clampString(data.shiftName, 120) || "Turno General",
+    operatorName: clampString(data.operatorName, 120) || "Cajero",
+    openedAt: clampString(data.openedAt, 64) || createdAt,
+    closedAt,
+    status: data.status === "closed" ? "closed" : "open",
+    openingCash: clampAmount(data.openingCash),
+    movements,
+    summary: sanitizeCashShiftSummaryForFirestore(data.summary),
+    expectedCash:
+      typeof data.expectedCash === "number" && Number.isFinite(data.expectedCash)
+        ? Math.max(-1_000_000_000, Math.min(1_000_000_000, Math.round(data.expectedCash * 100) / 100))
+        : 0,
+    countedCash:
+      data.countedCash === null || data.countedCash === undefined
+        ? null
+        : clampAmount(data.countedCash),
+    difference:
+      data.difference === null || data.difference === undefined
+        ? null
+        : typeof data.difference === "number" && Number.isFinite(data.difference)
+          ? Math.max(-1_000_000_000, Math.min(1_000_000_000, Math.round(data.difference * 100) / 100))
+          : null,
+    ...(denominationBreakdown ? { denominationBreakdown } : {}),
+    ...(openingNotes ? { openingNotes } : {}),
+    ...(closingNotes ? { closingNotes } : {}),
+    ...(openedByUid ? { openedByUid } : {}),
+    ...(closedByUid ? { closedByUid } : {}),
+    ...(closedByName ? { closedByName } : {}),
+    createdAt,
+    updatedAt: timestampToIso(data.updatedAt, createdAt),
+  };
+}
+
+export function subscribeUserCashShifts(
+  uid: string,
+  onData: (shifts: CashShift[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = "cashShifts";
+  const q = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeResilientQuery(
+    q,
+    (snapshot) => {
+      const items = snapshot.docs.map((d) =>
+        docToCashShift(d.id, d.data() as Record<string, unknown>)
+      );
+      items.sort(
+        (a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime()
+      );
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) onError(wrapped);
+      }
+    },
+    path
+  );
+}
+
+export async function saveCashShiftInFirestore(
+  uid: string,
+  shift: CashShift
+): Promise<CashShift> {
+  const safeId = sanitizeFirestoreId(shift.id || `shift_${Date.now()}`, "shift");
+  const safeUid = sanitizeFirestoreId(uid || shift.tenantUid, "user");
+  const path = `cashShifts/${safeId}`;
+  const ref = doc(db, "cashShifts", safeId);
+
+  const safeMovements = (Array.isArray(shift.movements) ? shift.movements : [])
+    .slice(0, 200)
+    .map(sanitizeCashMovementForFirestore)
+    .filter((m): m is CashMovement => Boolean(m));
+  const safeSummary = sanitizeCashShiftSummaryForFirestore(shift.summary);
+  const safeDenoms = sanitizeDenominationBreakdownForFirestore(
+    shift.denominationBreakdown
+  );
+  const safeExpected =
+    typeof shift.expectedCash === "number" && Number.isFinite(shift.expectedCash)
+      ? Math.max(-1_000_000_000, Math.min(1_000_000_000, Math.round(shift.expectedCash * 100) / 100))
+      : 0;
+  const safeCounted =
+    shift.countedCash === null || shift.countedCash === undefined
+      ? null
+      : clampAmount(shift.countedCash);
+  const safeDiff =
+    shift.difference === null || shift.difference === undefined
+      ? null
+      : typeof shift.difference === "number" && Number.isFinite(shift.difference)
+        ? Math.max(-1_000_000_000, Math.min(1_000_000_000, Math.round(shift.difference * 100) / 100))
+        : null;
+  const safeStatus: "open" | "closed" = shift.status === "closed" ? "closed" : "open";
+  const safeClosedAt =
+    safeStatus === "closed"
+      ? clampString(shift.closedAt, 64) || new Date().toISOString()
+      : null;
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const existingData = snap.data() as Record<string, unknown>;
+      // Closed arqueos are terminal audit records; treat duplicate retry as already synced
+      if (existingData.status === "closed") {
+        return docToCashShift(snap.id, existingData);
+      }
+
+      if (safeStatus === "open") {
+        await updateDoc(ref, {
+          movements: safeMovements,
+          summary: safeSummary,
+          expectedCash: safeExpected,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(ref, {
+          status: "closed",
+          closedAt: safeClosedAt,
+          movements: safeMovements,
+          summary: safeSummary,
+          expectedCash: safeExpected,
+          countedCash: safeCounted ?? 0,
+          difference: safeDiff ?? 0,
+          ...(safeDenoms ? { denominationBreakdown: safeDenoms } : {}),
+          ...(shift.closingNotes ? { closingNotes: clampString(shift.closingNotes, 500) } : {}),
+          ...(shift.closedByUid ? { closedByUid: clampString(shift.closedByUid, 128) } : {}),
+          ...(shift.closedByName ? { closedByName: clampString(shift.closedByName, 120) } : {}),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } else {
+      const batch = writeBatch(db);
+      const baseDoc: Record<string, unknown> = {
+        id: safeId,
+        ownerId: safeUid,
+        shiftName: clampString(shift.shiftName, 120) || "Turno General",
+        operatorName: clampString(shift.operatorName, 120) || "Cajero",
+        openedAt: clampString(shift.openedAt, 64) || new Date().toISOString(),
+        closedAt: null,
+        status: "open",
+        openingCash: clampAmount(shift.openingCash),
+        movements: safeMovements,
+        summary: safeSummary,
+        expectedCash: safeExpected,
+        countedCash: null,
+        difference: null,
+        ...(shift.openingNotes ? { openingNotes: clampString(shift.openingNotes, 500) } : {}),
+        ...(shift.openedByUid ? { openedByUid: clampString(shift.openedByUid, 128) } : {}),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      batch.set(ref, baseDoc);
+      await batch.commit();
+
+      if (safeStatus === "closed") {
+        await updateDoc(ref, {
+          status: "closed",
+          closedAt: safeClosedAt,
+          countedCash: safeCounted ?? 0,
+          difference: safeDiff ?? 0,
+          ...(safeDenoms ? { denominationBreakdown: safeDenoms } : {}),
+          ...(shift.closingNotes ? { closingNotes: clampString(shift.closingNotes, 500) } : {}),
+          ...(shift.closedByUid ? { closedByUid: clampString(shift.closedByUid, 128) } : {}),
+          ...(shift.closedByName ? { closedByName: clampString(shift.closedByName, 120) } : {}),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    return {
+      ...shift,
+      id: safeId,
+      tenantUid: safeUid,
+      movements: safeMovements,
+      summary: safeSummary,
+      expectedCash: safeExpected,
+      closedAt: safeClosedAt,
+      status: safeStatus,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteCashShiftInFirestore(shiftId: string): Promise<void> {
+  const safeId = sanitizeFirestoreId(shiftId, "shift");
+  const path = `cashShifts/${safeId}`;
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, "cashShifts", safeId));
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

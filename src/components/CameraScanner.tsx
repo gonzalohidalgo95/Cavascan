@@ -9,6 +9,7 @@ import {
   Clock,
   FileText,
   Flashlight,
+  Globe,
   ImagePlus,
   Layers,
   Pause,
@@ -17,6 +18,7 @@ import {
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
+  Smartphone,
   SwitchCamera,
   Trash2,
   Upload,
@@ -35,6 +37,7 @@ interface JobStats {
   scanning: number;
   enriching: number;
   confirmDuplicate?: number;
+  confirmGlobal?: number;
   inProgress: number;
   scanPipelineCount: number;
   done: number;
@@ -62,6 +65,11 @@ interface CameraScannerProps {
     decision: "add_new" | "merge_existing"
   ) => void;
   onReviewDuplicateJob?: (jobId: string) => void;
+  onResolveGlobalJob?: (
+    jobId: string,
+    decision: "incorporate_with_price" | "incorporate_without_price" | "keep_scanned"
+  ) => void;
+  onReviewGlobalJob?: (jobId: string) => void;
   onRetryJob: (jobId: string) => void;
   onManualLoadJob?: (job: BackgroundScanJob) => void;
   onDismissJob: (jobId: string) => void;
@@ -148,6 +156,8 @@ export default function CameraScanner({
   onEnqueueCapture,
   onResolveDuplicateJob,
   onReviewDuplicateJob,
+  onResolveGlobalJob,
+  onReviewGlobalJob,
   onRetryJob,
   onManualLoadJob,
   onDismissJob,
@@ -159,6 +169,7 @@ export default function CameraScanner({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const nativeCameraInputRef = useRef<HTMLInputElement | null>(null);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraStarting, setCameraStarting] = useState(true);
@@ -685,6 +696,14 @@ export default function CameraScanner({
                   </button>
                   <button
                     type="button"
+                    onClick={() => nativeCameraInputRef.current?.click()}
+                    className="min-h-[44px] px-4 py-2 rounded-lg bg-[#1E6B43] text-white text-sm font-medium hover:bg-[#185937] transition-colors inline-flex items-center gap-2 whitespace-nowrap shadow-sm"
+                  >
+                    <Camera className="w-4 h-4" />
+                    Cámara del teléfono
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => fileInputRef.current?.click()}
                     className="min-h-[44px] px-4 py-2 rounded-lg bg-white/10 text-white text-sm font-medium hover:bg-white/20 transition-colors inline-flex items-center gap-2 whitespace-nowrap"
                   >
@@ -787,14 +806,25 @@ export default function CameraScanner({
 
                 {/* Bottom Camera Action Bar */}
                 <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 sm:p-4 flex items-center justify-between gap-3">
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="min-h-[44px] px-3 py-2 rounded-lg bg-white/15 hover:bg-white/25 backdrop-blur-md text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                  >
-                    <ImagePlus className="w-4 h-4" />
-                    <span>Subir foto</span>
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="min-h-[44px] px-3 py-2 rounded-lg bg-white/15 hover:bg-white/25 backdrop-blur-md text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <ImagePlus className="w-4 h-4" />
+                      <span className="hidden sm:inline">Subir foto</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => nativeCameraInputRef.current?.click()}
+                      title="Abrir cámara del teléfono directamente"
+                      className="min-h-[44px] px-3 py-2 rounded-lg bg-white/15 hover:bg-white/25 backdrop-blur-md text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Smartphone className="w-4 h-4" />
+                      <span className="hidden sm:inline">Cámara móvil</span>
+                    </button>
+                  </div>
 
                   <button
                     type="button"
@@ -850,6 +880,16 @@ export default function CameraScanner({
             type="file"
             accept="image/*"
             multiple
+            onChange={handleFileUpload}
+            className="hidden"
+          />
+
+          {/* Hidden native mobile camera direct capture */}
+          <input
+            ref={nativeCameraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
             onChange={handleFileUpload}
             className="hidden"
           />
@@ -997,12 +1037,89 @@ export default function CameraScanner({
                       : job.status === "enriching"
                         ? "Buscando precio..."
                         : job.status === "confirm_duplicate"
-                          ? "¿Mismo vino o distinto? Tocá para decidir"
-                          : job.status === "error"
-                            ? job.errorMessage || "No se pudo leer"
-                            : job.wasMerged
-                              ? "Sumado (+1 cant.)"
-                              : "Guardado";
+                          ? "¿Mismo producto o distinto? Tocá para decidir"
+                          : job.status === "confirm_global"
+                            ? "Encontrado en Base Global · Tocá para incorporar"
+                            : job.status === "error"
+                              ? job.errorMessage || "No se pudo leer"
+                              : job.wasMerged
+                                ? "Sumado (+1 cant.)"
+                                : "Guardado";
+
+                if (job.status === "confirm_global") {
+                  return (
+                    <div
+                      key={job.id}
+                      className="py-2.5 px-2 my-1 rounded-xl bg-[#F4F9F6] border border-[#2E7D32]/35 flex flex-col gap-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onReviewGlobalJob?.(job.id)}
+                        className="flex items-center gap-3 min-w-0 text-left w-full"
+                      >
+                        <img
+                          src={job.globalPrompt?.globalProduct.imageDataUrl || job.imageDataUrl}
+                          alt={job.title || "Foto capturada"}
+                          className="w-12 h-12 rounded-lg object-cover border border-[#2E7D32]/30 shrink-0 bg-white"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <Globe className="w-3.5 h-3.5 text-[#1E6B43] shrink-0" />
+                            <p className="text-sm font-semibold text-[#171412] truncate">
+                              {job.title || "Encontrado en Base Global"}
+                            </p>
+                          </div>
+                          <p className="text-xs text-[#1E6B43] truncate">
+                            {job.subtitle ? `${job.subtitle} · ` : ""}
+                            Ficha oficial disponible
+                          </p>
+                        </div>
+                      </button>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {onResolveGlobalJob && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onResolveGlobalJob(job.id, "incorporate_with_price")
+                              }
+                              className="min-h-[34px] px-2.5 rounded-lg bg-[#1E6B43] text-white text-[11px] font-semibold hover:bg-[#185937] transition-colors whitespace-nowrap"
+                            >
+                              Incorporar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onResolveGlobalJob(job.id, "keep_scanned")
+                              }
+                              className="min-h-[34px] px-2.5 rounded-lg bg-[#171412] text-white text-[11px] font-semibold hover:bg-[#2E2926] transition-colors whitespace-nowrap"
+                            >
+                              Mi escaneo
+                            </button>
+                          </>
+                        )}
+                        {onReviewGlobalJob && (
+                          <button
+                            type="button"
+                            onClick={() => onReviewGlobalJob(job.id)}
+                            className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[#171412] text-[11px] font-medium hover:bg-[#FAF8F5] whitespace-nowrap"
+                          >
+                            Ver ficha
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onDismissJob(job.id)}
+                          aria-label="Descartar foto"
+                          className="min-h-[34px] min-w-[34px] ml-auto rounded-lg border border-[#E6DFD5] bg-white text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
 
                 if (job.status === "confirm_duplicate") {
                   return (

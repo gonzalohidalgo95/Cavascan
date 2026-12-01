@@ -45,6 +45,27 @@ interface CashShiftModalProps {
   sales: PosSale[];
   ticketTemplate: PosTicketTemplate;
   onShiftStateChanged?: () => void;
+  activeShift?: CashShift | null;
+  shiftsHistory?: CashShift[];
+  canDeleteHistory?: boolean;
+  onOpenShift?: (params: {
+    shiftName: string;
+    operatorName: string;
+    openingCash: number;
+    openingNotes?: string;
+  }) => Promise<CashShift> | CashShift;
+  onRecordMovement?: (params: {
+    type: CashMovementType;
+    amount: number;
+    reason: string;
+    operatorName: string;
+  }) => Promise<CashShift | null> | CashShift | null;
+  onCloseShift?: (params: {
+    countedCash: number;
+    closingNotes?: string;
+    denominationBreakdown?: CashDenominationBreakdown;
+  }) => Promise<CashShift | null> | CashShift | null;
+  onDeleteShift?: (shiftId: string) => Promise<void> | void;
 }
 
 type TabType = "current" | "movement" | "history" | "ticket";
@@ -57,6 +78,13 @@ export default function CashShiftModal({
   sales,
   ticketTemplate,
   onShiftStateChanged,
+  activeShift: controlledActiveShift,
+  shiftsHistory: controlledShiftsHistory,
+  canDeleteHistory = true,
+  onOpenShift,
+  onRecordMovement,
+  onCloseShift,
+  onDeleteShift,
 }: CashShiftModalProps) {
   const openingShiftNameId = useId();
   const openingOperatorId = useId();
@@ -70,12 +98,17 @@ export default function CashShiftModal({
   const closingNotesId = useId();
 
   const [activeTab, setActiveTab] = useState<TabType>("current");
-  const [activeShift, setActiveShift] = useState<CashShift | null>(() =>
+  const [localActiveShift, setLocalActiveShift] = useState<CashShift | null>(() =>
     loadActiveShift(tenantUid)
   );
-  const [shiftsHistory, setShiftsHistory] = useState<CashShift[]>(() =>
+  const [localShiftsHistory, setLocalShiftsHistory] = useState<CashShift[]>(() =>
     loadShiftsHistory(tenantUid)
   );
+
+  const isControlledActive = controlledActiveShift !== undefined;
+  const activeShift = isControlledActive ? controlledActiveShift : localActiveShift;
+  const shiftsHistory =
+    controlledShiftsHistory !== undefined ? controlledShiftsHistory : localShiftsHistory;
 
   // Open Shift Form State
   const [openShiftName, setOpenShiftName] = useState("Turno General");
@@ -84,6 +117,7 @@ export default function CashShiftModal({
   );
   const [openCashAmount, setOpenCashAmount] = useState<string>("0");
   const [openNotes, setOpenNotes] = useState("");
+  const [busyAction, setBusyAction] = useState(false);
 
   // Cash Movement Form State
   const [movType, setMovType] = useState<CashMovementType>("cash_out");
@@ -106,16 +140,24 @@ export default function CashShiftModal({
   const [closingNotes, setClosingNotes] = useState<string>("");
   const [viewingShiftForTicket, setViewingShiftForTicket] =
     useState<CashShift | null>(null);
+  const [confirmDeleteShiftId, setConfirmDeleteShiftId] = useState<string | null>(null);
 
   // Refresh active shift & history on open
   React.useEffect(() => {
     if (isOpen) {
-      setActiveShift(loadActiveShift(tenantUid));
-      setShiftsHistory(loadShiftsHistory(tenantUid));
+      if (!isControlledActive) {
+        setLocalActiveShift(loadActiveShift(tenantUid));
+      }
+      if (controlledShiftsHistory === undefined) {
+        setLocalShiftsHistory(loadShiftsHistory(tenantUid));
+      }
+      setOpenOperatorName(defaultOperatorName || "Cajero");
+      setMovOperator(defaultOperatorName || "Cajero");
       setIsClosingShift(false);
       setMovSuccessMsg(null);
+      setConfirmDeleteShiftId(null);
     }
-  }, [isOpen, tenantUid]);
+  }, [controlledShiftsHistory, defaultOperatorName, isControlledActive, isOpen, tenantUid]);
 
   // Live Metrics for active shift
   const liveMetrics = useMemo(() => {
@@ -139,77 +181,140 @@ export default function CashShiftModal({
 
   if (!isOpen) return null;
 
-  const handleOpenShiftSubmit = (e: React.FormEvent) => {
+  const handleOpenShiftSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busyAction || activeShift) return;
     const initialAmt = parseFloat(openCashAmount.replace(/[^0-9.]/g, "")) || 0;
-    const newShift = openCashShift({
-      tenantUid,
-      shiftName: openShiftName.trim() || "Turno General",
-      operatorName: openOperatorName.trim() || defaultOperatorName || "Cajero",
-      openingCash: initialAmt,
-      openingNotes: openNotes.trim() || undefined,
-    });
-    setActiveShift(newShift);
-    setIsClosingShift(false);
-    onShiftStateChanged?.();
+    setBusyAction(true);
+    try {
+      if (onOpenShift) {
+        const opened = await onOpenShift({
+          shiftName: openShiftName.trim() || "Turno General",
+          operatorName: openOperatorName.trim() || defaultOperatorName || "Cajero",
+          openingCash: initialAmt,
+          openingNotes: openNotes.trim() || undefined,
+        });
+        if (!isControlledActive) {
+          setLocalActiveShift(opened);
+        }
+      } else {
+        const newShift = openCashShift({
+          tenantUid,
+          shiftName: openShiftName.trim() || "Turno General",
+          operatorName: openOperatorName.trim() || defaultOperatorName || "Cajero",
+          openingCash: initialAmt,
+          openingNotes: openNotes.trim() || undefined,
+        });
+        setLocalActiveShift(newShift);
+      }
+      setIsClosingShift(false);
+      onShiftStateChanged?.();
+    } finally {
+      setBusyAction(false);
+    }
   };
 
-  const handleRecordMovementSubmit = (e: React.FormEvent) => {
+  const handleRecordMovementSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busyAction) return;
     const amt = parseFloat(movAmount.replace(/[^0-9.]/g, "")) || 0;
     if (amt <= 0) return;
 
-    const res = recordCashMovement(tenantUid, {
-      type: movType,
-      amount: amt,
-      reason: movReason.trim(),
-      operatorName: movOperator.trim() || defaultOperatorName || "Cajero",
-    });
+    setBusyAction(true);
+    try {
+      let updatedShift: CashShift | null = null;
+      if (onRecordMovement) {
+        updatedShift = await onRecordMovement({
+          type: movType,
+          amount: amt,
+          reason: movReason.trim(),
+          operatorName: movOperator.trim() || defaultOperatorName || "Cajero",
+        });
+        if (updatedShift && !isControlledActive) {
+          setLocalActiveShift(updatedShift);
+        }
+      } else {
+        const res = recordCashMovement(tenantUid, {
+          type: movType,
+          amount: amt,
+          reason: movReason.trim(),
+          operatorName: movOperator.trim() || defaultOperatorName || "Cajero",
+        });
+        if (res) {
+          updatedShift = res.shift;
+          setLocalActiveShift(res.shift);
+        }
+      }
 
-    if (res) {
-      setActiveShift(res.shift);
-      setMovAmount("");
-      setMovReason("");
-      setMovSuccessMsg(
-        `Movimiento de ${formatARS(amt)} registrado exitosamente.`
-      );
-      setTimeout(() => setMovSuccessMsg(null), 3000);
-      onShiftStateChanged?.();
-      setActiveTab("current");
+      if (updatedShift) {
+        setMovAmount("");
+        setMovReason("");
+        setMovSuccessMsg(
+          `Movimiento de ${formatARS(amt)} registrado exitosamente.`
+        );
+        setTimeout(() => setMovSuccessMsg(null), 3000);
+        onShiftStateChanged?.();
+        setActiveTab("current");
+      }
+    } finally {
+      setBusyAction(false);
     }
   };
 
-  const handleCloseShiftConfirm = () => {
-    if (!activeShift) return;
-    const closed = closeCashShift({
-      tenantUid,
-      countedCash: computedCountedCash,
-      closingNotes,
-      denominationBreakdown:
-        countMode === "denominations" ? denominations : undefined,
-      currentSales: sales,
-    });
+  const handleCloseShiftConfirm = async () => {
+    if (!activeShift || busyAction) return;
+    setBusyAction(true);
+    try {
+      let closed: CashShift | null = null;
+      if (onCloseShift) {
+        closed = await onCloseShift({
+          countedCash: computedCountedCash,
+          closingNotes,
+          denominationBreakdown:
+            countMode === "denominations" ? denominations : undefined,
+        });
+      } else {
+        closed = closeCashShift({
+          tenantUid,
+          countedCash: computedCountedCash,
+          closingNotes,
+          denominationBreakdown:
+            countMode === "denominations" ? denominations : undefined,
+          currentSales: sales,
+        });
+      }
 
-    if (closed) {
-      setActiveShift(null);
-      setIsClosingShift(false);
-      setShiftsHistory(loadShiftsHistory(tenantUid));
-      setViewingShiftForTicket(closed);
-      setActiveTab("ticket");
-      onShiftStateChanged?.();
+      if (closed) {
+        if (!isControlledActive) {
+          setLocalActiveShift(null);
+        }
+        if (controlledShiftsHistory === undefined) {
+          setLocalShiftsHistory(loadShiftsHistory(tenantUid));
+        }
+        setIsClosingShift(false);
+        setViewingShiftForTicket(closed);
+        setActiveTab("ticket");
+        onShiftStateChanged?.();
+      }
+    } finally {
+      setBusyAction(false);
     }
   };
 
-  const handleDeleteHistory = (shiftId: string) => {
-    if (
-      !window.confirm(
-        "¿Seguro que deseás eliminar este registro histórico de arqueo?"
-      )
-    ) {
-      return;
+  const handleDeleteHistoryConfirmed = async (shiftId: string) => {
+    if (!canDeleteHistory || busyAction) return;
+    setBusyAction(true);
+    try {
+      if (onDeleteShift) {
+        await onDeleteShift(shiftId);
+      } else {
+        deleteHistoricalShift(tenantUid, shiftId);
+        setLocalShiftsHistory(loadShiftsHistory(tenantUid));
+      }
+      setConfirmDeleteShiftId(null);
+    } finally {
+      setBusyAction(false);
     }
-    deleteHistoricalShift(tenantUid, shiftId);
-    setShiftsHistory(loadShiftsHistory(tenantUid));
   };
 
   return (
@@ -1178,7 +1283,7 @@ export default function CashShiftModal({
                           </div>
                           <div className="text-xs text-[#8C7E72] flex flex-wrap items-center gap-x-3 gap-y-1">
                             <span>
-                              Abierto:{" "}
+                              Abierto ({shift.operatorName}):{" "}
                               {new Date(shift.openedAt).toLocaleString("es-AR", {
                                 dateStyle: "short",
                                 timeStyle: "short",
@@ -1186,7 +1291,7 @@ export default function CashShiftModal({
                             </span>
                             {shift.closedAt && (
                               <span>
-                                Cerrado:{" "}
+                                Cerrado{shift.closedByName ? ` (${shift.closedByName})` : ""}:{" "}
                                 {new Date(shift.closedAt).toLocaleTimeString("es-AR", {
                                   hour: "2-digit",
                                   minute: "2-digit",
@@ -1220,14 +1325,36 @@ export default function CashShiftModal({
                             <Printer className="w-3.5 h-3.5 text-[#7A1C2E]" />
                             <span>Comprobante</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteHistory(shift.id)}
-                            title="Eliminar registro"
-                            className="w-8 h-8 rounded-lg flex items-center justify-center text-rose-600 hover:bg-rose-50"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {canDeleteHistory &&
+                            (confirmDeleteShiftId === shift.id ? (
+                              <div className="flex items-center gap-1 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1 text-[11px]">
+                                <button
+                                  type="button"
+                                  disabled={busyAction}
+                                  onClick={() => void handleDeleteHistoryConfirmed(shift.id)}
+                                  className="font-bold text-rose-700 hover:underline"
+                                >
+                                  Eliminar
+                                </button>
+                                <span className="text-rose-300">|</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteShiftId(null)}
+                                  className="text-[#57534E] hover:text-[#171412]"
+                                >
+                                  No
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteShiftId(shift.id)}
+                                title="Eliminar registro"
+                                className="w-8 h-8 rounded-lg flex items-center justify-center text-rose-600 hover:bg-rose-50"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            ))}
                         </div>
                       </div>
                     );
@@ -1288,9 +1415,15 @@ export default function CashShiftModal({
                     <span className="font-bold">{viewingShiftForTicket.shiftName}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span>RESPONSABLE:</span>
+                    <span>ABRIÓ:</span>
                     <span className="font-bold">{viewingShiftForTicket.operatorName}</span>
                   </div>
+                  {viewingShiftForTicket.closedByName && (
+                    <div className="flex justify-between">
+                      <span>CERRÓ:</span>
+                      <span className="font-bold">{viewingShiftForTicket.closedByName}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <span>APERTURA:</span>
                     <span>

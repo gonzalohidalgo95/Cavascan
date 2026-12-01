@@ -31,6 +31,7 @@ import {
   X,
 } from "lucide-react";
 import { calculateShiftLiveMetrics, loadActiveShift } from "../lib/cashShiftStore";
+import type { CashShift } from "../types/cashShift";
 import {
   computeDashboardSalesSummary,
   computeDailySalesSeries,
@@ -90,6 +91,7 @@ interface DashboardViewProps {
   canViewCost: boolean;
   wines: WineItem[];
   posSales: PosSale[];
+  activeShift?: CashShift | null;
   purchases: PurchaseRecord[];
   webOrders: WebOrder[];
   promotions: PromotionRule[];
@@ -100,6 +102,7 @@ interface DashboardViewProps {
   onNavigate: (tab: AppTab, options?: DashboardNavigateOptions) => void;
   onOpenExport: () => void;
   onTriggerSystemPrint: (sale: PosSale) => void;
+  disablePhotoPurchaseImport?: boolean;
 }
 
 function getGreetingByHour(hour: number): string {
@@ -202,6 +205,7 @@ export default function DashboardView({
   canViewCost,
   wines,
   posSales,
+  activeShift: controlledActiveShift,
   purchases,
   webOrders,
   promotions,
@@ -212,6 +216,7 @@ export default function DashboardView({
   onNavigate,
   onOpenExport,
   onTriggerSystemPrint,
+  disablePhotoPurchaseImport,
 }: DashboardViewProps) {
   const [salesChartDays, setSalesChartDays] = useState<7 | 14 | 30>(14);
   const [hoveredSalesIdx, setHoveredSalesIdx] = useState<number | null>(null);
@@ -231,10 +236,16 @@ export default function DashboardView({
 
   const [previewSale, setPreviewSale] = useState<PosSale | null>(null);
 
-  const [activeShift, setActiveShift] = useState(() => loadActiveShift(tenantUid));
+  const [localActiveShift, setLocalActiveShift] = useState(() =>
+    loadActiveShift(tenantUid)
+  );
+  const isControlledShift = controlledActiveShift !== undefined;
+  const activeShift = isControlledShift ? controlledActiveShift : localActiveShift;
   useEffect(() => {
-    setActiveShift(loadActiveShift(tenantUid));
-  }, [tenantUid, posSales.length]);
+    if (!isControlledShift) {
+      setLocalActiveShift(loadActiveShift(tenantUid));
+    }
+  }, [isControlledShift, tenantUid, posSales.length]);
 
   const activeShiftMetrics = useMemo(() => {
     if (!activeShift) return null;
@@ -494,7 +505,7 @@ export default function DashboardView({
             </button>
           )}
 
-          {!isEmployee && canUsePurchases && (
+          {!isEmployee && canUsePurchases && !disablePhotoPurchaseImport && (
             <button
               type="button"
               onClick={() =>
@@ -1809,6 +1820,7 @@ export default function DashboardView({
                           minute: "2-digit",
                         })}{" "}
                         · {sale.paymentMethod}
+                        {sale.soldByName ? ` · Cobró: ${sale.soldByName}` : ""}
                       </span>
                     </div>
                     <span className="text-xs font-bold font-mono tabular-nums text-[#171412] shrink-0">

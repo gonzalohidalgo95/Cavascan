@@ -1,12 +1,17 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import type {
   BackgroundScanJob,
+  GlobalCatalogPromptInfo,
   ScanApiResponse,
   WineCategory,
   WineItem,
 } from "../types/wine";
 import { authFetch } from "../lib/authFetch";
 import { fetchProxiedImageAsDataUrl, findDuplicateCandidate } from "../lib/storage";
+import {
+  findBestGlobalMatchForWine,
+  findStrictInventoryDuplicate,
+} from "../lib/globalCatalog";
 import {
   attachCachedImageToEnrichCache,
   fetchEnrichWithCache,
@@ -28,6 +33,7 @@ interface QueuedTask {
 
 interface UseBackgroundScanQueueOptions {
   getWines: () => WineItem[];
+  disableGlobalCatalog?: boolean;
   onWineScanned: (
     wine: WineItem,
     mergeIfExists: boolean
@@ -45,6 +51,7 @@ interface UseBackgroundScanQueueOptions {
 
 export function useBackgroundScanQueue({
   getWines,
+  disableGlobalCatalog = false,
   onWineScanned,
   onMergeIntoExisting,
   onUpdateWineById,
@@ -293,7 +300,13 @@ export function useBackgroundScanQueue({
             .join(" · ");
 
           if (task.groupDuplicates) {
-            const dup = findDuplicateCandidate(newItem, getWines());
+            // 1. Strict barcode / identity duplicate check in local merchant inventory
+            const strictDup = findStrictInventoryDuplicate(newItem, getWines());
+            const candidateDup = findDuplicateCandidate(newItem, getWines());
+            const dup =
+              strictDup
+                ? { kind: "exact" as const, existing: strictDup }
+                : candidateDup;
 
             if (dup.kind === "ambiguous") {
               updateJob(task.jobId, {
@@ -359,6 +372,38 @@ export function useBackgroundScanQueue({
             }
           }
 
+          // 2. Check if product exists in Global Catalog for seamless incorporation
+          if (!disableGlobalCatalog) {
+            try {
+              const globalMatch = await findBestGlobalMatchForWine(newItem);
+              if (globalMatch) {
+                updateJob(task.jobId, {
+                  title: globalMatch.nombre,
+                  subtitle:
+                    [globalMatch.bodega, globalMatch.varietal, globalMatch.cosecha]
+                      .filter(Boolean)
+                      .join(" · ") || subtitle,
+                  price:
+                    globalMatch.precioReferencia ??
+                    globalMatch.precioSugeridoBodega ??
+                    newItem.precio,
+                  wasMerged: false,
+                  errorMessage: undefined,
+                  status: "confirm_global",
+                  globalPrompt: {
+                    globalProduct: globalMatch,
+                    incomingWine: newItem,
+                    autoEnrich: task.autoEnrich,
+                  },
+                });
+                return;
+              }
+            } catch {
+              // Proceed with normal scan storage if global lookup encounters transient error
+            }
+          }
+
+          // 3. Product is not in local catalog and not in Global Catalog -> save normally as new item
           const result = onWineScanned(newItem, false);
           updateJob(task.jobId, {
             wineId: result.id,
@@ -401,6 +446,7 @@ export function useBackgroundScanQueue({
       })();
     }
   }, [
+    disableGlobalCatalog,
     enrichWineInBackground,
     getWines,
     onMergeIntoExisting,
@@ -480,6 +526,111 @@ export function useBackgroundScanQueue({
       }
     },
     [enrichWineInBackground, onMergeIntoExisting, onWineScanned, updateJob]
+  );
+
+  const resolveGlobalJob = useCallback(
+    async (
+      jobId: string,
+      decision: "incorporate_with_price" | "incorporate_without_price" | "keep_scanned"
+    ) => {
+      if (resolvingJobIdsRef.current.has(jobId)) return;
+      const job = jobsRef.current.find((j) => j.id === jobId);
+      const prompt = job?.globalPrompt;
+      if (!job || job.status !== "confirm_global" || !prompt) return;
+
+      resolvingJobIdsRef.current.add(jobId);
+      try {
+        const gp = prompt.globalProduct;
+        const inc = prompt.incomingWine;
+
+        if (decision === "keep_scanned") {
+          const result = onWineScanned(inc, false);
+          updateJob(jobId, {
+            wineId: result.id,
+            title: inc.nombre,
+            wasMerged: false,
+            globalPrompt: undefined,
+            errorMessage: undefined,
+            status: prompt.autoEnrich ? "enriching" : "scanning",
+          });
+
+          if (prompt.autoEnrich) {
+            void enrichWineInBackground(
+              jobId,
+              result.id,
+              inc,
+              result.persisted
+            );
+          } else {
+            const persistedOk = result.persisted ? await result.persisted : true;
+            if (!persistedOk) {
+              updateJob(jobId, {
+                status: "error",
+                errorMessage:
+                  "Se leyó la etiqueta, pero no se pudo guardar en la base de datos. Reintentá.",
+              });
+            } else {
+              updateJob(jobId, { status: "done" });
+            }
+          }
+          return;
+        }
+
+        const refPrice =
+          decision === "incorporate_with_price"
+            ? gp.precioReferencia ?? gp.precioSugeridoBodega ?? inc.precio
+            : inc.precio;
+
+        const mergedFromGlobal: WineItem = {
+          ...inc,
+          nombre: gp.nombre || inc.nombre,
+          bodega: gp.bodega || inc.bodega,
+          varietal: gp.varietal || inc.varietal,
+          tipo: gp.tipo || inc.tipo,
+          cosecha: gp.cosecha || inc.cosecha,
+          region: gp.region || inc.region,
+          volumen: gp.volumen || inc.volumen,
+          codigoBarra: gp.codigoBarra || inc.codigoBarra || "",
+          codigoBarraCaja: gp.codigoBarraCaja || inc.codigoBarraCaja || "",
+          unidadesPorCaja: gp.unidadesPorCaja || inc.unidadesPorCaja || 6,
+          storeImageDataUrl: gp.imageDataUrl || inc.storeImageDataUrl || "",
+          storeImageUrl: gp.imageUrl || inc.storeImageUrl || "",
+          activeImage: gp.imageDataUrl || gp.imageUrl ? "store" : inc.activeImage,
+          precio: refPrice,
+          precioSugeridoBodega: gp.precioSugeridoBodega ?? inc.precioSugeridoBodega,
+          fuentePrecio:
+            decision === "incorporate_with_price" && gp.precioReferencia !== null
+              ? "Base Global"
+              : inc.fuentePrecio,
+          enriched: true,
+        };
+
+        const result = onWineScanned(mergedFromGlobal, false);
+        updateJob(jobId, {
+          wineId: result.id,
+          title: mergedFromGlobal.nombre,
+          price: mergedFromGlobal.precio,
+          wasMerged: false,
+          globalPrompt: undefined,
+          errorMessage: undefined,
+          status: "scanning",
+        });
+
+        const persistedOk = result.persisted ? await result.persisted : true;
+        if (!persistedOk) {
+          updateJob(jobId, {
+            status: "error",
+            errorMessage:
+              "Se incorporó de Base Global, pero no se pudo persistir en la base de datos. Reintentá.",
+          });
+        } else {
+          updateJob(jobId, { status: "done" });
+        }
+      } finally {
+        resolvingJobIdsRef.current.delete(jobId);
+      }
+    },
+    [enrichWineInBackground, onWineScanned, updateJob]
   );
 
   const enqueueCapture = useCallback(
@@ -610,6 +761,7 @@ export function useBackgroundScanQueue({
     let scanning = 0;
     let enriching = 0;
     let confirmDuplicate = 0;
+    let confirmGlobal = 0;
     let done = 0;
     let error = 0;
     for (const j of jobs) {
@@ -617,6 +769,7 @@ export function useBackgroundScanQueue({
       else if (j.status === "scanning") scanning++;
       else if (j.status === "enriching") enriching++;
       else if (j.status === "confirm_duplicate") confirmDuplicate++;
+      else if (j.status === "confirm_global") confirmGlobal++;
       else if (j.status === "done") done++;
       else if (j.status === "error") error++;
     }
@@ -626,6 +779,7 @@ export function useBackgroundScanQueue({
       scanning,
       enriching,
       confirmDuplicate,
+      confirmGlobal,
       inProgress: queued + scanning + enriching,
       scanPipelineCount: queued + scanning,
       done,
@@ -638,6 +792,7 @@ export function useBackgroundScanQueue({
     stats,
     enqueueCapture,
     resolveDuplicateJob,
+    resolveGlobalJob,
     retryJob,
     retryAllErrorJobs,
     dismissJob,

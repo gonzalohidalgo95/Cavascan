@@ -37,6 +37,11 @@ import { formatARS } from "../lib/storage";
 import PosEditSaleModal from "./PosEditSaleModal";
 import ThermalReceiptPreview from "./ThermalReceiptPreview";
 import CashShiftModal from "./CashShiftModal";
+import type {
+  CashDenominationBreakdown,
+  CashMovementType,
+  CashShift,
+} from "../types/cashShift";
 
 const SINGLE_PAYMENT_METHODS: PosSinglePaymentMethod[] = [
   "Efectivo",
@@ -86,6 +91,27 @@ interface SalesViewProps {
   onGoToPos: () => void;
   tenantUid?: string;
   operatorName?: string;
+  activeCashShift?: CashShift | null;
+  cashShiftsHistory?: CashShift[];
+  canDeleteShiftHistory?: boolean;
+  onOpenCashShift?: (params: {
+    shiftName: string;
+    operatorName: string;
+    openingCash: number;
+    openingNotes?: string;
+  }) => Promise<CashShift> | CashShift;
+  onRecordCashMovement?: (params: {
+    type: CashMovementType;
+    amount: number;
+    reason: string;
+    operatorName: string;
+  }) => Promise<CashShift | null> | CashShift | null;
+  onCloseCashShift?: (params: {
+    countedCash: number;
+    closingNotes?: string;
+    denominationBreakdown?: CashDenominationBreakdown;
+  }) => Promise<CashShift | null> | CashShift | null;
+  onDeleteCashShift?: (shiftId: string) => Promise<void> | void;
 }
 
 export default function SalesView({
@@ -99,6 +125,13 @@ export default function SalesView({
   onGoToPos,
   tenantUid = "default",
   operatorName = "Cajero",
+  activeCashShift,
+  cashShiftsHistory,
+  canDeleteShiftHistory = true,
+  onOpenCashShift,
+  onRecordCashMovement,
+  onCloseCashShift,
+  onDeleteCashShift,
 }: SalesViewProps) {
   const [showCashShiftModal, setShowCashShiftModal] = useState(false);
   const [period, setPeriod] = useState<"today" | "7d" | "month" | "all">("month");
@@ -190,6 +223,7 @@ export default function SalesView({
       return (
         formatTicketNumber(s.ticketNumber).toLowerCase().includes(q) ||
         s.customerName.toLowerCase().includes(q) ||
+        (s.soldByName || "").toLowerCase().includes(q) ||
         s.notes.toLowerCase().includes(q) ||
         s.items.some((i) => i.nombre.toLowerCase().includes(q)) ||
         s.payments.some((p) =>
@@ -299,10 +333,23 @@ export default function SalesView({
           <button
             type="button"
             onClick={() => setShowCashShiftModal(true)}
-            className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 transition-colors"
+            className={`min-h-[40px] px-3.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+              activeCashShift
+                ? "border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900"
+                : "border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-[#171412]"
+            }`}
           >
-            <Banknote className="w-4 h-4 text-[#7A1C2E]" />
-            <span>Arqueos y Caja</span>
+            {activeCashShift && (
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            )}
+            <Banknote
+              className={`w-4 h-4 ${activeCashShift ? "text-emerald-700" : "text-[#7A1C2E]"}`}
+            />
+            <span>
+              {activeCashShift
+                ? `Caja Abierta (${activeCashShift.operatorName})`
+                : "Arqueos y Caja"}
+            </span>
           </button>
 
           <button
@@ -453,6 +500,11 @@ export default function SalesView({
                       {sale.customerName && (
                         <span className="text-[#171412] font-medium truncate">
                           · {sale.customerName}
+                        </span>
+                      )}
+                      {sale.soldByName && (
+                        <span className="text-[#57534E] font-medium truncate">
+                          · Cobró: {sale.soldByName}
                         </span>
                       )}
                       {isVoided && (
@@ -786,6 +838,13 @@ export default function SalesView({
         defaultOperatorName={operatorName}
         sales={sales}
         ticketTemplate={ticketTemplate}
+        activeShift={activeCashShift}
+        shiftsHistory={cashShiftsHistory}
+        canDeleteHistory={canDeleteShiftHistory}
+        onOpenShift={onOpenCashShift}
+        onRecordMovement={onRecordCashMovement}
+        onCloseShift={onCloseCashShift}
+        onDeleteShift={onDeleteCashShift}
       />
     </div>
   );

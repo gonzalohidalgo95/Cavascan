@@ -7,8 +7,11 @@ import {
   orderBy,
   query,
   serverTimestamp,
+  startAfter,
+  Timestamp,
   where,
   writeBatch,
+  type QueryDocumentSnapshot,
 } from "firebase/firestore";
 import { db } from "./firebase";
 import { compressDataUrlForFirestore } from "./firestoreStore";
@@ -517,6 +520,472 @@ export async function findGlobalMatchForCandidate(candidate: {
   return null;
 }
 
+const GLOBAL_CATALOG_IDB_NAME = "cavascan_global_catalog_idb_v1";
+const GLOBAL_CATALOG_IDB_VERSION = 1;
+const GLOBAL_CATALOG_PAGE_SIZE = 400;
+const GLOBAL_CATALOG_DELTA_TTL_MS = 90_000;
+
+let cachedCatalogList: { ts: number; items: GlobalCatalogProduct[] } | null = null;
+let cachedLastUpdatedIso = "";
+let cachedHasMore = false;
+let cachedLastDeltaCheckTs = 0;
+let lastPagedCursorSnap: QueryDocumentSnapshot | null = null;
+let cachedSyncSource: "memory" | "indexeddb" | "delta" | "network" = "network";
+
+function openGlobalCatalogIdb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("IndexedDB unavailable"));
+      return;
+    }
+    const req = indexedDB.open(GLOBAL_CATALOG_IDB_NAME, GLOBAL_CATALOG_IDB_VERSION);
+    req.onupgradeneeded = () => {
+      const idb = req.result;
+      if (!idb.objectStoreNames.contains("catalog_snapshots")) {
+        idb.createObjectStore("catalog_snapshots", { keyPath: "key" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IDB open failed"));
+  });
+}
+
+interface StoredGlobalCatalogSnapshot {
+  key: string;
+  items: GlobalCatalogProduct[];
+  lastUpdatedIso: string;
+  hasMore: boolean;
+  savedAt: number;
+}
+
+async function readGlobalCatalogSnapshotFromIdb(): Promise<StoredGlobalCatalogSnapshot | null> {
+  try {
+    const idb = await openGlobalCatalogIdb();
+    return await new Promise((resolve) => {
+      const tx = idb.transaction("catalog_snapshots", "readonly");
+      const store = tx.objectStore("catalog_snapshots");
+      const req = store.get("main_snapshot");
+      req.onsuccess = () => resolve((req.result as StoredGlobalCatalogSnapshot) ?? null);
+      req.onerror = () => resolve(null);
+      tx.oncomplete = () => idb.close();
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function writeGlobalCatalogSnapshotToIdb(
+  items: GlobalCatalogProduct[],
+  lastUpdatedIso: string,
+  hasMore: boolean
+): Promise<void> {
+  try {
+    const idb = await openGlobalCatalogIdb();
+    await new Promise<void>((resolve) => {
+      const tx = idb.transaction("catalog_snapshots", "readwrite");
+      tx.objectStore("catalog_snapshots").put({
+        key: "main_snapshot",
+        items,
+        lastUpdatedIso,
+        hasMore,
+        savedAt: Date.now(),
+      } satisfies StoredGlobalCatalogSnapshot);
+      tx.oncomplete = () => {
+        idb.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        idb.close();
+        resolve();
+      };
+    });
+  } catch {
+    // Ignore IDB quota/privacy errors gracefully
+  }
+}
+
+function mergeGlobalCatalogItems(
+  existing: GlobalCatalogProduct[],
+  incoming: GlobalCatalogProduct[]
+): GlobalCatalogProduct[] {
+  const byId = new Map<string, GlobalCatalogProduct>();
+  for (const item of existing) {
+    byId.set(item.id, item);
+  }
+  for (const item of incoming) {
+    byId.set(item.id, item);
+  }
+  return Array.from(byId.values()).sort((a, b) =>
+    (b.updatedAt || "").localeCompare(a.updatedAt || "")
+  );
+}
+
+function getMaxUpdatedIso(items: GlobalCatalogProduct[], fallback = ""): string {
+  let maxIso = fallback;
+  for (const item of items) {
+    if (item.updatedAt && item.updatedAt > maxIso) {
+      maxIso = item.updatedAt;
+    }
+  }
+  return maxIso;
+}
+
+function deriveWineriesFromProducts(
+  products: GlobalCatalogProduct[]
+): GlobalCatalogWinerySummary[] {
+  const byNorm = new Map<string, GlobalCatalogWinerySummary>();
+  for (const item of products) {
+    const bodega = clampStr(item.bodega, 150);
+    const bodegaNorm = clampStr(item.bodegaNorm, 150) || normalizeGlobalText(bodega);
+    if (!bodega || !bodegaNorm) continue;
+    const prev = byNorm.get(bodegaNorm);
+    if (prev) {
+      prev.count += 1;
+    } else {
+      byNorm.set(bodegaNorm, { bodega, bodegaNorm, count: 1 });
+    }
+  }
+  return Array.from(byNorm.values()).sort((a, b) =>
+    a.bodega.localeCompare(b.bodega, "es")
+  );
+}
+
+export function getGlobalCatalogSyncMeta(): {
+  count: number;
+  hasMore: boolean;
+  lastUpdatedIso: string;
+  source: "memory" | "indexeddb" | "delta" | "network";
+} {
+  return {
+    count: cachedCatalogList?.items.length ?? 0,
+    hasMore: cachedHasMore,
+    lastUpdatedIso: cachedLastUpdatedIso,
+    source: cachedSyncSource,
+  };
+}
+
+export async function getAllCachedGlobalCatalogProducts(
+  forceRefresh = false
+): Promise<GlobalCatalogProduct[]> {
+  // 1. Hydrate from IndexedDB if memory cache is empty
+  if (!cachedCatalogList) {
+    const idbSnap = await readGlobalCatalogSnapshotFromIdb();
+    if (idbSnap && Array.isArray(idbSnap.items) && idbSnap.items.length > 0) {
+      cachedCatalogList = { ts: idbSnap.savedAt || Date.now(), items: idbSnap.items };
+      cachedLastUpdatedIso = idbSnap.lastUpdatedIso || getMaxUpdatedIso(idbSnap.items);
+      cachedHasMore = Boolean(idbSnap.hasMore);
+      cachedSyncSource = "indexeddb";
+      cachedWineriesList = {
+        ts: Date.now(),
+        items: deriveWineriesFromProducts(idbSnap.items),
+      };
+    }
+  }
+
+  // 2. Fast return from memory if delta TTL still fresh
+  if (
+    !forceRefresh &&
+    cachedCatalogList &&
+    cachedCatalogList.items.length > 0 &&
+    Date.now() - cachedLastDeltaCheckTs < GLOBAL_CATALOG_DELTA_TTL_MS
+  ) {
+    cachedSyncSource = "memory";
+    return cachedCatalogList.items;
+  }
+
+  // Offline safety: serve cached data without failing
+  if (typeof navigator !== "undefined" && navigator.onLine === false && cachedCatalogList) {
+    return cachedCatalogList.items;
+  }
+
+  // 3. Incremental delta sync when we already have a cached watermark
+  if (cachedCatalogList && cachedCatalogList.items.length > 0 && cachedLastUpdatedIso) {
+    try {
+      const watermarkDate = new Date(cachedLastUpdatedIso);
+      if (!Number.isNaN(watermarkDate.getTime())) {
+        let merged = cachedCatalogList.items;
+        let nextWatermarkTs = Timestamp.fromDate(watermarkDate);
+        let deltaFound = 0;
+
+        for (let page = 0; page < 5; page += 1) {
+          const snap = await getDocs(
+            query(
+              collection(db, "globalCatalog"),
+              where("updatedAt", ">", nextWatermarkTs),
+              orderBy("updatedAt", "asc"),
+              limit(GLOBAL_CATALOG_PAGE_SIZE)
+            )
+          );
+          if (snap.empty) break;
+          const deltaItems = snap.docs.map((d) =>
+            docToGlobalProduct(d.id, d.data() as Record<string, unknown>)
+          );
+          merged = mergeGlobalCatalogItems(merged, deltaItems);
+          deltaFound += deltaItems.length;
+          const lastDocData = snap.docs[snap.docs.length - 1].data() as {
+            updatedAt?: unknown;
+          };
+          if (lastDocData.updatedAt instanceof Timestamp) {
+            nextWatermarkTs = lastDocData.updatedAt;
+          } else {
+            break;
+          }
+          if (snap.docs.length < GLOBAL_CATALOG_PAGE_SIZE) break;
+        }
+
+        cachedLastDeltaCheckTs = Date.now();
+        if (deltaFound > 0) {
+          cachedLastUpdatedIso = getMaxUpdatedIso(merged, cachedLastUpdatedIso);
+          cachedCatalogList = { ts: Date.now(), items: merged };
+          cachedSyncSource = "delta";
+          cachedWineriesList = {
+            ts: Date.now(),
+            items: deriveWineriesFromProducts(merged),
+          };
+          void writeGlobalCatalogSnapshotToIdb(
+            merged,
+            cachedLastUpdatedIso,
+            cachedHasMore
+          );
+        }
+        return cachedCatalogList.items;
+      }
+    } catch {
+      // Fall back to cached items or full seed if delta query fails
+      if (cachedCatalogList.items.length > 0 && !forceRefresh) {
+        return cachedCatalogList.items;
+      }
+    }
+  }
+
+  // 4. Initial paginated seed (400 items)
+  const snap = await getDocs(
+    query(
+      collection(db, "globalCatalog"),
+      orderBy("updatedAt", "desc"),
+      limit(GLOBAL_CATALOG_PAGE_SIZE)
+    )
+  );
+  const items = snap.docs.map((d) =>
+    docToGlobalProduct(d.id, d.data() as Record<string, unknown>)
+  );
+  lastPagedCursorSnap =
+    snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+  cachedHasMore = snap.docs.length === GLOBAL_CATALOG_PAGE_SIZE;
+  cachedLastUpdatedIso = getMaxUpdatedIso(items);
+  cachedLastDeltaCheckTs = Date.now();
+  cachedSyncSource = "network";
+  cachedCatalogList = { ts: Date.now(), items };
+  cachedWineriesList = {
+    ts: Date.now(),
+    items: deriveWineriesFromProducts(items),
+  };
+  void writeGlobalCatalogSnapshotToIdb(
+    items,
+    cachedLastUpdatedIso,
+    cachedHasMore
+  );
+  return items;
+}
+
+export async function loadNextGlobalCatalogPage(): Promise<{
+  items: GlobalCatalogProduct[];
+  addedCount: number;
+  hasMore: boolean;
+}> {
+  const existing = cachedCatalogList?.items ?? (await getAllCachedGlobalCatalogProducts(false));
+  if (!cachedHasMore) {
+    return { items: existing, addedCount: 0, hasMore: false };
+  }
+
+  let pageSnap;
+  if (lastPagedCursorSnap) {
+    pageSnap = await getDocs(
+      query(
+        collection(db, "globalCatalog"),
+        orderBy("updatedAt", "desc"),
+        startAfter(lastPagedCursorSnap),
+        limit(GLOBAL_CATALOG_PAGE_SIZE)
+      )
+    );
+  } else {
+    const oldestItem = existing[existing.length - 1];
+    const oldestDate = oldestItem?.updatedAt ? new Date(oldestItem.updatedAt) : null;
+    if (!oldestDate || Number.isNaN(oldestDate.getTime())) {
+      cachedHasMore = false;
+      return { items: existing, addedCount: 0, hasMore: false };
+    }
+    pageSnap = await getDocs(
+      query(
+        collection(db, "globalCatalog"),
+        orderBy("updatedAt", "desc"),
+        startAfter(Timestamp.fromDate(oldestDate)),
+        limit(GLOBAL_CATALOG_PAGE_SIZE)
+      )
+    );
+  }
+
+  const nextBatch = pageSnap.docs.map((d) =>
+    docToGlobalProduct(d.id, d.data() as Record<string, unknown>)
+  );
+  if (pageSnap.docs.length > 0) {
+    lastPagedCursorSnap = pageSnap.docs[pageSnap.docs.length - 1];
+  }
+  cachedHasMore = pageSnap.docs.length === GLOBAL_CATALOG_PAGE_SIZE;
+
+  const existingIds = new Set(existing.map((it) => it.id));
+  const addedCount = nextBatch.filter((it) => !existingIds.has(it.id)).length;
+  const merged = mergeGlobalCatalogItems(existing, nextBatch);
+
+  cachedLastUpdatedIso = getMaxUpdatedIso(merged, cachedLastUpdatedIso);
+  cachedCatalogList = { ts: Date.now(), items: merged };
+  cachedWineriesList = {
+    ts: Date.now(),
+    items: deriveWineriesFromProducts(merged),
+  };
+  void writeGlobalCatalogSnapshotToIdb(
+    merged,
+    cachedLastUpdatedIso,
+    cachedHasMore
+  );
+  return { items: merged, addedCount, hasMore: cachedHasMore };
+}
+
+export async function findGlobalProductByBarcode(
+  rawBarcode: string
+): Promise<GlobalCatalogProduct | null> {
+  const clean = normalizeBarcode(rawBarcode || "");
+  if (clean.length < 4) return null;
+  const cacheKey = `bc:${clean}`;
+  if (lookupCache.has(cacheKey)) {
+    return lookupCache.get(cacheKey) ?? null;
+  }
+
+  // 1. Instant local check in memory or IndexedDB cache (0 Firestore reads)
+  if (!cachedCatalogList) {
+    const idbSnap = await readGlobalCatalogSnapshotFromIdb();
+    if (idbSnap && idbSnap.items.length > 0) {
+      cachedCatalogList = { ts: idbSnap.savedAt || Date.now(), items: idbSnap.items };
+      cachedLastUpdatedIso = idbSnap.lastUpdatedIso || getMaxUpdatedIso(idbSnap.items);
+      cachedHasMore = Boolean(idbSnap.hasMore);
+    }
+  }
+  if (cachedCatalogList?.items.length) {
+    const lowerClean = clean.toLowerCase();
+    const localHit = cachedCatalogList.items.find((gp) => {
+      const unitCode = normalizeBarcode(gp.codigoBarra || "").toLowerCase();
+      const boxCode = normalizeBarcode(gp.codigoBarraCaja || "").toLowerCase();
+      return (unitCode && unitCode === lowerClean) || (boxCode && boxCode === lowerClean);
+    });
+    if (localHit) {
+      lookupCache.set(cacheKey, localHit);
+      return localHit;
+    }
+  }
+
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return null;
+  }
+
+  // 2. Direct Firestore barcode query (unit barcode, then box barcode)
+  try {
+    const qUnit = query(
+      collection(db, "globalCatalog"),
+      where("codigoBarra", "==", clean),
+      limit(1)
+    );
+    const snapUnit = await getDocs(qUnit);
+    if (!snapUnit.empty) {
+      const d = snapUnit.docs[0];
+      const prod = docToGlobalProduct(d.id, d.data() as Record<string, unknown>);
+      lookupCache.set(cacheKey, prod);
+      return prod;
+    }
+
+    const qBox = query(
+      collection(db, "globalCatalog"),
+      where("codigoBarraCaja", "==", clean),
+      limit(1)
+    );
+    const snapBox = await getDocs(qBox);
+    if (!snapBox.empty) {
+      const d = snapBox.docs[0];
+      const prod = docToGlobalProduct(d.id, d.data() as Record<string, unknown>);
+      lookupCache.set(cacheKey, prod);
+      return prod;
+    }
+    lookupCache.set(cacheKey, null);
+  } catch {
+    // Graceful miss
+  }
+
+  return null;
+}
+
+export async function findBestGlobalMatchForWine(
+  wine: Pick<WineItem, "nombre" | "bodega" | "varietal" | "volumen" | "codigoBarra">
+): Promise<GlobalCatalogProduct | null> {
+  if (wine.codigoBarra && normalizeBarcode(wine.codigoBarra).length >= 4) {
+    const byBarcode = await findGlobalProductByBarcode(wine.codigoBarra);
+    if (byBarcode) return byBarcode;
+  }
+  const dedupeKey = buildGlobalDedupeKey({
+    nombre: wine.nombre,
+    bodega: wine.bodega,
+    varietal: wine.varietal,
+    volumen: wine.volumen,
+  });
+  if (cachedCatalogList?.items.length) {
+    const localDkHit = cachedCatalogList.items.find((gp) => gp.dedupeKey === dedupeKey);
+    if (localDkHit) return localDkHit;
+  }
+  return findGlobalMatchForCandidate({
+    nombre: wine.nombre,
+    bodega: wine.bodega,
+    varietal: wine.varietal,
+    volumen: wine.volumen,
+    codigoBarra: wine.codigoBarra,
+  });
+}
+
+export function searchGlobalCatalogInMemory(
+  allProducts: GlobalCatalogProduct[],
+  searchQuery: string,
+  bodegaNorm: string
+): GlobalCatalogProduct[] {
+  const cleanSearch = (searchQuery || "").trim();
+  const needle = normalizeGlobalText(cleanSearch);
+  const targetBodega = (bodegaNorm || "").trim();
+  const words = needle.split(/\s+/).filter((w) => w.length >= 2);
+  const cleanBarcode = normalizeBarcode(cleanSearch).toLowerCase();
+
+  return allProducts.filter((item) => {
+    if (targetBodega && item.bodegaNorm !== targetBodega) {
+      return false;
+    }
+    if (!cleanSearch) return true;
+
+    if (cleanBarcode.length >= 4) {
+      const itemBc = normalizeBarcode(item.codigoBarra).toLowerCase();
+      const itemBoxBc = normalizeBarcode(item.codigoBarraCaja).toLowerCase();
+      if ((itemBc && itemBc.includes(cleanBarcode)) || (itemBoxBc && itemBoxBc.includes(cleanBarcode))) {
+        return true;
+      }
+    }
+
+    const haystack = normalizeGlobalText(
+      `${item.nombre} ${item.bodega} ${item.varietal} ${item.tipo} ${item.codigoBarra}`
+    );
+    if (words.length === 0) return true;
+    return words.every((w) => haystack.includes(w));
+  }).sort((a, b) => {
+    if (a.verifiedBySuperAdmin !== b.verifiedBySuperAdmin) {
+      return a.verifiedBySuperAdmin ? -1 : 1;
+    }
+    return a.nombre.localeCompare(b.nombre, "es");
+  });
+}
+
 export async function listGlobalCatalogWineries(
   forceRefresh = false
 ): Promise<GlobalCatalogWinerySummary[]> {
@@ -528,26 +997,8 @@ export async function listGlobalCatalogWineries(
     return cachedWineriesList.items;
   }
 
-  const snap = await getDocs(
-    query(collection(db, "globalCatalog"), orderBy("updatedAt", "desc"), limit(200))
-  );
-  const byNorm = new Map<string, GlobalCatalogWinerySummary>();
-  for (const d of snap.docs) {
-    const data = d.data() as Record<string, unknown>;
-    const bodega = clampStr(data.bodega, 150);
-    const bodegaNorm = clampStr(data.bodegaNorm, 150) || normalizeGlobalText(bodega);
-    if (!bodega || !bodegaNorm) continue;
-    const prev = byNorm.get(bodegaNorm);
-    if (prev) {
-      prev.count += 1;
-    } else {
-      byNorm.set(bodegaNorm, { bodega, bodegaNorm, count: 1 });
-    }
-  }
-
-  const items = Array.from(byNorm.values()).sort((a, b) =>
-    a.bodega.localeCompare(b.bodega, "es")
-  );
+  const products = await getAllCachedGlobalCatalogProducts(forceRefresh);
+  const items = deriveWineriesFromProducts(products);
   cachedWineriesList = { ts: Date.now(), items };
   return items;
 }
@@ -814,6 +1265,10 @@ export async function upsertGlobalCatalogBatchBackground(
       }
     }
 
+    if (saved > 0) {
+      cachedLastDeltaCheckTs = 0;
+      lookupCache.clear();
+    }
     cachedWineriesList = null;
   } catch (err) {
     console.warn("Global catalog background sync paused:", err);

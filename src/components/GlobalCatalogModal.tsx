@@ -16,8 +16,9 @@ import { formatFirestoreUserError } from "../lib/firebase";
 import {
   buildWineItemFromGlobalProduct,
   findStrictInventoryDuplicate,
+  getAllCachedGlobalCatalogProducts,
   listGlobalCatalogWineries,
-  searchGlobalCatalogProducts,
+  searchGlobalCatalogInMemory,
   upsertGlobalCatalogBatchBackground,
   wineItemToGlobalCandidate,
   type GlobalCatalogProduct,
@@ -49,8 +50,8 @@ export default function GlobalCatalogModal({
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedWineryNorm, setSelectedWineryNorm] = useState("");
   const [wineries, setWineries] = useState<GlobalCatalogWinerySummary[]>([]);
-  const [results, setResults] = useState<GlobalCatalogProduct[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [allCatalogProducts, setAllCatalogProducts] = useState<GlobalCatalogProduct[]>([]);
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [loadingWineries, setLoadingWineries] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
@@ -62,52 +63,42 @@ export default function GlobalCatalogModal({
   const [syncingMaster, setSyncingMaster] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  const loadWineries = useCallback(async (force = false) => {
+  const loadCatalogInMemory = useCallback(async (force = false) => {
+    setLoadingCatalog(true);
     setLoadingWineries(true);
+    setErrorMsg(null);
     try {
-      const list = await listGlobalCatalogWineries(force);
-      setWineries(list);
-    } catch {
-      // Non-fatal: users can still search directly by text/barcode
+      const [procs, wineryList] = await Promise.all([
+        getAllCachedGlobalCatalogProducts(force),
+        listGlobalCatalogWineries(force),
+      ]);
+      setAllCatalogProducts(procs);
+      setWineries(wineryList);
+    } catch (err) {
+      setErrorMsg(
+        formatFirestoreUserError(
+          err,
+          "No se pudo cargar la Base Global en este momento."
+        )
+      );
     } finally {
+      setLoadingCatalog(false);
       setLoadingWineries(false);
     }
   }, []);
 
-  const runSearch = useCallback(
-    async (opts?: { query?: string; bodegaNorm?: string }) => {
-      const nextQ = opts?.query !== undefined ? opts.query : searchQuery;
-      const nextWinery =
-        opts?.bodegaNorm !== undefined ? opts.bodegaNorm : selectedWineryNorm;
-      setLoading(true);
-      setErrorMsg(null);
-      try {
-        const rows = await searchGlobalCatalogProducts({
-          search: nextQ,
-          bodegaNorm: nextWinery,
-          limitCount: 80,
-        });
-        setResults(rows);
-        setSelectedIds(new Set());
-      } catch (err) {
-        setErrorMsg(
-          formatFirestoreUserError(
-            err,
-            "No se pudo consultar la Base Global en este momento."
-          )
-        );
-      } finally {
-        setLoading(false);
-      }
-    },
-    [searchQuery, selectedWineryNorm]
-  );
-
   useEffect(() => {
-    void loadWineries(false);
-    void runSearch({ query: "", bodegaNorm: "" });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    void loadCatalogInMemory(false);
+  }, [loadCatalogInMemory]);
+
+  // Instant in-memory search derivation
+  const results = useMemo(() => {
+    return searchGlobalCatalogInMemory(
+      allCatalogProducts,
+      searchQuery,
+      selectedWineryNorm
+    );
+  }, [allCatalogProducts, searchQuery, selectedWineryNorm]);
 
   const annotatedResults = useMemo(() => {
     return results.map((gp) => {
@@ -143,6 +134,10 @@ export default function GlobalCatalogModal({
     setSelectedIds(new Set(selectableNonDuplicates));
   };
 
+  const handleSelectEntireWinery = () => {
+    setSelectedIds(new Set(selectableNonDuplicates));
+  };
+
   const handleClearSelection = () => {
     setSelectedIds(new Set());
   };
@@ -152,7 +147,10 @@ export default function GlobalCatalogModal({
     setImporting(true);
     setErrorMsg(null);
     try {
-      const qty = Math.min(100_000, Math.max(0, Math.round(Number(initialQtyStr) || 0)));
+      const qty = Math.min(
+        100_000,
+        Math.max(0, Math.round(Number(initialQtyStr) || 0))
+      );
       const toImport = annotatedResults
         .filter((r) => selectedIds.has(r.gp.id) && !r.duplicateWine)
         .map((r) => buildWineItemFromGlobalProduct(r.gp, priceMode, qty));
@@ -163,7 +161,7 @@ export default function GlobalCatalogModal({
       const importedCount = await onImportWines(toImport);
       setSelectedIds(new Set());
       setStatusMessage(
-        `Se importaron ${importedCount} producto(s) desde la Base Global a tu inventario.`
+        `Se importaron ${importedCount} producto(s) simultáneamente al inventario. Ya podés actualizar precios y datos individualmente.`
       );
     } catch (err) {
       setErrorMsg(
@@ -191,8 +189,7 @@ export default function GlobalCatalogModal({
       setStatusMessage(
         `Base Global actualizada: ${res.saved} producto(s) verificados publicados.`
       );
-      await loadWineries(true);
-      await runSearch();
+      await loadCatalogInMemory(true);
     } catch (err) {
       setErrorMsg(
         formatFirestoreUserError(
@@ -228,7 +225,7 @@ export default function GlobalCatalogModal({
               <p className="text-xs text-[#6E655F] truncate">
                 {mode === "pick"
                   ? "Buscá por nombre, bodega o código de barras para completar la ficha con 1 clic."
-                  : "Importá bodegas completas o productos puntuales sin duplicar los que ya tenés."}
+                  : "Buscá por producto o bodega, seleccioná múltiples o bodegas completas (hasta 100+ simultáneos), importá y completá precios o datos faltantes uno por uno."}
               </p>
             </div>
           </div>
@@ -252,26 +249,25 @@ export default function GlobalCatalogModal({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void runSearch();
-                  }
-                }}
-                placeholder="Buscar producto, bodega, varietal o código de barras..."
+                placeholder="Búsqueda instantánea en memoria (producto, bodega, varietal o EAN)..."
                 className="w-full min-h-[42px] pl-9 pr-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-[#6E655F] hover:text-[#171412]"
+                >
+                  Limpiar
+                </button>
+              )}
             </div>
 
             <select
               value={selectedWineryNorm}
-              onChange={(e) => {
-                const next = e.target.value;
-                setSelectedWineryNorm(next);
-                void runSearch({ bodegaNorm: next });
-              }}
+              onChange={(e) => setSelectedWineryNorm(e.target.value)}
               aria-label="Filtrar por bodega"
-              className="min-h-[42px] sm:w-56 px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+              className="min-h-[42px] sm:w-64 px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
             >
               <option value="">
                 {loadingWineries
@@ -287,16 +283,17 @@ export default function GlobalCatalogModal({
 
             <button
               type="button"
-              onClick={() => void runSearch()}
-              disabled={loading}
-              className="min-h-[42px] px-4 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] disabled:opacity-50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+              onClick={() => void loadCatalogInMemory(true)}
+              disabled={loadingCatalog}
+              title="Actualizar catálogo global"
+              className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8] disabled:opacity-50 inline-flex items-center justify-center gap-1.5 shrink-0"
             >
-              {loading ? (
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Search className="w-3.5 h-3.5" />
-              )}
-              <span>Buscar</span>
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${
+                  loadingCatalog ? "animate-spin text-[#7A1C2E]" : ""
+                }`}
+              />
+              <span className="hidden sm:inline">Actualizar</span>
             </button>
           </div>
 
@@ -351,10 +348,20 @@ export default function GlobalCatalogModal({
                     className="min-h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[11px] font-semibold text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-1"
                   >
                     <CheckSquare className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                    <span>
-                      Seleccionar nuevos ({selectableNonDuplicates.length})
-                    </span>
+                    <span>Seleccionar todos ({selectableNonDuplicates.length})</span>
                   </button>
+
+                  {selectedWineryNorm && (
+                    <button
+                      type="button"
+                      onClick={handleSelectEntireWinery}
+                      className="min-h-[32px] px-2.5 rounded-lg border border-[#7A1C2E]/30 bg-[#7A1C2E]/10 text-[11px] font-semibold text-[#7A1C2E] hover:bg-[#7A1C2E]/20 inline-flex items-center gap-1"
+                    >
+                      <CheckSquare className="w-3.5 h-3.5" />
+                      <span>Seleccionar bodega completa</span>
+                    </button>
+                  )}
+
                   {selectedIds.size > 0 && (
                     <button
                       type="button"
@@ -407,10 +414,10 @@ export default function GlobalCatalogModal({
 
         {/* Results */}
         <div className="flex-1 overflow-y-auto p-4">
-          {loading && results.length === 0 ? (
+          {loadingCatalog && allCatalogProducts.length === 0 ? (
             <div className="py-12 flex flex-col items-center justify-center gap-2 text-xs text-[#6E655F]">
               <RefreshCw className="w-6 h-6 animate-spin text-[#7A1C2E]" />
-              <span>Consultando Base Global...</span>
+              <span>Cargando Base Global en memoria...</span>
             </div>
           ) : annotatedResults.length === 0 ? (
             <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 text-center flex flex-col items-center gap-2">
@@ -419,7 +426,7 @@ export default function GlobalCatalogModal({
                 No se encontraron productos con ese criterio
               </p>
               <p className="text-xs text-[#6E655F] max-w-md">
-                Probá buscando otra bodega o término. Cada producto que cargues manualmente o desde listas contribuye a enriquecer esta base compartida.
+                Probá cambiando el filtro de bodega o el término de búsqueda. La indexación en memoria permite filtrar instantáneamente.
               </p>
             </div>
           ) : (
@@ -555,7 +562,7 @@ export default function GlobalCatalogModal({
                 ) : (
                   <Check className="w-4 h-4" />
                 )}
-                <span>Importar al inventario ({selectedIds.size})</span>
+                <span>Importar seleccionados ({selectedIds.size})</span>
               </button>
             )}
           </div>

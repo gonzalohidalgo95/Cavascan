@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   Clock,
   ExternalLink,
+  Globe,
   History,
   Image as ImageIcon,
   PackageCheck,
@@ -49,6 +50,10 @@ import { generateInternalSku, normalizeBarcode } from "../lib/barcodeUtils";
 import { fetchProxiedImageAsDataUrl, formatARS } from "../lib/storage";
 import { fetchEnrichWithCache } from "../lib/enrichCache";
 import { authFetch } from "../lib/authFetch";
+import {
+  findBestGlobalMatchForWine,
+  type GlobalCatalogProduct,
+} from "../lib/globalCatalog";
 import ArticlePricingEditor, {
   type ArticlePricingValues,
 } from "./ArticlePricingEditor";
@@ -60,6 +65,7 @@ interface WineDetailModalProps {
   promotions?: PromotionRule[];
   autoSearchImages?: boolean;
   isNewDraft?: boolean;
+  disableGlobalCatalog?: boolean;
   onClose: () => void;
   onSave: (updated: WineItem) => void;
   onCreateIndependentVariant?: (newWine: WineItem) => Promise<void> | void;
@@ -227,6 +233,7 @@ export default function WineDetailModal({
   promotions = [],
   autoSearchImages = false,
   isNewDraft = false,
+  disableGlobalCatalog = false,
   onClose,
   onSave,
   onCreateIndependentVariant,
@@ -234,6 +241,36 @@ export default function WineDetailModal({
   onOpenPromoBuilderFromWine,
 }: WineDetailModalProps) {
   const [form, setForm] = useState<WineItem>({ ...wine });
+  const [checkingGlobal, setCheckingGlobal] = useState(false);
+  const [globalSyncMatch, setGlobalSyncMatch] =
+    useState<GlobalCatalogProduct | null>(null);
+  const [globalSyncStatus, setGlobalSyncStatus] = useState<string | null>(null);
+  const [globalSyncSelected, setGlobalSyncSelected] = useState<
+    Record<
+      | "nombre"
+      | "bodega"
+      | "varietal"
+      | "cosecha"
+      | "region"
+      | "volumen"
+      | "codigoBarra"
+      | "codigoBarraCaja"
+      | "unidadesPorCaja"
+      | "foto",
+      boolean
+    >
+  >({
+    nombre: false,
+    bodega: false,
+    varietal: false,
+    cosecha: false,
+    region: false,
+    volumen: false,
+    codigoBarra: false,
+    codigoBarraCaja: false,
+    unidadesPorCaja: false,
+    foto: false,
+  });
   const [extraCustomCategories, setExtraCustomCategories] = useState<string[]>([]);
   const [showNewCategoryInput, setShowNewCategoryInput] = useState(false);
   const [newCategoryDraft, setNewCategoryDraft] = useState("");
@@ -269,6 +306,88 @@ export default function WineDetailModal({
   const imagePickerSectionRef = useRef<HTMLDivElement | null>(null);
   const variantsSectionRef = useRef<HTMLDivElement | null>(null);
   const autoTriggeredRef = useRef(false);
+
+  const handleCheckGlobalCatalog = async () => {
+    if (checkingGlobal || disableGlobalCatalog) return;
+    setCheckingGlobal(true);
+    setGlobalSyncStatus(null);
+    setGlobalSyncMatch(null);
+    try {
+      const match = await findBestGlobalMatchForWine({
+        nombre: form.nombre,
+        bodega: form.bodega,
+        varietal: form.varietal,
+        volumen: form.volumen,
+        codigoBarra: form.codigoBarra,
+      });
+      if (!match) {
+        setGlobalSyncStatus(
+          "No se encontró coincidencia en la Base Global para este producto."
+        );
+        return;
+      }
+      const hasLocalPhoto = Boolean(
+        form.storeImageDataUrl || form.scannedImageDataUrl || form.storeImageUrl
+      );
+      const hasGlobalPhoto = Boolean(match.imageDataUrl || match.imageUrl);
+      setGlobalSyncSelected({
+        nombre: !form.nombre?.trim() && Boolean(match.nombre?.trim()),
+        bodega: !form.bodega?.trim() && Boolean(match.bodega?.trim()),
+        varietal: !form.varietal?.trim() && Boolean(match.varietal?.trim()),
+        cosecha: !form.cosecha?.trim() && Boolean(match.cosecha?.trim()),
+        region: !form.region?.trim() && Boolean(match.region?.trim()),
+        volumen: !form.volumen?.trim() && Boolean(match.volumen?.trim()),
+        codigoBarra: !form.codigoBarra?.trim() && Boolean(match.codigoBarra?.trim()),
+        codigoBarraCaja:
+          !form.codigoBarraCaja?.trim() && Boolean(match.codigoBarraCaja?.trim()),
+        unidadesPorCaja:
+          !form.unidadesPorCaja && Boolean(match.unidadesPorCaja),
+        foto: !hasLocalPhoto && hasGlobalPhoto,
+      });
+      setGlobalSyncMatch(match);
+    } catch {
+      setGlobalSyncStatus(
+        "No se pudo consultar la Base Global en este momento."
+      );
+    } finally {
+      setCheckingGlobal(false);
+    }
+  };
+
+  const handleApplyGlobalFields = () => {
+    if (!globalSyncMatch) return;
+    const m = globalSyncMatch;
+    setForm((prev) => ({
+      ...prev,
+      ...(globalSyncSelected.nombre && m.nombre ? { nombre: m.nombre } : {}),
+      ...(globalSyncSelected.bodega && m.bodega ? { bodega: m.bodega } : {}),
+      ...(globalSyncSelected.varietal && m.varietal ? { varietal: m.varietal } : {}),
+      ...(globalSyncSelected.cosecha && m.cosecha ? { cosecha: m.cosecha } : {}),
+      ...(globalSyncSelected.region && m.region ? { region: m.region } : {}),
+      ...(globalSyncSelected.volumen && m.volumen ? { volumen: m.volumen } : {}),
+      ...(globalSyncSelected.codigoBarra && m.codigoBarra
+        ? { codigoBarra: m.codigoBarra }
+        : {}),
+      ...(globalSyncSelected.codigoBarraCaja && m.codigoBarraCaja
+        ? { codigoBarraCaja: m.codigoBarraCaja }
+        : {}),
+      ...(globalSyncSelected.unidadesPorCaja && m.unidadesPorCaja
+        ? { unidadesPorCaja: m.unidadesPorCaja }
+        : {}),
+      ...(globalSyncSelected.foto && (m.imageDataUrl || m.imageUrl)
+        ? {
+            storeImageDataUrl: m.imageDataUrl || prev.storeImageDataUrl,
+            storeImageUrl: m.imageUrl || prev.storeImageUrl,
+            activeImage: "store" as const,
+            enriched: true,
+          }
+        : {}),
+    }));
+    setGlobalSyncMatch(null);
+    setGlobalSyncStatus(
+      "Campos aplicados en la ficha. Tocá «Guardar cambios» para confirmar."
+    );
+  };
 
   const profile = useMemo(() => getCategoryFieldProfile(form.tipo), [form.tipo]);
 
@@ -1007,7 +1126,7 @@ export default function WineDetailModal({
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
                 <button
                   type="button"
                   onClick={() => {
@@ -1020,15 +1139,30 @@ export default function WineDetailModal({
                       void handleImageSearch();
                     }
                   }}
-                  className="min-h-[42px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center justify-center gap-1.5 transition-colors"
+                  className="min-h-[42px] px-2 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center justify-center gap-1 transition-colors"
                 >
-                  <ImageIcon className="w-4 h-4 text-[#7A1C2E] shrink-0" />
-                  <span>Buscar (10 opc.)</span>
+                  <ImageIcon className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
+                  <span className="truncate">Buscar web</span>
                 </button>
 
-                <label className="min-h-[42px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer">
-                  <Upload className="w-4 h-4 text-[#7A1C2E] shrink-0" />
-                  <span>Subir foto</span>
+                <label className="min-h-[42px] px-2 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center justify-center gap-1 transition-colors cursor-pointer" title="Sacar foto directamente con la cámara del celular">
+                  <Camera className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
+                  <span className="truncate">Cámara</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleUploadMainPhoto(e.target.files?.[0]);
+                      e.currentTarget.value = "";
+                    }}
+                  />
+                </label>
+
+                <label className="min-h-[42px] px-2 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center justify-center gap-1 transition-colors cursor-pointer">
+                  <Upload className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
+                  <span className="truncate">Subir foto</span>
                   <input
                     type="file"
                     accept="image/*"
@@ -1047,7 +1181,7 @@ export default function WineDetailModal({
                   <button
                     type="button"
                     onClick={handleRemoveMainPhoto}
-                    className="col-span-2 min-h-[40px] px-3 rounded-lg border border-red-200 bg-red-50/70 hover:bg-red-100/80 text-xs font-semibold text-[#B91C1C] inline-flex items-center justify-center gap-1.5 transition-colors"
+                    className="col-span-3 min-h-[40px] px-3 rounded-lg border border-red-200 bg-red-50/70 hover:bg-red-100/80 text-xs font-semibold text-[#B91C1C] inline-flex items-center justify-center gap-1.5 transition-colors"
                   >
                     <Trash2 className="w-4 h-4 shrink-0" />
                     <span>
@@ -1526,6 +1660,119 @@ export default function WineDetailModal({
               </label>
             </div>
           </div>
+
+          {/* Selective Global Catalog Update Check */}
+          {!disableGlobalCatalog && (
+            <div className="bg-white border border-[#E6DFD5] rounded-xl p-4 flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Globe className="w-4 h-4 text-[#7A1C2E] shrink-0" />
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#171412]">
+                      Base Global de Productos
+                    </h3>
+                    <p className="text-xs text-[#6E655F]">
+                      Verificá si existen fotos, códigos de barra o ficha más completa sin tocar tu precio, costo ni stock actual.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={checkingGlobal}
+                  onClick={() => void handleCheckGlobalCatalog()}
+                  className="min-h-[38px] px-3.5 rounded-xl border border-[#7A1C2E]/35 bg-[#7A1C2E]/[0.06] hover:bg-[#7A1C2E]/10 text-xs font-semibold text-[#7A1C2E] inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${checkingGlobal ? "animate-spin" : ""}`}
+                  />
+                  <span>
+                    {checkingGlobal
+                      ? "Consultando..."
+                      : "Verificar actualización en Base Global"}
+                  </span>
+                </button>
+              </div>
+
+              {globalSyncStatus && (
+                <p className="rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] px-3 py-2 text-xs text-[#57534E]">
+                  {globalSyncStatus}
+                </p>
+              )}
+
+              {globalSyncMatch && (
+                <div className="rounded-xl border border-[#7A1C2E]/25 bg-[#FAF8F5] p-3.5 flex flex-col gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-[#171412]">
+                      Coincidencia encontrada: <span className="text-[#7A1C2E]">{globalSyncMatch.nombre}</span>
+                    </p>
+                    <span className="text-[11px] font-medium text-[#1E6B43]">
+                      Tu precio, costo y stock actual no se modifican
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                    {(
+                      [
+                        ["foto", "Foto del producto", globalSyncMatch.imageDataUrl || globalSyncMatch.imageUrl ? "Disponible en Base Global" : ""],
+                        ["bodega", "Bodega / Marca", globalSyncMatch.bodega],
+                        ["varietal", "Varietal / Tipo", globalSyncMatch.varietal],
+                        ["cosecha", "Cosecha", globalSyncMatch.cosecha],
+                        ["region", "Región", globalSyncMatch.region],
+                        ["volumen", "Volumen", globalSyncMatch.volumen],
+                        ["codigoBarra", "Código barra unidad", globalSyncMatch.codigoBarra],
+                        ["codigoBarraCaja", "Código barra caja", globalSyncMatch.codigoBarraCaja],
+                        ["unidadesPorCaja", "Unidades por caja", globalSyncMatch.unidadesPorCaja ? String(globalSyncMatch.unidadesPorCaja) : ""],
+                        ["nombre", "Nombre del producto", globalSyncMatch.nombre],
+                      ] as const
+                    )
+                      .filter(([, , val]) => Boolean(val))
+                      .map(([key, label, globalVal]) => (
+                        <label
+                          key={key}
+                          className="flex items-start gap-2 rounded-lg border border-[#E6DFD5] bg-white px-2.5 py-2 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={globalSyncSelected[key]}
+                            onChange={(e) =>
+                              setGlobalSyncSelected((prev) => ({
+                                ...prev,
+                                [key]: e.target.checked,
+                              }))
+                            }
+                            className="mt-0.5 w-3.5 h-3.5 accent-[#7A1C2E]"
+                          />
+                          <div className="min-w-0">
+                            <p className="font-semibold text-[#171412]">{label}</p>
+                            <p className="text-[11px] text-[#6E655F] truncate">
+                              {globalVal}
+                            </p>
+                          </div>
+                        </label>
+                      ))}
+                  </div>
+
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setGlobalSyncMatch(null)}
+                      className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#6E655F]"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleApplyGlobalFields}
+                      className="min-h-[36px] px-3.5 rounded-lg bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Aplicar campos seleccionados</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Independent Variant / Presentation Creator */}
           {!isNewDraft && (

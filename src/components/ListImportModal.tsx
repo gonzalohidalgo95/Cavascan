@@ -66,6 +66,8 @@ interface ListImportModalProps {
   lastPdfSession?: LastPdfSession | null;
   extractProgress?: string | null;
   errorMessage: string | null;
+  partialWarning?: string | null;
+  canRetry?: boolean;
   items: ListImportItem[];
   stats: ListImportStats;
   importWithPrices: boolean;
@@ -94,6 +96,7 @@ interface ListImportModalProps {
   onConfirmSelected: () => void;
   onCancelImport: () => void;
   onReset: () => void;
+  onRetry?: () => void;
   onClose: () => void;
   onGoToInventory: () => void;
   onConfirmPdfRange?: (startPage: number, endPage: number, useTextFast: boolean) => void;
@@ -107,6 +110,8 @@ export default function ListImportModal({
   lastPdfSession,
   extractProgress,
   errorMessage,
+  partialWarning,
+  canRetry,
   items,
   stats,
   importWithPrices,
@@ -132,6 +137,7 @@ export default function ListImportModal({
   onConfirmSelected,
   onCancelImport,
   onReset,
+  onRetry,
   onClose,
   onGoToInventory,
   onConfirmPdfRange,
@@ -199,6 +205,11 @@ export default function ListImportModal({
 
         {/* Body */}
         <div className="overflow-y-auto flex-1 p-5 flex flex-col gap-4">
+          <div className="bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3 rounded-xl text-xs flex items-center gap-2.5">
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>Los servicios de escaneo pueden fallar momentáneamente, estamos trabajando en mejoras.</span>
+          </div>
+
           <input
             ref={fileInputRef}
             type="file"
@@ -280,9 +291,21 @@ export default function ListImportModal({
               </div>
 
               {phase === "error" && errorMessage && (
-                <div className="bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] rounded-xl p-3.5 flex items-start gap-2.5 text-xs leading-relaxed">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{errorMessage}</span>
+                <div className="bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs leading-relaxed">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{errorMessage}</span>
+                  </div>
+                  {canRetry && onRetry && (
+                    <button
+                      type="button"
+                      onClick={onRetry}
+                      className="min-h-[34px] px-3 rounded-lg bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] inline-flex items-center gap-1.5 shrink-0 self-end sm:self-center"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Reintentar lectura</span>
+                    </button>
+                  )}
                 </div>
               )}
             </>
@@ -424,6 +447,12 @@ export default function ListImportModal({
 
           {phase === "review" && items.length > 0 && (
             <>
+              {partialWarning && (
+                <div className="bg-[#FFFBEB] border border-[#FCD34D] text-[#92400E] rounded-xl px-4 py-3 flex items-start gap-2.5 text-xs leading-relaxed">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{partialWarning}</span>
+                </div>
+              )}
               {lastPdfSession &&
                 lastPdfSession.lastProcessedPage < lastPdfSession.totalPages &&
                 onProcessNextPdfBatch && (

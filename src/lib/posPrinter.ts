@@ -26,6 +26,7 @@ export const DEFAULT_POS_TICKET_TEMPLATE: PosTicketTemplate = {
   autoCut: true,
   transferAlias: "",
   nextTicketNumber: 1,
+  nextQuoteNumber: 1,
 };
 
 export function sanitizePosTicketTemplate(
@@ -74,6 +75,12 @@ export function sanitizePosTicketTemplate(
       raw.nextTicketNumber >= 1
         ? Math.min(99_999_999, Math.round(raw.nextTicketNumber))
         : base.nextTicketNumber,
+    nextQuoteNumber:
+      typeof raw.nextQuoteNumber === "number" &&
+      Number.isFinite(raw.nextQuoteNumber) &&
+      raw.nextQuoteNumber >= 1
+        ? Math.min(99_999_999, Math.round(raw.nextQuoteNumber))
+        : base.nextQuoteNumber ?? 1,
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : undefined,
   };
 }

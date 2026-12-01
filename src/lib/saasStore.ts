@@ -20,6 +20,7 @@ import {
   subscribeResilientDoc,
   subscribeResilientQuery,
 } from "./firebase";
+import { idbGetTenantSnapshot, idbSaveTenantSnapshot } from "../db/localDb";
 import { sanitizeFirestoreId } from "./firestoreStore";
 import {
   DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS,
@@ -34,6 +35,7 @@ import {
   type PlanRequest,
   type PlanRequestStatus,
   type ResolvedTenantSession,
+  type SaasGlobalConfig,
   type SaasModuleFlags,
   type SaasPlanId,
   type SaasTenant,
@@ -86,12 +88,31 @@ export function saveCachedTenantSession(
   userUid: string,
   session: ResolvedTenantSession
 ): void {
-  if (typeof localStorage === "undefined" || !userUid) return;
-  try {
-    localStorage.setItem(`${SESSION_CACHE_PREFIX}${userUid}`, JSON.stringify(session));
-  } catch {
-    // Ignore storage quota
+  if (!userUid) return;
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(`${SESSION_CACHE_PREFIX}${userUid}`, JSON.stringify(session));
+    } catch {
+      // Ignore storage quota
+    }
   }
+  void idbSaveTenantSnapshot(userUid, "authTenantSession", session);
+}
+
+export async function loadCachedTenantSessionAsync(
+  userUid: string
+): Promise<ResolvedTenantSession | null> {
+  const fromLs = loadCachedTenantSession(userUid);
+  if (fromLs) return fromLs;
+  if (!userUid) return null;
+  const fromIdb = await idbGetTenantSnapshot<ResolvedTenantSession>(
+    userUid,
+    "authTenantSession"
+  );
+  if (fromIdb && typeof fromIdb.cuentaPadreId === "string") {
+    return fromIdb;
+  }
+  return null;
 }
 
 export function loadCachedSaasTenant(tenantUid: string): SaasTenant | null {
@@ -108,12 +129,31 @@ export function loadCachedSaasTenant(tenantUid: string): SaasTenant | null {
 }
 
 export function saveCachedSaasTenant(tenantUid: string, tenant: SaasTenant): void {
-  if (typeof localStorage === "undefined" || !tenantUid) return;
-  try {
-    localStorage.setItem(`${TENANT_CACHE_PREFIX}${tenantUid}`, JSON.stringify(tenant));
-  } catch {
-    // Ignore storage quota
+  if (!tenantUid) return;
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(`${TENANT_CACHE_PREFIX}${tenantUid}`, JSON.stringify(tenant));
+    } catch {
+      // Ignore storage quota
+    }
   }
+  void idbSaveTenantSnapshot(tenantUid, "authSaasTenant", tenant);
+}
+
+export async function loadCachedSaasTenantAsync(
+  tenantUid: string
+): Promise<SaasTenant | null> {
+  const fromLs = loadCachedSaasTenant(tenantUid);
+  if (fromLs) return fromLs;
+  if (!tenantUid) return null;
+  const fromIdb = await idbGetTenantSnapshot<SaasTenant>(
+    tenantUid,
+    "authSaasTenant"
+  );
+  if (fromIdb && typeof fromIdb.ownerUid === "string") {
+    return fromIdb;
+  }
+  return null;
 }
 
 function docToSaasTenant(id: string, data: Record<string, unknown>): SaasTenant {
@@ -199,6 +239,9 @@ function docToSaasTenant(id: string, data: Record<string, unknown>): SaasTenant 
     limite_productos: clampInt(data.limite_productos, 0, 100_000, 150),
     limite_ventas_mes: clampInt(data.limite_ventas_mes, 0, 1_000_000, 300),
     limite_empleados: clampInt(data.limite_empleados, 0, 500, 2),
+    disablePdfArticleImport: Boolean(data.disablePdfArticleImport),
+    disablePhotoPurchaseImport: Boolean(data.disablePhotoPurchaseImport),
+    disableGlobalCatalog: Boolean(data.disableGlobalCatalog),
     notes: clampStr(data.notes, 1000),
     createdAt: tsToIso(data.createdAt),
     updatedAt: tsToIso(data.updatedAt),
@@ -318,6 +361,10 @@ export async function resolveUserTenantSession(
     return fallbackOwner;
   }
 
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return (await loadCachedTenantSessionAsync(user.uid)) ?? fallbackOwner;
+  }
+
   const empPath = `employeeDirectory/${emailLower}`;
   try {
     const empSnap = await getDoc(doc(db, "employeeDirectory", emailLower));
@@ -344,10 +391,10 @@ export async function resolveUserTenantSession(
     return fallbackOwner;
   } catch (err) {
     if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) {
-      return loadCachedTenantSession(user.uid) ?? fallbackOwner;
+      return (await loadCachedTenantSessionAsync(user.uid)) ?? fallbackOwner;
     }
     console.warn(`Employee lookup warning (${empPath}):`, err);
-    return loadCachedTenantSession(user.uid) ?? fallbackOwner;
+    return (await loadCachedTenantSessionAsync(user.uid)) ?? fallbackOwner;
   }
 }
 
@@ -391,6 +438,10 @@ export async function ensureSaasTenantForOwner(
     updatedAt: nowIso,
   };
 
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return (await loadCachedSaasTenantAsync(safeUid)) ?? localFallback;
+  }
+
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
@@ -418,7 +469,7 @@ export async function ensureSaasTenantForOwner(
     return localFallback;
   } catch (err) {
     if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) {
-      return loadCachedSaasTenant(safeUid) ?? localFallback;
+      return (await loadCachedSaasTenantAsync(safeUid)) ?? localFallback;
     }
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -558,6 +609,9 @@ export async function updateSaasTenantBySuperAdmin(
       limite_productos: clampInt(tenant.limite_productos, 0, 100_000, 150),
       limite_ventas_mes: clampInt(tenant.limite_ventas_mes, 0, 1_000_000, 300),
       limite_empleados: clampInt(tenant.limite_empleados, 0, 500, 1),
+      disablePdfArticleImport: Boolean(tenant.disablePdfArticleImport),
+      disablePhotoPurchaseImport: Boolean(tenant.disablePhotoPurchaseImport),
+      disableGlobalCatalog: Boolean(tenant.disableGlobalCatalog),
       notes: clampStr(tenant.notes, 1000),
       updatedAt: serverTimestamp(),
     };
@@ -574,6 +628,90 @@ export async function updateSaasTenantBySuperAdmin(
         createdAt: serverTimestamp(),
       });
     }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function updateTenantGlobalCatalogSetting(
+  tenantUid: string,
+  disableGlobalCatalog: boolean
+): Promise<void> {
+  const safeUid = sanitizeFirestoreId(tenantUid, "user");
+  const path = `saasTenants/${safeUid}`;
+  try {
+    await updateDoc(doc(db, "saasTenants", safeUid), {
+      disableGlobalCatalog: Boolean(disableGlobalCatalog),
+      updatedAt: serverTimestamp(),
+    });
+    const cached = loadCachedSaasTenant(safeUid);
+    if (cached) {
+      saveCachedSaasTenant(safeUid, {
+        ...cached,
+        disableGlobalCatalog: Boolean(disableGlobalCatalog),
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export function subscribeSaasGlobalConfig(
+  onData: (config: SaasGlobalConfig) => void,
+  onError: (err: unknown) => void
+): () => void {
+  const path = "saasPlatformConfig/global";
+  return subscribeResilientDoc(
+    doc(db, "saasPlatformConfig", "global"),
+    (snap) => {
+      if (!snap.exists()) {
+        onData({
+          disablePdfArticleImportGlobal: false,
+          disablePhotoPurchaseImportGlobal: false,
+          disableGlobalCatalogGlobal: false,
+          updatedAt: new Date().toISOString(),
+        });
+        return;
+      }
+      const data = snap.data() as Record<string, unknown>;
+      onData({
+        disablePdfArticleImportGlobal: Boolean(data.disablePdfArticleImportGlobal),
+        disablePhotoPurchaseImportGlobal: Boolean(data.disablePhotoPurchaseImportGlobal),
+        disableGlobalCatalogGlobal: Boolean(data.disableGlobalCatalogGlobal),
+        updatedAt: tsToIso(data.updatedAt),
+      });
+    },
+    (err) => {
+      if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) {
+        onData({
+          disablePdfArticleImportGlobal: false,
+          disablePhotoPurchaseImportGlobal: false,
+          disableGlobalCatalogGlobal: false,
+          updatedAt: new Date().toISOString(),
+        });
+        return;
+      }
+      onError(err);
+    },
+    path
+  );
+}
+
+export async function updateSaasGlobalConfig(config: {
+  disablePdfArticleImportGlobal: boolean;
+  disablePhotoPurchaseImportGlobal: boolean;
+  disableGlobalCatalogGlobal?: boolean;
+}): Promise<void> {
+  const path = "saasPlatformConfig/global";
+  try {
+    const ref = doc(db, "saasPlatformConfig", "global");
+    await setDoc(ref, {
+      disablePdfArticleImportGlobal: Boolean(config.disablePdfArticleImportGlobal),
+      disablePhotoPurchaseImportGlobal: Boolean(config.disablePhotoPurchaseImportGlobal),
+      disableGlobalCatalogGlobal: Boolean(config.disableGlobalCatalogGlobal),
+      updatedAt: serverTimestamp(),
+    }, { merge: true });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }

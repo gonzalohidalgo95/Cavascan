@@ -21,6 +21,8 @@ import {
   subscribePlanRequests,
   updatePlanRequestBySuperAdmin,
   updateSaasTenantBySuperAdmin,
+  subscribeSaasGlobalConfig,
+  updateSaasGlobalConfig,
 } from "../lib/saasStore";
 import { formatFirestoreUserError } from "../lib/firebase";
 import { formatARS } from "../lib/storage";
@@ -33,6 +35,7 @@ import {
   type GranularPermissionsMap,
   type PlanRequest,
   type PlanRequestStatus,
+  type SaasGlobalConfig,
   type SaasModuleFlags,
   type SaasPlanId,
   type SaasTenant,
@@ -99,6 +102,11 @@ const MODULE_LABELS: Array<{
     title: "Módulo de Empleados",
     desc: "Habilita vinculación y gestión de personal.",
   },
+  {
+    key: "quotes",
+    title: "Módulo de Presupuestos",
+    desc: "Habilita emisión de presupuestos (PDF/A4/80mm) y paso a Caja POS.",
+  },
 ];
 
 export default function SuperAdminView({
@@ -154,6 +162,40 @@ export default function SuperAdminView({
   const [selectedTenantUid, setSelectedTenantUid] = useState<string | null>(null);
   const [draft, setDraft] = useState<SaasTenant | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
+
+  const [globalConfig, setGlobalConfig] = useState<SaasGlobalConfig>({
+    disablePdfArticleImportGlobal: false,
+    disablePhotoPurchaseImportGlobal: false,
+    disableGlobalCatalogGlobal: false,
+    updatedAt: "",
+  });
+  const [savingGlobalConfig, setSavingGlobalConfig] = useState(false);
+
+  const handleSaveGlobalConfig = async () => {
+    setSavingGlobalConfig(true);
+    setErrorMsg(null);
+    try {
+      await updateSaasGlobalConfig({
+        disablePdfArticleImportGlobal: globalConfig.disablePdfArticleImportGlobal,
+        disablePhotoPurchaseImportGlobal: globalConfig.disablePhotoPurchaseImportGlobal,
+        disableGlobalCatalogGlobal: Boolean(globalConfig.disableGlobalCatalogGlobal),
+      });
+      setFeedbackMsg("Configuración global de funciones guardada correctamente.");
+    } catch (err) {
+      setErrorMsg(formatFirestoreUserError(err, "Error al guardar configuración global."));
+    } finally {
+      setSavingGlobalConfig(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isAuthorized) return;
+    const unsubGlobal = subscribeSaasGlobalConfig(
+      (cfg) => setGlobalConfig(cfg),
+      (err) => console.warn("Global config warning:", err)
+    );
+    return () => unsubGlobal();
+  }, [isAuthorized]);
 
   useEffect(() => {
     if (!isAuthorized) return;
@@ -507,6 +549,90 @@ export default function SuperAdminView({
           </button>
         </div>
       )}
+
+      {/* Global Scan & Import Control Card */}
+      <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 mb-5 flex flex-col gap-4">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <SlidersHorizontal className="w-5 h-5 text-[#7A1C2E]" />
+            <div>
+              <h3 className="text-sm font-bold text-[#171412]">
+                Control Global de Escaneo IA y Carga por PDF/Foto
+              </h3>
+              <p className="text-xs text-[#6E655F]">
+                Si desactivás globalmente una opción, desaparecerá para todas las empresas. También podés desactivarla empresa por empresa en su ficha individual.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={savingGlobalConfig}
+            onClick={() => void handleSaveGlobalConfig()}
+            className="min-h-[38px] px-4 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-60"
+          >
+            {savingGlobalConfig && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+            <span>Guardar Global</span>
+          </button>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-[#F2EEE8]">
+          <label className="flex items-center gap-3 p-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={globalConfig.disablePdfArticleImportGlobal}
+              onChange={(e) =>
+                setGlobalConfig({ ...globalConfig, disablePdfArticleImportGlobal: e.target.checked })
+              }
+              className="w-4 h-4 rounded text-[#7A1C2E] focus:ring-[#7A1C2E]"
+            />
+            <div className="flex flex-col">
+              <span className="text-xs font-semibold text-[#171412]">
+                Desactivar Carga de Artículos por PDF (Global)
+              </span>
+              <span className="text-[10px] text-[#6E655F]">
+                Oculta el escaneo/importación de artículos por PDF en todo el sistema.
+              </span>
+            </div>
+          </label>
+
+          <label className="flex items-center gap-3 p-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={globalConfig.disablePhotoPurchaseImportGlobal}
+              onChange={(e) =>
+                setGlobalConfig({ ...globalConfig, disablePhotoPurchaseImportGlobal: e.target.checked })
+              }
+              className="w-4 h-4 rounded text-[#7A1C2E] focus:ring-[#7A1C2E]"
+            />
+            <div className="flex flex-col">
+              <span className="text-xs font-semibold text-[#171412]">
+                Desactivar Carga de Compras por Foto/PDF (Global)
+              </span>
+              <span className="text-[10px] text-[#6E655F]">
+                Oculta el escaneo de facturas de compra en todo el sistema.
+              </span>
+            </div>
+          </label>
+
+          <label className="flex items-center gap-3 p-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(globalConfig.disableGlobalCatalogGlobal)}
+              onChange={(e) =>
+                setGlobalConfig({ ...globalConfig, disableGlobalCatalogGlobal: e.target.checked })
+              }
+              className="w-4 h-4 rounded text-[#7A1C2E] focus:ring-[#7A1C2E]"
+            />
+            <div className="flex flex-col">
+              <span className="text-xs font-semibold text-[#171412]">
+                Desactivar Base Global de Productos (Global)
+              </span>
+              <span className="text-[10px] text-[#6E655F]">
+                Oculta el sub-anexo Base Global para todas las empresas de la plataforma.
+              </span>
+            </div>
+          </label>
+        </div>
+      </div>
 
       {subTab === "tenants" ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -927,6 +1053,53 @@ export default function SuperAdminView({
                       }
                       className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#7A1C2E]"
                     />
+                  </div>
+                </div>
+
+                {/* Per-Tenant Scan / Import Disabling */}
+                <div className="flex flex-col gap-2 pt-3 border-t border-[#E6DFD5]">
+                  <h3 className="text-xs font-bold text-[#171412] uppercase tracking-wider">
+                    Disponibilidad de Escaneo e Importación (Excepción para este comercio)
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <label className="flex items-center gap-2.5 p-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(draft.disablePdfArticleImport)}
+                        onChange={(e) => setDraft({ ...draft, disablePdfArticleImport: e.target.checked })}
+                        className="w-4 h-4 rounded text-[#7A1C2E] focus:ring-[#7A1C2E]"
+                      />
+                      <div className="flex flex-col">
+                        <span className="text-xs font-semibold text-[#171412]">Desactivar Carga por PDF</span>
+                        <span className="text-[10px] text-[#6E655F]">Oculta el importador de artículos por PDF</span>
+                      </div>
+                    </label>
+
+                    <label className="flex items-center gap-2.5 p-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(draft.disablePhotoPurchaseImport)}
+                        onChange={(e) => setDraft({ ...draft, disablePhotoPurchaseImport: e.target.checked })}
+                        className="w-4 h-4 rounded text-[#7A1C2E] focus:ring-[#7A1C2E]"
+                      />
+                      <div className="flex flex-col">
+                        <span className="text-xs font-semibold text-[#171412]">Desactivar Carga de Compras (Foto/PDF)</span>
+                        <span className="text-[10px] text-[#6E655F]">Oculta el escaneo de facturas de compra</span>
+                      </div>
+                    </label>
+
+                    <label className="flex items-center gap-2.5 p-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(draft.disableGlobalCatalog)}
+                        onChange={(e) => setDraft({ ...draft, disableGlobalCatalog: e.target.checked })}
+                        className="w-4 h-4 rounded text-[#7A1C2E] focus:ring-[#7A1C2E]"
+                      />
+                      <div className="flex flex-col">
+                        <span className="text-xs font-semibold text-[#171412]">Desactivar Base Global</span>
+                        <span className="text-[10px] text-[#6E655F]">Oculta el sub-anexo Base Global para este comercio</span>
+                      </div>
+                    </label>
                   </div>
                 </div>
 

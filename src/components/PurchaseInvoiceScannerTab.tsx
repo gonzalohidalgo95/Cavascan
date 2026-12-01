@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   AlertTriangle,
   Building2,
   Camera,
@@ -681,6 +682,11 @@ export default function PurchaseInvoiceScannerTab({
 
   return (
     <div className="flex flex-col gap-5">
+      <div className="bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3 rounded-xl text-xs flex items-center gap-2.5">
+        <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+        <span>Los servicios de escaneo pueden fallar momentáneamente, estamos trabajando en mejoras.</span>
+      </div>
+
       {/* Capture Station */}
       <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -981,7 +987,110 @@ export default function PurchaseInvoiceScannerTab({
 
       {/* Reconciliation Workspace */}
       {scanResult && stage === "ready" && (
-        <div className="grid grid-cols-1 xl:grid-cols-[1fr_360px] gap-5 items-start">
+        <div className="grid grid-cols-1 xl:grid-cols-[360px_1fr] gap-5 items-start">
+          {/* Left Column: Preview + Fiscal Reconciliation + Apply CTA (Annexes) */}
+          <aside className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4 xl:sticky xl:top-20">
+            <h3 className="text-sm font-semibold text-[#171412] border-b border-[#F2EEE8] pb-2.5">
+              Cuadre fiscal y transferencia
+            </h3>
+
+            {selectedPage && selectedPage.mimeType !== "application/pdf" && (
+              <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] overflow-hidden">
+                <img
+                  src={selectedPage.dataUrl}
+                  alt={selectedPage.label}
+                  className="w-full max-h-56 object-contain bg-white"
+                />
+                <div className="px-3 py-1.5 text-[11px] font-mono tabular-nums text-[#6E655F] border-t border-[#E6DFD5] flex items-center justify-between">
+                  <span className="truncate">{selectedPage.label}</span>
+                  <span>
+                    {selectedPageIdx + 1}/{pages.length}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-col gap-2 text-xs">
+              <div className="flex items-center justify-between text-[#6E655F]">
+                <span>Subtotal Neto calculado</span>
+                <span className="font-mono tabular-nums font-semibold text-[#171412]">
+                  {formatARS(liveTotals.netSubtotal)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-[#6E655F]">
+                <span>Total impuestos</span>
+                <span className="font-mono tabular-nums font-semibold text-[#171412]">
+                  {formatARS(liveTotals.taxTotal)}
+                </span>
+              </div>
+              <div className="flex items-baseline justify-between pt-2 border-t border-[#F2EEE8]">
+                <span className="font-bold text-[#171412]">Total calculado</span>
+                <span className="text-xl font-mono tabular-nums font-bold text-[#7A1C2E]">
+                  {formatARS(liveTotals.total)}
+                </span>
+              </div>
+              {printedTotal > 0 && (
+                <>
+                  <div className="flex items-center justify-between text-[#6E655F] pt-1">
+                    <span>Total impreso en comprobante</span>
+                    <span className="font-mono tabular-nums font-semibold text-[#171412]">
+                      {formatARS(printedTotal)}
+                    </span>
+                  </div>
+                  <div
+                    className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-xs font-medium ${
+                      Math.abs(totalDifference) <= 5
+                        ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#1E6B43]"
+                        : "border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]"
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {Math.abs(totalDifference) <= 5 ? (
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      ) : (
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                      )}
+                      <span>
+                        {Math.abs(totalDifference) <= 5
+                          ? "Cuadre exacto"
+                          : "Diferencia a revisar"}
+                      </span>
+                    </span>
+                    <span className="font-mono tabular-nums font-bold">
+                      {totalDifference >= 0 ? "+" : ""}
+                      {formatARS(totalDifference)}
+                    </span>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {newArticlesCount > 0 && (
+              <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-[11px] text-[#92400E]">
+                Se crearán automáticamente <strong>{newArticlesCount} artículo(s)</strong> nuevos en tu inventario al aplicar.
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={applying || includedCount === 0}
+              onClick={() => void handleApplyToRegister()}
+              className="min-h-[46px] px-4 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-45 transition-colors whitespace-nowrap"
+            >
+              {applying ? (
+                <RefreshCw className="w-4 h-4 animate-spin" />
+              ) : (
+                <Check className="w-4 h-4" />
+              )}
+              <span>
+                {applying
+                  ? "Creando artículos y pasando..."
+                  : "Aplicar al registro de compras"}
+              </span>
+            </button>
+          </aside>
+
+          {/* Right Column: Supplier & Items */}
           <div className="flex flex-col gap-5">
             {/* 1. Supplier & Fiscal Header */}
             <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4">
@@ -1944,108 +2053,6 @@ export default function PurchaseInvoiceScannerTab({
               </div>
             </div>
           </div>
-
-          {/* Right Column: Preview + Fiscal Reconciliation + Apply CTA */}
-          <aside className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4 xl:sticky xl:top-20">
-            <h3 className="text-sm font-semibold text-[#171412] border-b border-[#F2EEE8] pb-2.5">
-              Cuadre fiscal y transferencia
-            </h3>
-
-            {selectedPage && selectedPage.mimeType !== "application/pdf" && (
-              <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] overflow-hidden">
-                <img
-                  src={selectedPage.dataUrl}
-                  alt={selectedPage.label}
-                  className="w-full max-h-56 object-contain bg-white"
-                />
-                <div className="px-3 py-1.5 text-[11px] font-mono tabular-nums text-[#6E655F] border-t border-[#E6DFD5] flex items-center justify-between">
-                  <span className="truncate">{selectedPage.label}</span>
-                  <span>
-                    {selectedPageIdx + 1}/{pages.length}
-                  </span>
-                </div>
-              </div>
-            )}
-
-            <div className="flex flex-col gap-2 text-xs">
-              <div className="flex items-center justify-between text-[#6E655F]">
-                <span>Subtotal Neto calculado</span>
-                <span className="font-mono tabular-nums font-semibold text-[#171412]">
-                  {formatARS(liveTotals.netSubtotal)}
-                </span>
-              </div>
-              <div className="flex items-center justify-between text-[#6E655F]">
-                <span>Total impuestos</span>
-                <span className="font-mono tabular-nums font-semibold text-[#171412]">
-                  {formatARS(liveTotals.taxTotal)}
-                </span>
-              </div>
-              <div className="flex items-baseline justify-between pt-2 border-t border-[#F2EEE8]">
-                <span className="font-bold text-[#171412]">Total calculado</span>
-                <span className="text-xl font-mono tabular-nums font-bold text-[#7A1C2E]">
-                  {formatARS(liveTotals.total)}
-                </span>
-              </div>
-              {printedTotal > 0 && (
-                <>
-                  <div className="flex items-center justify-between text-[#6E655F] pt-1">
-                    <span>Total impreso en comprobante</span>
-                    <span className="font-mono tabular-nums font-semibold text-[#171412]">
-                      {formatARS(printedTotal)}
-                    </span>
-                  </div>
-                  <div
-                    className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 text-xs font-medium ${
-                      Math.abs(totalDifference) <= 5
-                        ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#1E6B43]"
-                        : "border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]"
-                    }`}
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      {Math.abs(totalDifference) <= 5 ? (
-                        <CheckCircle2 className="w-4 h-4 shrink-0" />
-                      ) : (
-                        <AlertTriangle className="w-4 h-4 shrink-0" />
-                      )}
-                      <span>
-                        {Math.abs(totalDifference) <= 5
-                          ? "Cuadre exacto"
-                          : "Diferencia a revisar"}
-                      </span>
-                    </span>
-                    <span className="font-mono tabular-nums font-bold">
-                      {totalDifference >= 0 ? "+" : ""}
-                      {formatARS(totalDifference)}
-                    </span>
-                  </div>
-                </>
-              )}
-            </div>
-
-            {newArticlesCount > 0 && (
-              <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-[11px] text-[#92400E]">
-                Se crearán automáticamente <strong>{newArticlesCount} artículo(s)</strong> nuevos en tu inventario al aplicar.
-              </div>
-            )}
-
-            <button
-              type="button"
-              disabled={applying || includedCount === 0}
-              onClick={() => void handleApplyToRegister()}
-              className="min-h-[46px] px-4 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-45 transition-colors whitespace-nowrap"
-            >
-              {applying ? (
-                <RefreshCw className="w-4 h-4 animate-spin" />
-              ) : (
-                <Check className="w-4 h-4" />
-              )}
-              <span>
-                {applying
-                  ? "Creando artículos y pasando..."
-                  : "Aplicar al registro de compras"}
-              </span>
-            </button>
-          </aside>
         </div>
       )}
     </div>

@@ -10,6 +10,7 @@ import {
    CreditCard,
   Download,
   FileText,
+  Globe,
   History,
   Keyboard,
   Package,
@@ -50,6 +51,7 @@ interface HowToUseViewProps {
 
 const GUIDE_SECTIONS = [
   { id: "guia-articulos", label: "1. Artículos y Precios" },
+  { id: "guia-base-global", label: "1b. Base Global" },
   { id: "guia-proveedores", label: "2. Proveedores y Cheques" },
   { id: "guia-compras", label: "3. Compras y Stock" },
   { id: "guia-pos", label: "4. Caja POS, Bonos y Último Pedido" },
@@ -246,6 +248,86 @@ export default function HowToUseView({ onNavigate }: HowToUseViewProps) {
                 <CheckCircle2 className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
                 <span>
                   <strong className="text-[#171412]">Escáner de Lotes y Archivos:</strong> Podés usar la cámara de tu celular para escanear etiquetas o importar listas completas en PDF / foto con extracción automática de productos.
+                </span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      {/* SECTION 1B: BASE GLOBAL */}
+      <section
+        id="guia-base-global"
+        className="scroll-mt-20 bg-white border border-[#E6DFD5] rounded-2xl p-5 sm:p-6 flex flex-col gap-4 shadow-2xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F2EEE8] pb-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center shrink-0">
+              <Globe className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="font-editorial text-2xl font-bold text-[#171412]">
+                Base Global de Productos (Sub-anexo de Artículos)
+              </h2>
+              <p className="text-xs text-[#6E655F]">
+                Catálogo compartido a pantalla completa para buscar por artículo o bodega e importar directo a tu inventario.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate("articles", { articlesSubTab: "global_catalog" })}
+            className="min-h-[38px] px-3.5 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] inline-flex items-center gap-1.5"
+          >
+            <span>Abrir Base Global</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-[#6E655F] leading-relaxed">
+          <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-2">
+            <h3 className="font-bold text-[#171412] text-sm">Cómo buscar e importar sin salir de la pestaña</h3>
+            <ul className="flex flex-col gap-1.5">
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
+                <span>
+                  Ingresá desde la barra lateral izquierda en <strong className="text-[#171412]">Artículos → Base Global</strong> para abrir el catálogo a pantalla completa.
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
+                <span>
+                  Usá el buscador por nombre, varietal o código de barras, o elegí una <strong className="text-[#171412]">Bodega</strong> en el filtro desplegable.
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
+                <span>
+                  Marcá artículos uno por uno o tocá <strong className="text-[#171412]">Seleccionar bodega completa</strong>. Elegí si importar solo datos o incluir precio de referencia y stock inicial, y presioná <strong className="text-[#171412]">Importar seleccionados</strong>.
+                </span>
+              </li>
+            </ul>
+          </div>
+
+          <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-2">
+            <h3 className="font-bold text-[#171412] text-sm">Edición posterior y control de activación</h3>
+            <ul className="flex flex-col gap-1.5">
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#1E6B43] shrink-0 mt-0.5" />
+                <span>
+                  Al importar no salís de la pantalla: podés seguir buscando otras bodegas y luego ir a <strong className="text-[#171412]">Artículos → Inventario</strong> para completar costos, márgenes y precios uno por uno.
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#1E6B43] shrink-0 mt-0.5" />
+                <span>
+                  Los productos nuevos o actualizados por la administración principal se mantienen sincronizados en la Base Global con sus fotos y fichas.
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#1E6B43] shrink-0 mt-0.5" />
+                <span>
+                  El dueño puede habilitar o deshabilitar este sub-anexo desde <strong className="text-[#171412]">Configuración del Comercio (Admin)</strong>, y el Super Administrador puede hacerlo de forma global o por empresa desde la <strong className="text-[#171412]">Consola SaaS</strong>.
                 </span>
               </li>
             </ul>

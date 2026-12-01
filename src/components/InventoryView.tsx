@@ -1,7 +1,9 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
   Camera,
   Check,
   CheckSquare,
@@ -23,6 +25,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ScanBarcode,
   Search,
   ShieldCheck,
   SlidersHorizontal,
@@ -35,6 +38,7 @@ import {
 } from "lucide-react";
 import {
   appendWinePriceHistoryIfChanged,
+  computePriceFromCostAndMarkup,
   getAvailableArticleCategories,
   type BackgroundScanJob,
   type CustomWineList,
@@ -44,6 +48,7 @@ import {
   type WineCategory,
   type WineItem,
 } from "../types/wine";
+import { generateInternalSku, normalizeBarcode } from "../lib/barcodeUtils";
 import type { Supplier } from "../types/erp";
 import type { PromotionRule } from "../types/promotions";
 import {
@@ -75,6 +80,7 @@ interface BackgroundJobStats {
   scanning: number;
   enriching: number;
   confirmDuplicate?: number;
+  confirmGlobal?: number;
   inProgress: number;
   scanPipelineCount: number;
   done: number;
@@ -121,6 +127,11 @@ interface InventoryViewProps {
     decision: "add_new" | "merge_existing"
   ) => void;
   onReviewDuplicateJob?: (jobId: string) => void;
+  onResolveGlobalJob?: (
+    jobId: string,
+    decision: "incorporate_with_price" | "incorporate_without_price" | "keep_scanned"
+  ) => void;
+  onReviewGlobalJob?: (jobId: string) => void;
   onRetryJob?: (jobId: string) => void;
   onRetryAllErrorJobs?: () => void;
   onManualLoadJob?: (job: BackgroundScanJob) => void;
@@ -144,6 +155,9 @@ interface InventoryViewProps {
   };
   readOnlyEmployee?: boolean;
   promotions?: PromotionRule[];
+  pendingPricingFocusIds?: string[];
+  onClearPendingPricingFocus?: () => void;
+  openPendingWizardToken?: number;
 }
 
 
@@ -356,6 +370,8 @@ export default function InventoryView({
   backgroundStats,
   onResolveDuplicateJob,
   onReviewDuplicateJob,
+  onResolveGlobalJob,
+  onReviewGlobalJob,
   onRetryJob,
   onRetryAllErrorJobs,
   onManualLoadJob,
@@ -372,6 +388,9 @@ export default function InventoryView({
   listImportStatus,
   readOnlyEmployee = false,
   promotions = [],
+  pendingPricingFocusIds = [],
+  onClearPendingPricingFocus,
+  openPendingWizardToken = 0,
 }: InventoryViewProps) {
   const [search, setSearch] = useState("");
   const [wineryFilter, setWineryFilter] = useState<string>("all");
@@ -420,6 +439,22 @@ export default function InventoryView({
   const desktopQuickInputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
   const mobileQuickInputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
 
+  // 1-by-1 Guided Pricing & Metadata Assistant
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardQueueIds, setWizardQueueIds] = useState<string[]>([]);
+  const [wizardIndex, setWizardIndex] = useState(0);
+  const [wizardNombre, setWizardNombre] = useState("");
+  const [wizardBodega, setWizardBodega] = useState("");
+  const [wizardVarietal, setWizardVarietal] = useState("");
+  const [wizardVolumen, setWizardVolumen] = useState("");
+  const [wizardBarcode, setWizardBarcode] = useState("");
+  const [wizardStock, setWizardStock] = useState("1");
+  const [wizardCost, setWizardCost] = useState("");
+  const [wizardMargin, setWizardMargin] = useState("50");
+  const [wizardRetail, setWizardRetail] = useState("");
+  const [wizardWholesale, setWizardWholesale] = useState("");
+  const [wizardSavedCount, setWizardSavedCount] = useState(0);
+
   const catalogPublicPath = getCatalogPublicPath(
     publishedCatalog?.catalogId || DEFAULT_PUBLIC_CATALOG_ID,
     publishedCatalog?.storeName || PUBLIC_STORE_NAME
@@ -461,12 +496,26 @@ export default function InventoryView({
 
   const wineIdSet = useMemo(() => new Set(wines.map((w) => w.id)), [wines]);
 
+  const pendingFocusSet = useMemo(
+    () => new Set(pendingPricingFocusIds),
+    [pendingPricingFocusIds]
+  );
+
   // In selectionMode we show all wines so the user can freely pick from full catalog
   const scopedWines = useMemo(() => {
-    if (selectionMode !== null || !activeCustomList) return wines;
-    const memberSet = new Set(activeCustomList.wineIds);
-    return wines.filter((w) => memberSet.has(w.id));
-  }, [activeCustomList, selectionMode, wines]);
+    let base = wines;
+    if (selectionMode === null && activeCustomList) {
+      const memberSet = new Set(activeCustomList.wineIds);
+      base = base.filter((w) => memberSet.has(w.id));
+    }
+    if (selectionMode === null && pendingFocusSet.size > 0) {
+      const focused = base.filter((w) => pendingFocusSet.has(w.id));
+      if (focused.length > 0) {
+        return focused;
+      }
+    }
+    return base;
+  }, [activeCustomList, pendingFocusSet, selectionMode, wines]);
 
   const supplierNameById = useMemo(
     () => new Map(suppliers.map((s) => [s.id, s.name])),
@@ -659,6 +708,172 @@ export default function InventoryView({
     () => new Map(wines.map((w) => [w.id, w])),
     [wines]
   );
+
+  const incompleteScopedWines = useMemo(
+    () =>
+      scopedWines.filter(
+        (w) =>
+          w.precio === null ||
+          w.costo === null ||
+          !w.codigoBarra?.trim() ||
+          pendingFocusSet.has(w.id)
+      ),
+    [pendingFocusSet, scopedWines]
+  );
+
+  const hydrateWizardDraftFromWine = (target: WineItem | undefined) => {
+    if (!target) return;
+    setWizardNombre(target.nombre || "");
+    setWizardBodega(target.bodega || "");
+    setWizardVarietal(target.varietal || "");
+    setWizardVolumen(target.volumen || "750 ml");
+    setWizardBarcode(target.codigoBarra || "");
+    setWizardStock(String(Math.max(0, Math.round(target.cantidad || 0))));
+    setWizardCost(target.costo !== null && target.costo !== undefined ? String(target.costo) : "");
+    setWizardMargin(
+      target.markupValue !== null && target.markupValue !== undefined
+        ? String(target.markupValue)
+        : "50"
+    );
+    setWizardRetail(
+      target.precio !== null && target.precio !== undefined
+        ? String(target.precio)
+        : ""
+    );
+    setWizardWholesale(
+      target.precioMayorista !== null && target.precioMayorista !== undefined
+        ? String(target.precioMayorista)
+        : ""
+    );
+  };
+
+  const openOneByOneWizard = (customIds?: string[]) => {
+    const queue =
+      customIds && customIds.length > 0
+        ? customIds.filter((id) => winesById.has(id))
+        : (incompleteScopedWines.length > 0 ? incompleteScopedWines : filteredWines).map(
+            (w) => w.id
+          );
+    if (queue.length === 0) return;
+    setWizardQueueIds(queue);
+    setWizardIndex(0);
+    setWizardSavedCount(0);
+    hydrateWizardDraftFromWine(winesById.get(queue[0]));
+    setWizardOpen(true);
+  };
+
+  useEffect(() => {
+    if (openPendingWizardToken > 0 && pendingPricingFocusIds.length > 0 && !readOnlyEmployee) {
+      const validIds = pendingPricingFocusIds.filter((id) => winesById.has(id));
+      if (validIds.length > 0) {
+        setWizardQueueIds(validIds);
+        setWizardIndex(0);
+        setWizardSavedCount(0);
+        hydrateWizardDraftFromWine(winesById.get(validIds[0]));
+        setWizardOpen(true);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openPendingWizardToken]);
+
+  const activeWizardWine = wizardOpen
+    ? winesById.get(wizardQueueIds[wizardIndex] ?? "") ?? null
+    : null;
+
+  const moveWizardToIndex = (nextIdx: number) => {
+    if (nextIdx < 0 || nextIdx >= wizardQueueIds.length) {
+      setWizardOpen(false);
+      return;
+    }
+    setWizardIndex(nextIdx);
+    hydrateWizardDraftFromWine(winesById.get(wizardQueueIds[nextIdx]));
+  };
+
+  const handleWizardCostOrMarginChange = (nextCostStr: string, nextMarginStr: string) => {
+    setWizardCost(nextCostStr);
+    setWizardMargin(nextMarginStr);
+    const parsedCost = nextCostStr.trim() ? Number(nextCostStr) : NaN;
+    const parsedMargin = nextMarginStr.trim() ? Number(nextMarginStr) : NaN;
+    if (
+      Number.isFinite(parsedCost) &&
+      parsedCost > 0 &&
+      Number.isFinite(parsedMargin) &&
+      parsedMargin >= 0
+    ) {
+      const calc = computePriceFromCostAndMarkup(
+        parsedCost,
+        "percent",
+        parsedMargin
+      );
+      if (calc !== null) {
+        setWizardRetail(String(calc));
+      }
+    }
+  };
+
+  const handleWizardSaveAndNext = () => {
+    if (!activeWizardWine) return;
+    const parsedCost = wizardCost.trim()
+      ? Math.max(0, Math.round(Number(wizardCost) * 100) / 100)
+      : null;
+    const parsedMargin = wizardMargin.trim()
+      ? Math.max(0, Math.round(Number(wizardMargin) * 100) / 100)
+      : activeWizardWine.markupValue ?? 50;
+    const parsedRetail = wizardRetail.trim()
+      ? Math.max(0, Math.round(Number(wizardRetail)))
+      : null;
+    const parsedWholesale = wizardWholesale.trim()
+      ? Math.max(0, Math.round(Number(wizardWholesale)))
+      : null;
+    const parsedStock = Math.min(
+      100_000,
+      Math.max(0, Math.round(Number(wizardStock) || 0))
+    );
+    const cleanBarcode = normalizeBarcode(wizardBarcode);
+
+    const nextCandidate: WineItem = {
+      ...activeWizardWine,
+      nombre: wizardNombre.trim() || activeWizardWine.nombre,
+      bodega: wizardBodega.trim(),
+      varietal: wizardVarietal.trim(),
+      volumen: wizardVolumen.trim() || activeWizardWine.volumen || "750 ml",
+      codigoBarra: cleanBarcode,
+      cantidad: parsedStock,
+      outOfStock: parsedStock === 0,
+      costo: Number.isFinite(parsedCost ?? NaN) ? parsedCost : null,
+      markupMode: "percent",
+      markupValue: Number.isFinite(parsedMargin) ? parsedMargin : 50,
+      precio: Number.isFinite(parsedRetail ?? NaN) ? parsedRetail : null,
+      precioMayorista: Number.isFinite(parsedWholesale ?? NaN)
+        ? parsedWholesale
+        : null,
+      fuentePrecio:
+        parsedRetail !== null
+          ? activeWizardWine.fuentePrecio && activeWizardWine.precio === parsedRetail
+            ? activeWizardWine.fuentePrecio
+            : "Asistente 1 a 1"
+          : "",
+      updatedAt: new Date().toISOString(),
+    };
+
+    const withHistory = appendWinePriceHistoryIfChanged(
+      activeWizardWine,
+      nextCandidate,
+      "Asistente 1 a 1"
+    );
+    onUpdateWine(withHistory);
+    setWizardSavedCount((c) => c + 1);
+
+    if (wizardIndex + 1 < wizardQueueIds.length) {
+      moveWizardToIndex(wizardIndex + 1);
+    } else {
+      setWizardOpen(false);
+      setQuickPriceFeedback({
+        type: "ok",
+        text: `Asistente finalizado: se actualizaron ${wizardSavedCount + 1} producto(s) uno por uno.`,
+      });
+    }
+  };
 
   const parseDraftPrice = (raw: string): number | null | undefined => {
     const trimmed = raw.trim();
@@ -1079,19 +1294,22 @@ export default function InventoryView({
           j.status === "scanning" ||
           j.status === "enriching" ||
           j.status === "confirm_duplicate" ||
+          j.status === "confirm_global" ||
           j.status === "error"
       ),
     [backgroundJobs]
   );
 
   const confirmDuplicateCount = backgroundStats?.confirmDuplicate ?? 0;
+  const confirmGlobalCount = backgroundStats?.confirmGlobal ?? 0;
+  const totalConfirmCount = confirmDuplicateCount + confirmGlobalCount;
 
   const backgroundStatusBanner =
     visibleBackgroundJobs.length > 0 ? (
       <div className="bg-white border border-[#E6DFD5] rounded-2xl p-4 flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            {confirmDuplicateCount > 0 ? (
+            {totalConfirmCount > 0 ? (
               <AlertTriangle className="w-4 h-4 text-[#B45309] shrink-0" />
             ) : (backgroundStats?.inProgress ?? 0) > 0 ? (
               <RefreshCw className="w-4 h-4 animate-spin text-[#7A1C2E] shrink-0" />
@@ -1099,10 +1317,10 @@ export default function InventoryView({
               <AlertCircle className="w-4 h-4 text-[#B91C1C] shrink-0" />
             )}
             <p className="text-sm font-semibold text-[#171412] tabular-nums">
-              {confirmDuplicateCount > 0
-                ? `${confirmDuplicateCount} etiqueta${
-                    confirmDuplicateCount === 1 ? "" : "s"
-                  } requiere${confirmDuplicateCount === 1 ? "" : "n"} tu confirmación`
+              {totalConfirmCount > 0
+                ? `${totalConfirmCount} etiqueta${
+                    totalConfirmCount === 1 ? "" : "s"
+                  } requiere${totalConfirmCount === 1 ? "" : "n"} tu confirmación`
                 : (backgroundStats?.inProgress ?? 0) > 0
                   ? `Procesando ${backgroundStats?.inProgress} foto${
                       backgroundStats?.inProgress === 1 ? "" : "s"
@@ -1112,9 +1330,9 @@ export default function InventoryView({
                     } sin reconocer`}
             </p>
             <span className="text-xs text-[#6E655F] hidden sm:inline">
-              · {confirmDuplicateCount > 0
-                ? "Elegí si agregar aparte o sumar al existente"
-                : "Los vinos van apareciendo en el listado automáticamente"}
+              · {totalConfirmCount > 0
+                ? "Revisá las coincidencias con tu catálogo o Base Global"
+                : "Los artículos van apareciendo en el listado automáticamente"}
             </span>
           </div>
 
@@ -1138,7 +1356,7 @@ export default function InventoryView({
               <span>Seguir sacando fotos</span>
             </button>
             {(backgroundStats?.inProgress ?? 0) === 0 &&
-              confirmDuplicateCount === 0 &&
+              totalConfirmCount === 0 &&
               onClearFinishedJobs && (
                 <button
                   type="button"
@@ -1153,7 +1371,65 @@ export default function InventoryView({
 
         <div className="flex gap-2.5 overflow-x-auto pb-1">
           {visibleBackgroundJobs.map((job) =>
-            job.status === "confirm_duplicate" ? (
+            job.status === "confirm_global" ? (
+              <div
+                key={job.id}
+                className="flex flex-col gap-2 px-3 py-2.5 rounded-xl border border-[#2E7D32]/40 bg-[#F4F9F6] shrink-0 min-w-[270px] max-w-[340px]"
+              >
+                <div className="flex items-center gap-2.5">
+                  <img
+                    src={job.globalPrompt?.globalProduct.imageDataUrl || job.imageDataUrl}
+                    alt={job.title || "Encontrado en Base Global"}
+                    className="w-10 h-10 rounded-lg object-cover border border-[#2E7D32]/30 shrink-0 bg-white"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1">
+                      <Globe className="w-3.5 h-3.5 text-[#1E6B43] shrink-0" />
+                      <p className="text-xs font-semibold text-[#171412] truncate">
+                        {job.title || "Ficha en Base Global"}
+                      </p>
+                    </div>
+                    <p className="text-[11px] text-[#1E6B43] truncate">
+                      {job.subtitle ? `${job.subtitle} · ` : ""}
+                      Encontrado en Base Global
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {onResolveGlobalJob && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onResolveGlobalJob(job.id, "incorporate_with_price")
+                        }
+                        className="min-h-[32px] px-2.5 rounded-lg bg-[#1E6B43] text-white text-[11px] font-semibold hover:bg-[#185937] whitespace-nowrap"
+                      >
+                        Incorporar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onResolveGlobalJob(job.id, "keep_scanned")
+                        }
+                        className="min-h-[32px] px-2.5 rounded-lg bg-[#171412] text-white text-[11px] font-semibold hover:bg-[#2E2926] whitespace-nowrap"
+                      >
+                        Mi escaneo
+                      </button>
+                    </>
+                  )}
+                  {onReviewGlobalJob && (
+                    <button
+                      type="button"
+                      onClick={() => onReviewGlobalJob(job.id)}
+                      className="min-h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[#171412] text-[11px] font-medium hover:bg-[#FAF8F5] whitespace-nowrap"
+                    >
+                      Ver ficha
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : job.status === "confirm_duplicate" ? (
               <div
                 key={job.id}
                 className="flex flex-col gap-2 px-3 py-2.5 rounded-xl border border-[#F59E0B]/50 bg-[#FFFBEB] shrink-0 min-w-[260px] max-w-[330px]"
@@ -1416,6 +1692,40 @@ export default function InventoryView({
         </div>
       )}
       {backgroundStatusBanner}
+
+      {pendingFocusSet.size > 0 && (
+        <div className="bg-[#FFFBEB] border border-[#FDE68A] rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-[#92400E]">
+              Mostrando {scopedWines.length} artículo(s) recién importados desde Base Global
+            </p>
+            <p className="text-xs text-[#92400E]/85 mt-0.5">
+              Completá costos, precios minorista/mayorista, stock o código de barras paso a paso sin perderte en todo el inventario.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {!readOnlyEmployee && scopedWines.length > 0 && (
+              <button
+                type="button"
+                onClick={() => openOneByOneWizard(scopedWines.map((w) => w.id))}
+                className="min-h-[38px] px-3.5 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Completar 1 a 1 ({scopedWines.length})</span>
+              </button>
+            )}
+            {onClearPendingPricingFocus && (
+              <button
+                type="button"
+                onClick={onClearPendingPricingFocus}
+                className="min-h-[38px] px-3 rounded-xl border border-[#F59E0B]/40 bg-white text-xs font-semibold text-[#92400E] hover:bg-[#FEF3C7] whitespace-nowrap"
+              >
+                Ver todo el inventario ({wines.length})
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Custom Lists Bar ("Mis Listados") */}
       <div className="bg-white border border-[#E6DFD5] rounded-2xl p-4 flex flex-col gap-3">
@@ -1922,6 +2232,24 @@ export default function InventoryView({
                 </span>
               </button>
             )}
+
+            {!readOnlyEmployee &&
+              (incompleteScopedWines.length > 0 || pendingFocusSet.size > 0) && (
+                <button
+                  type="button"
+                  onClick={() => openOneByOneWizard()}
+                  className="min-h-[44px] px-3.5 rounded-xl border border-[#7A1C2E]/35 bg-white text-[#7A1C2E] text-xs font-semibold hover:bg-[#7A1C2E]/[0.06] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>
+                    Asistente 1 a 1 (
+                    {pendingFocusSet.size > 0
+                      ? scopedWines.length
+                      : incompleteScopedWines.length}
+                    )
+                  </span>
+                </button>
+              )}
 
             {!readOnlyEmployee && metrics.missingPrices > 0 && (
               <button
@@ -3618,6 +3946,263 @@ export default function InventoryView({
                   : `Guardar todos (${pendingQuickPriceUpdates.length})`}
               </span>
             </button>
+          </div>
+        </div>
+      )}
+      {/* Guided 1-by-1 Pricing & Metadata Completion Modal */}
+      {wizardOpen && activeWizardWine && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Asistente 1 a 1 para completar precios y datos"
+        >
+          <div className="bg-[#FAF8F5] w-full sm:max-w-xl max-h-[92vh] rounded-t-3xl sm:rounded-2xl border border-[#E6DFD5] shadow-2xl flex flex-col overflow-hidden">
+            <div className="px-5 py-4 bg-white border-b border-[#E6DFD5] flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[11px] font-mono font-semibold uppercase tracking-wider text-[#7A1C2E]">
+                  Asistente 1 a 1 · Artículo {wizardIndex + 1} de {wizardQueueIds.length}
+                </p>
+                <h3 className="text-base font-semibold text-[#171412] truncate">
+                  {activeWizardWine.nombre}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWizardOpen(false)}
+                aria-label="Cerrar asistente"
+                className="min-h-[38px] min-w-[38px] rounded-lg hover:bg-[#F2EEE8] flex items-center justify-center text-[#6E655F]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto flex-1 p-5 flex flex-col gap-4">
+              <div className="bg-white border border-[#E6DFD5] rounded-xl p-3.5 flex items-center gap-3.5">
+                <div className="w-14 h-18 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] overflow-hidden flex items-center justify-center shrink-0">
+                  {getDisplayImage(activeWizardWine) ? (
+                    <img
+                      src={getDisplayImage(activeWizardWine)}
+                      alt={activeWizardWine.nombre}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <Wine className="w-6 h-6 text-[#C8B9AA]" />
+                  )}
+                </div>
+                <div className="min-w-0 flex-1 flex flex-col gap-1">
+                  <span className="text-xs font-semibold text-[#171412] truncate">
+                    {activeWizardWine.bodega || "Sin bodega"} · {activeWizardWine.tipo}
+                  </span>
+                  <span className="text-[11px] text-[#6E655F] truncate">
+                    {[activeWizardWine.varietal, activeWizardWine.volumen]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                  {activeWizardWine.precioSugeridoBodega ? (
+                    <span className="text-[11px] font-mono text-[#7A1C2E]">
+                      Precio sugerido referencia: {formatARS(activeWizardWine.precioSugeridoBodega)}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-white border border-[#E6DFD5] rounded-xl p-4">
+                <label className="sm:col-span-2 flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#6E655F]">Nombre</span>
+                  <input
+                    type="text"
+                    value={wizardNombre}
+                    onChange={(e) => setWizardNombre(e.target.value)}
+                    className="min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#6E655F]">Bodega / Marca</span>
+                  <input
+                    type="text"
+                    value={wizardBodega}
+                    onChange={(e) => setWizardBodega(e.target.value)}
+                    className="min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#6E655F]">Varietal / Tipo</span>
+                  <input
+                    type="text"
+                    value={wizardVarietal}
+                    onChange={(e) => setWizardVarietal(e.target.value)}
+                    className="min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#6E655F]">Volumen / Contenido</span>
+                  <input
+                    type="text"
+                    value={wizardVolumen}
+                    onChange={(e) => setWizardVolumen(e.target.value)}
+                    className="min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#6E655F]">Stock disponible</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={wizardStock}
+                    onChange={(e) => setWizardStock(e.target.value)}
+                    className="min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] font-mono tabular-nums text-sm font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                  />
+                </label>
+
+                <div className="sm:col-span-2 flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#6E655F]">
+                    Código de barras / SKU
+                  </span>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={wizardBarcode}
+                      onChange={(e) => setWizardBarcode(e.target.value.slice(0, 64))}
+                      placeholder="EAN / SKU..."
+                      className="flex-1 min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] font-mono text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setWizardBarcode(
+                          generateInternalSku({
+                            ...activeWizardWine,
+                            nombre: wizardNombre || activeWizardWine.nombre,
+                            bodega: wizardBodega,
+                          })
+                        )
+                      }
+                      className="min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-medium text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <ScanBarcode className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                      <span>Generar SKU</span>
+                    </button>
+                  </div>
+                </div>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#6E655F]">Costo ($)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={wizardCost}
+                    onChange={(e) =>
+                      handleWizardCostOrMarginChange(e.target.value, wizardMargin)
+                    }
+                    placeholder="Opcional"
+                    className="min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] font-mono tabular-nums text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#6E655F]">Margen minorista (%)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={wizardMargin}
+                    onChange={(e) =>
+                      handleWizardCostOrMarginChange(wizardCost, e.target.value)
+                    }
+                    className="min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] font-mono tabular-nums text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-semibold text-[#7A1C2E]">
+                    Precio venta minorista ($)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    autoFocus
+                    value={wizardRetail}
+                    onChange={(e) => setWizardRetail(e.target.value)}
+                    placeholder="Ej. 14500"
+                    className="min-h-[42px] px-3 rounded-lg border border-[#7A1C2E]/45 bg-white font-mono tabular-nums text-sm font-bold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#6E655F]">
+                    Precio mayorista ($)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={wizardWholesale}
+                    onChange={(e) => setWizardWholesale(e.target.value)}
+                    placeholder="Opcional"
+                    className="min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] font-mono tabular-nums text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-white border-t border-[#E6DFD5] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={wizardIndex === 0}
+                  onClick={() => moveWizardToIndex(wizardIndex - 1)}
+                  className="min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs font-medium text-[#171412] hover:bg-[#FAF8F5] disabled:opacity-40 inline-flex items-center gap-1"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Anterior</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const current = activeWizardWine;
+                    setWizardOpen(false);
+                    onSelectWine(current);
+                  }}
+                  className="min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs font-medium text-[#6E655F] hover:text-[#171412]"
+                >
+                  Ficha completa
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => moveWizardToIndex(wizardIndex + 1)}
+                  className="min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs font-medium text-[#6E655F] hover:text-[#171412]"
+                >
+                  Saltar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleWizardSaveAndNext}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>
+                    {wizardIndex + 1 < wizardQueueIds.length
+                      ? "Guardar y siguiente"
+                      : "Guardar y finalizar"}
+                  </span>
+                  {wizardIndex + 1 < wizardQueueIds.length && (
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

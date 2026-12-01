@@ -17,6 +17,7 @@ export interface SaasModuleFlags {
   customers: boolean;
   purchases: boolean;
   employees: boolean;
+  quotes?: boolean;
 }
 
 export interface GranularPermissionsMap {
@@ -105,8 +106,18 @@ export interface SaasTenant {
   limite_productos: number;
   limite_ventas_mes: number;
   limite_empleados: number;
+  disablePdfArticleImport?: boolean;
+  disablePhotoPurchaseImport?: boolean;
+  disableGlobalCatalog?: boolean;
   notes: string;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface SaasGlobalConfig {
+  disablePdfArticleImportGlobal: boolean;
+  disablePhotoPurchaseImportGlobal: boolean;
+  disableGlobalCatalogGlobal?: boolean;
   updatedAt: string;
 }
 
@@ -174,6 +185,7 @@ export const SAAS_PLANS: SaasPlanDefinition[] = [
       customers: true,
       purchases: true,
       employees: true,
+      quotes: true,
     },
     highlights: [
       "Hasta 150 productos en inventario",
@@ -202,6 +214,7 @@ export const SAAS_PLANS: SaasPlanDefinition[] = [
       customers: true,
       purchases: true,
       employees: true,
+      quotes: true,
     },
     highlights: [
       "Hasta 1.000 productos con variantes y listas de precio",
@@ -229,6 +242,7 @@ export const SAAS_PLANS: SaasPlanDefinition[] = [
       customers: true,
       purchases: true,
       employees: true,
+      quotes: true,
     },
     highlights: [
       "Hasta 10.000 productos con auditoría histórica de costos",
@@ -254,6 +268,7 @@ export const DEFAULT_TRIAL_TENANT_CONFIG = {
     customers: true,
     purchases: true,
     employees: true,
+    quotes: true,
   },
   limite_productos: 150,
   limite_ventas_mes: 300,
@@ -393,6 +408,9 @@ export function isModuleEnabledForTenant(
 ): boolean {
   if (isSuperAdmin) return true;
   if (!tenant) return true;
+  if (moduleKey === "quotes") {
+    return tenant.modules.quotes ?? Boolean(tenant.modules.posSales && tenant.modules.inventory);
+  }
   return Boolean(tenant.modules[moduleKey]);
 }
 

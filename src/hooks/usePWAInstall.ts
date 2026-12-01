@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { requestPersistentStorageNow } from "../lib/storagePersistence";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -35,6 +36,7 @@ export function usePWAInstall() {
     const handleAppInstalled = () => {
       setIsInstalled(true);
       setDeferredPrompt(null);
+      void requestPersistentStorageNow();
     };
 
     window.addEventListener("beforeinstallprompt", handleBeforeInstallPrompt);
@@ -53,6 +55,7 @@ export function usePWAInstall() {
     if (outcome === "accepted") {
       setIsInstalled(true);
       setDeferredPrompt(null);
+      void requestPersistentStorageNow();
       return true;
     }
     return false;

@@ -741,6 +741,7 @@ export type AppTab =
   | 'customers'
   | 'purchases'
   | 'sales'
+  | 'quotes'
   | 'pos'
   | 'orders'
   | 'catalog'
@@ -770,6 +771,7 @@ export type ScanJobStatus =
   | 'scanning'
   | 'enriching'
   | 'confirm_duplicate'
+  | 'confirm_global'
   | 'done'
   | 'error';
 
@@ -778,6 +780,29 @@ export interface DuplicatePromptInfo {
   existingWineSnapshot: WineItem;
   incomingWine: WineItem;
   reason: string;
+  autoEnrich: boolean;
+}
+
+export interface GlobalCatalogPromptInfo {
+  globalProduct: {
+    id: string;
+    nombre: string;
+    bodega: string;
+    varietal: string;
+    tipo: WineCategory;
+    cosecha: string;
+    region: string;
+    volumen: string;
+    codigoBarra?: string;
+    codigoBarraCaja?: string;
+    unidadesPorCaja?: number;
+    imageDataUrl?: string;
+    imageUrl?: string;
+    precioReferencia?: number | null;
+    precioSugeridoBodega?: number | null;
+    verifiedBySuperAdmin?: boolean;
+  };
+  incomingWine: WineItem;
   autoEnrich: boolean;
 }
 
@@ -793,6 +818,7 @@ export interface BackgroundScanJob {
   wasMerged?: boolean;
   errorMessage?: string;
   duplicatePrompt?: DuplicatePromptInfo;
+  globalPrompt?: GlobalCatalogPromptInfo;
   createdAt: number;
 }
 
@@ -1021,6 +1047,7 @@ export interface PublicCatalogItem {
   varietal: string;
   tipo: WineCategory;
   cosecha: string;
+  region?: string;
   precio: number;
   imageDataUrl: string;
   imageUrl: string;
@@ -1136,6 +1163,9 @@ export interface PosSale {
   changeDue: number | null;
   stockUpdated: boolean;
   status: 'completed' | 'voided';
+  soldByUid?: string;
+  soldByName?: string;
+  soldByRole?: 'owner' | 'employee' | 'superadmin';
   createdAt: string;
   updatedAt: string;
 }
@@ -1161,6 +1191,7 @@ export interface PosTicketTemplate {
   autoCut: boolean;
   transferAlias: string;
   nextTicketNumber: number;
+  nextQuoteNumber?: number;
   updatedAt?: string;
 }
 

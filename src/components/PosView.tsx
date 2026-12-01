@@ -12,8 +12,10 @@ import {
   CreditCard,
   Download,
   FileText,
+  Globe,
   History,
   Image as ImageIcon,
+  MapPin,
   Minus,
   PauseCircle,
   Pencil,
@@ -40,6 +42,8 @@ import {
   X,
 } from "lucide-react";
 import type { PromotionRule } from "../types/promotions";
+import { formatQuoteNumber, type QuoteRecord } from "../types/quotes";
+import { formatIsoDateAr } from "../lib/quoteExport";
 import type {
   OrderComboComponent,
   PosItemDiscountType,
@@ -114,11 +118,25 @@ import BarcodeCameraModal from "./BarcodeCameraModal";
 import PosHardwareModal, { type PosHardwareTab } from "./PosHardwareModal";
 import ThermalReceiptPreview from "./ThermalReceiptPreview";
 import CashShiftModal from "./CashShiftModal";
-import type { CashShift } from "../types/cashShift";
+import type {
+  CashDenominationBreakdown,
+  CashMovementType,
+  CashShift,
+} from "../types/cashShift";
 import {
   calculateShiftLiveMetrics,
   loadActiveShift,
 } from "../lib/cashShiftStore";
+import {
+  buildWineItemFromGlobalProduct,
+  findGlobalProductByBarcode,
+  type GlobalCatalogProduct,
+} from "../lib/globalCatalog";
+import {
+  buildRegionFilterOptions,
+  makeZoneFilterValue,
+  matchesRegionAndZoneFilter,
+} from "../lib/regionFilter";
 
 interface PosCartLine {
   key: string;
@@ -130,6 +148,7 @@ interface PosCartLine {
   codigoBarra: string;
   qty: number;
   unitPrice: number;
+  quotedUnitPrice?: number;
   discountType?: PosItemDiscountType;
   discountValue?: number;
   discountOpen?: boolean;
@@ -256,8 +275,42 @@ interface PosViewProps {
     posSaleId: string,
     stockAlreadyDeducted: boolean
   ) => Promise<void>;
+  pendingQuote?: QuoteRecord | null;
+  onClearPendingQuote?: () => void;
+  onQuoteBilled?: (
+    quoteId: string,
+    posSaleId: string,
+    posTicketNumber: number
+  ) => Promise<void>;
   tenantUid?: string;
+  operatorUid?: string;
+  operatorRole?: "owner" | "employee" | "superadmin";
   operatorName?: string;
+  activeCashShift?: CashShift | null;
+  cashShiftsHistory?: CashShift[];
+  canDeleteShiftHistory?: boolean;
+  onOpenCashShift?: (params: {
+    shiftName: string;
+    operatorName: string;
+    openingCash: number;
+    openingNotes?: string;
+  }) => Promise<CashShift> | CashShift;
+  onRecordCashMovement?: (params: {
+    type: CashMovementType;
+    amount: number;
+    reason: string;
+    operatorName: string;
+  }) => Promise<CashShift | null> | CashShift | null;
+  onCloseCashShift?: (params: {
+    countedCash: number;
+    closingNotes?: string;
+    denominationBreakdown?: CashDenominationBreakdown;
+  }) => Promise<CashShift | null> | CashShift | null;
+  onDeleteCashShift?: (shiftId: string) => Promise<void> | void;
+  disableGlobalCatalog?: boolean;
+  onQuickCreateFromGlobalCatalog?: (
+    wine: WineItem
+  ) => Promise<WineItem | null> | WineItem | null;
 }
 
 export default function PosView({
@@ -275,19 +328,39 @@ export default function PosView({
   pendingWebOrder = null,
   onClearPendingWebOrder,
   onWebOrderBilled,
+  pendingQuote = null,
+  onClearPendingQuote,
+  onQuoteBilled,
   tenantUid = "default",
+  operatorUid = "",
+  operatorRole,
   operatorName = "Cajero",
+  activeCashShift: controlledActiveCashShift,
+  cashShiftsHistory,
+  canDeleteShiftHistory = true,
+  onOpenCashShift,
+  onRecordCashMovement,
+  onCloseCashShift,
+  onDeleteCashShift,
+  disableGlobalCatalog = false,
+  onQuickCreateFromGlobalCatalog,
 }: PosViewProps) {
   // Cash Shift (Arqueo y control de caja - 100% Opcional)
   const [showCashShiftModal, setShowCashShiftModal] = useState(false);
-  const [activeCashShift, setActiveCashShift] = useState<CashShift | null>(() =>
+  const [localActiveCashShift, setLocalActiveCashShift] = useState<CashShift | null>(() =>
     loadActiveShift(tenantUid)
   );
+  const isControlledShift = controlledActiveCashShift !== undefined;
+  const activeCashShift = isControlledShift
+    ? controlledActiveCashShift
+    : localActiveCashShift;
 
-  // Sync activeCashShift if tenant changes
+  // Sync localActiveCashShift fallback if tenant changes
   useEffect(() => {
-    setActiveCashShift(loadActiveShift(tenantUid));
-  }, [tenantUid]);
+    if (!isControlledShift) {
+      setLocalActiveCashShift(loadActiveShift(tenantUid));
+    }
+  }, [isControlledShift, tenantUid]);
 
   const activeCashShiftLiveExpected = useMemo(() => {
     if (!activeCashShift) return 0;
@@ -298,6 +371,8 @@ export default function PosView({
   // Catalog filters, price tier & best-selling sort
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<"Todos" | "Combos" | WineCategory>("Todos");
+  const [regionFilter, setRegionFilter] = useState<string>("all");
+  const [zoneFilter, setZoneFilter] = useState<string>("all");
   const [catalogSort, setCatalogSort] = useState<"best_sellers" | "catalog">("best_sellers");
   const [priceTier, setPriceTier] = useState<"retail" | "wholesale">("retail");
   const [isBonusMode, setIsBonusMode] = useState<boolean>(false);
@@ -334,6 +409,14 @@ export default function PosView({
     deliveryLabel: string;
     stockAlreadyDeducted: boolean;
   } | null>(null);
+  const [activeQuote, setActiveQuote] = useState<{
+    id: string;
+    quoteNumber: number;
+    customerName: string;
+    validUntil: string;
+    priceTier: "retail" | "wholesale";
+    usingCurrentPrices: boolean;
+  } | null>(null);
 
   // Feedback / status banners
   const [posNotice, setPosNotice] = useState<{
@@ -361,6 +444,16 @@ export default function PosView({
   const [customItemName, setCustomItemName] = useState("");
   const [customItemPrice, setCustomItemPrice] = useState("");
   const [customItemQty, setCustomItemQty] = useState("1");
+
+  // Global Catalog barcode miss prompt
+  const [globalBarcodePrompt, setGlobalBarcodePrompt] = useState<{
+    code: string;
+    product: GlobalCatalogProduct;
+    priceStr: string;
+    qtyStr: string;
+    saving: boolean;
+    error: string | null;
+  } | null>(null);
 
   // Web Serial & Configured Hardware State (Printer & Serial Scanner)
   const [printerPrefs, setPrinterPrefs] = useState<PosPrinterPrefs>(() =>
@@ -679,6 +772,7 @@ export default function PosView({
     setAdjLabel("");
     setCashTenderedStr("");
     setPaymentRef("");
+    setActiveQuote(null);
     setActiveWebOrder({
       id: pendingWebOrder.id,
       customerName: pendingWebOrder.customerName,
@@ -691,6 +785,220 @@ export default function PosView({
     );
     onClearPendingWebOrder?.();
   }, [onClearPendingWebOrder, pendingWebOrder, showTimedNotice, wines, winesById]);
+
+  // Load incoming Quote into POS cart when user clicks "Pasar a Caja POS"
+  useEffect(() => {
+    if (!pendingQuote) return;
+    const nextCart: PosCartLine[] = pendingQuote.items.map((item, idx) => {
+      if (item.isCustomItem || item.wineId.startsWith("custom_")) {
+        return {
+          key: `custom_${item.wineId}_${idx}`,
+          wineId: item.wineId.startsWith("custom_") ? item.wineId : `custom_${item.wineId}`,
+          variantId: "",
+          nombre: item.nombre,
+          variantLabel: item.variantLabel || "Ítem libre",
+          codigoBarra: item.codigoBarra || "",
+          qty: item.qty,
+          unitPrice: item.unitPrice,
+          quotedUnitPrice: item.unitPrice,
+          ...(item.discountType
+            ? {
+                discountType: item.discountType,
+                discountValue: item.discountValue,
+                manualDiscountLocked: true,
+              }
+            : {}),
+          stockAvailable: null,
+          imageUrl: "",
+          skipStockDecrement: true,
+        };
+      }
+
+      const isComboItem =
+        Array.isArray(item.comboComponents) && item.comboComponents.length > 0;
+      if (isComboItem) {
+        return {
+          key: `combo::${item.promoId || item.wineId}__quo_${idx}`,
+          wineId: item.promoId || item.wineId,
+          variantId: "",
+          nombre: item.nombre,
+          variantLabel: item.variantLabel,
+          bodega: "",
+          codigoBarra: item.codigoBarra || "",
+          qty: item.qty,
+          unitPrice: item.unitPrice,
+          quotedUnitPrice: item.unitPrice,
+          ...(item.discountType
+            ? {
+                discountType: item.discountType,
+                discountValue: item.discountValue,
+                manualDiscountLocked: true,
+              }
+            : {}),
+          stockAvailable: null,
+          imageUrl: "",
+          skipStockDecrement: false,
+          explicitComboId: item.promoId || item.wineId,
+          comboComponents: item.comboComponents,
+        };
+      }
+
+      const matchedWine =
+        winesById.get(item.wineId) ??
+        wines.find((w) => sanitizeFirestoreId(w.id, "item") === item.wineId);
+      const realWineId = matchedWine?.id || item.wineId;
+      const variant =
+        matchedWine && item.variantId
+          ? matchedWine.variants?.find(
+              (v) =>
+                v.id === item.variantId ||
+                sanitizeFirestoreId(v.id, "var") === item.variantId
+            )
+          : undefined;
+      const imageUrl = matchedWine
+        ? variant
+          ? getWineVariantImage(variant, getDisplayImage(matchedWine))
+          : getDisplayImage(matchedWine)
+        : "";
+      return {
+        key: `${realWineId}${item.variantId ? `__${item.variantId}` : ""}__quo_${idx}`,
+        wineId: realWineId,
+        variantId: variant?.id || item.variantId || "",
+        nombre: item.nombre,
+        variantLabel: item.variantLabel,
+        bodega: matchedWine?.bodega || "",
+        codigoBarra: variant?.codigoBarra || matchedWine?.codigoBarra || item.codigoBarra || "",
+        qty: item.qty,
+        unitPrice: item.unitPrice,
+        quotedUnitPrice: item.unitPrice,
+        ...(item.discountType
+          ? {
+              discountType: item.discountType,
+              discountValue: item.discountValue,
+              manualDiscountLocked: true,
+            }
+          : {}),
+        stockAvailable: matchedWine ? matchedWine.cantidad : null,
+        imageUrl,
+        skipStockDecrement: false,
+      };
+    });
+
+    setCart(nextCart);
+    setPriceTier(pendingQuote.priceTier);
+    setCustomerId(pendingQuote.customerType === "registered_customer" ? pendingQuote.customerId || "" : "");
+    setCustomerName(
+      pendingQuote.customerType === "registered_customer"
+        ? pendingQuote.customerName
+        : pendingQuote.customerName && pendingQuote.customerName !== "Consumidor Final"
+          ? pendingQuote.customerName
+          : ""
+    );
+
+    const noteParts = [
+      `Presupuesto ${formatQuoteNumber(pendingQuote.quoteNumber)}`,
+      pendingQuote.customerNotes ? pendingQuote.customerNotes : "",
+    ].filter(Boolean);
+    setSaleNotes(noteParts.join(" · ").slice(0, 300));
+
+    if (pendingQuote.adjustmentAmount < 0) {
+      setAdjMode("discount");
+      setAdjUnit("amount");
+      setAdjValue(String(Math.abs(pendingQuote.adjustmentAmount)));
+      setAdjLabel(pendingQuote.adjustmentLabel || "Descuento presupuesto");
+    } else if (pendingQuote.adjustmentAmount > 0) {
+      setAdjMode("surcharge");
+      setAdjUnit("amount");
+      setAdjValue(String(pendingQuote.adjustmentAmount));
+      setAdjLabel(pendingQuote.adjustmentLabel || "Recargo presupuesto");
+    } else {
+      setAdjMode("none");
+      setAdjValue("");
+      setAdjLabel("");
+    }
+
+    setCashTenderedStr("");
+    setPaymentRef("");
+    setActiveWebOrder(null);
+    setActiveQuote({
+      id: pendingQuote.id,
+      quoteNumber: pendingQuote.quoteNumber,
+      customerName: pendingQuote.customerName,
+      validUntil: pendingQuote.validUntil,
+      priceTier: pendingQuote.priceTier,
+      usingCurrentPrices: false,
+    });
+    showTimedNotice(
+      "ok",
+      `Presupuesto ${formatQuoteNumber(pendingQuote.quoteNumber)} cargado en Caja POS. El stock se descontará al cobrar.`
+    );
+    onClearPendingQuote?.();
+  }, [onClearPendingQuote, pendingQuote, showTimedNotice, wines, winesById]);
+
+  const quotePriceChangesCount = useMemo(() => {
+    if (!activeQuote) return 0;
+    let diffs = 0;
+    for (const line of cart) {
+      if (line.quotedUnitPrice === undefined) continue;
+      if (line.wineId.startsWith("custom_")) continue;
+      if (line.explicitComboId) {
+        const promo = activePosCombos.find((p) => p.id === line.explicitComboId);
+        if (promo && Math.abs(promo.comboPrice - line.quotedUnitPrice) > 0.01) {
+          diffs += 1;
+        }
+        continue;
+      }
+      const wine = winesById.get(line.wineId);
+      if (!wine) continue;
+      const variant = line.variantId
+        ? wine.variants?.find((v) => v.id === line.variantId)
+        : undefined;
+      const livePrice = getEffectivePosPrice(wine, variant, activeQuote.priceTier);
+      if (Math.abs(livePrice - line.quotedUnitPrice) > 0.01) {
+        diffs += 1;
+      }
+    }
+    return diffs;
+  }, [activePosCombos, activeQuote, cart, winesById]);
+
+  const handleApplyQuotePriceMode = useCallback(
+    (useCurrentPrices: boolean) => {
+      if (!activeQuote) return;
+      setCart((prev) =>
+        prev.map((line) => {
+          if (line.quotedUnitPrice === undefined || line.wineId.startsWith("custom_")) {
+            return line;
+          }
+          if (!useCurrentPrices) {
+            return { ...line, unitPrice: line.quotedUnitPrice };
+          }
+          if (line.explicitComboId) {
+            const promo = activePosCombos.find((p) => p.id === line.explicitComboId);
+            return promo ? { ...line, unitPrice: promo.comboPrice } : line;
+          }
+          const wine = winesById.get(line.wineId);
+          if (!wine) return line;
+          const variant = line.variantId
+            ? wine.variants?.find((v) => v.id === line.variantId)
+            : undefined;
+          return {
+            ...line,
+            unitPrice: getEffectivePosPrice(wine, variant, activeQuote.priceTier),
+          };
+        })
+      );
+      setActiveQuote((prev) =>
+        prev ? { ...prev, usingCurrentPrices: useCurrentPrices } : null
+      );
+      showTimedNotice(
+        "ok",
+        useCurrentPrices
+          ? "Se actualizaron los precios del carrito a la lista vigente."
+          : "Se restauraron los precios originales del presupuesto."
+      );
+    },
+    [activePosCombos, activeQuote, showTimedNotice, winesById]
+  );
 
   const handleTogglePriceTier = useCallback(
     (nextTier: "retail" | "wholesale") => {
@@ -893,6 +1201,121 @@ export default function PosView({
     [isBonusMode, showTimedNotice, stockMap]
   );
 
+  const lookupMissingBarcodeInGlobal = useCallback(
+    async (cleanCode: string) => {
+      if (
+        disableGlobalCatalog ||
+        !onQuickCreateFromGlobalCatalog ||
+        cleanCode.length < 4
+      ) {
+        return;
+      }
+      try {
+        const gp = await findGlobalProductByBarcode(cleanCode);
+        if (!gp) return;
+        const suggested = gp.precioReferencia ?? gp.precioSugeridoBodega;
+        setGlobalBarcodePrompt({
+          code: cleanCode,
+          product: gp,
+          priceStr: suggested !== null ? String(suggested) : "",
+          qtyStr: "1",
+          saving: false,
+          error: null,
+        });
+        showTimedNotice(
+          "warn",
+          `Encontrado en Base Global: «${gp.nombre}». Confirmá el precio para crearlo y cobrarlo.`
+        );
+      } catch {
+        // Ignore silent lookup errors
+      }
+    },
+    [disableGlobalCatalog, onQuickCreateFromGlobalCatalog, showTimedNotice]
+  );
+
+  const handleConfirmGlobalBarcodeCreateAndAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (
+      !globalBarcodePrompt ||
+      globalBarcodePrompt.saving ||
+      !onQuickCreateFromGlobalCatalog
+    ) {
+      return;
+    }
+    const parsedPrice = globalBarcodePrompt.priceStr.trim()
+      ? Math.max(0, Math.round(Number(globalBarcodePrompt.priceStr)))
+      : NaN;
+    if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+      setGlobalBarcodePrompt((prev) =>
+        prev
+          ? { ...prev, error: "Ingresá un precio de venta válido (0 o mayor)." }
+          : null
+      );
+      return;
+    }
+    const parsedStock = Math.min(
+      100_000,
+      Math.max(1, Math.round(Number(globalBarcodePrompt.qtyStr) || 1))
+    );
+    setGlobalBarcodePrompt((prev) =>
+      prev ? { ...prev, saving: true, error: null } : null
+    );
+    try {
+      const gp = globalBarcodePrompt.product;
+      const baseWine = buildWineItemFromGlobalProduct(
+        gp,
+        "with_reference_price",
+        parsedStock
+      );
+      const isBoxCode =
+        normalizeBarcode(gp.codigoBarraCaja || "") ===
+        normalizeBarcode(globalBarcodePrompt.code);
+      const created = await onQuickCreateFromGlobalCatalog({
+        ...baseWine,
+        precio: parsedPrice,
+        fuentePrecio: "Base Global (POS)",
+        cantidad: parsedStock,
+        outOfStock: false,
+        codigoBarra: gp.codigoBarra || (!isBoxCode ? globalBarcodePrompt.code : ""),
+        codigoBarraCaja:
+          gp.codigoBarraCaja || (isBoxCode ? globalBarcodePrompt.code : ""),
+      });
+      if (!created) {
+        setGlobalBarcodePrompt((prev) =>
+          prev
+            ? {
+                ...prev,
+                saving: false,
+                error: "No se pudo crear el artículo en tu inventario (revisá límites o permisos).",
+              }
+            : null
+        );
+        return;
+      }
+      const addUnits = isBoxCode ? created.unidadesPorCaja || 6 : 1;
+      const added = addItemToCart(created, undefined, Math.min(addUnits, parsedStock));
+      if (added) playPosBeep("ok");
+      setGlobalBarcodePrompt(null);
+      showTimedNotice(
+        "ok",
+        `«${created.nombre}» creado desde Base Global y agregado al ticket.`
+      );
+    } catch (err) {
+      setGlobalBarcodePrompt((prev) =>
+        prev
+          ? {
+              ...prev,
+              saving: false,
+              error:
+                err instanceof Error
+                  ? err.message
+                  : "Error al crear el producto desde Base Global.",
+            }
+          : null
+      );
+    }
+  };
+
   // Barcode scan handler (used by HID global listener, search input Enter, camera modal, and Web Serial scanner)
   const handleBarcodeDetected = useCallback(
     (rawCode: string): boolean => {
@@ -943,11 +1366,19 @@ export default function PosView({
       });
       showTimedNotice(
         "err",
-        `Código «${clean}» no encontrado en el inventario. Podés asignarlo en la ficha del producto.`
+        `Código «${clean}» no encontrado en el inventario. Buscando en Base Global...`
       );
+      void lookupMissingBarcodeInGlobal(clean);
       return false;
     },
-    [activePosCombos, addComboToCart, addItemToCart, showTimedNotice, wines]
+    [
+      activePosCombos,
+      addComboToCart,
+      addItemToCart,
+      lookupMissingBarcodeInGlobal,
+      showTimedNotice,
+      wines,
+    ]
   );
 
   // Global USB / Bluetooth HID keyboard-wedge scanner listener
@@ -961,6 +1392,7 @@ export default function PosView({
         showCameraScanner ||
         postSaleReceipt !== null ||
         showCustomItemModal ||
+        globalBarcodePrompt !== null ||
         variantPickerWine !== null
       ) {
         return;
@@ -1175,6 +1607,15 @@ export default function PosView({
     });
   }, [activePosCombos, search]);
 
+  const posRegionCatalog = useMemo(() => buildRegionFilterOptions(wines), [wines]);
+  const posAvailableZones = useMemo(
+    () =>
+      regionFilter === "all"
+        ? posRegionCatalog.allZones
+        : posRegionCatalog.zonesByRegion[regionFilter] ?? [],
+    [posRegionCatalog, regionFilter]
+  );
+
   // Catalog filtering & sorting (best-selling products first by default)
   const filteredCatalog = useMemo(() => {
     if (categoryFilter === "Combos") return [];
@@ -1184,6 +1625,9 @@ export default function PosView({
         w.tipo !== categoryFilter &&
         !w.variants?.some((v) => v.tipo === categoryFilter)
       ) {
+        return false;
+      }
+      if (!matchesRegionAndZoneFilter(w.region, regionFilter, zoneFilter)) {
         return false;
       }
       return matchesWineSearch(w, search);
@@ -1204,11 +1648,41 @@ export default function PosView({
         return a.idx - b.idx;
       })
       .map((entry) => entry.wine);
-  }, [catalogSort, categoryFilter, salesCountByWineId, search, wines]);
+  }, [
+    catalogSort,
+    categoryFilter,
+    regionFilter,
+    salesCountByWineId,
+    search,
+    wines,
+    zoneFilter,
+  ]);
 
   const hasSearchQuery = search.trim().length > 0;
+  const hasRegionOrZoneFilter = regionFilter !== "all" || zoneFilter !== "all";
+  const activeRegionFilterLabel = useMemo(() => {
+    const parts: string[] = [];
+    if (regionFilter !== "all") {
+      const reg = posRegionCatalog.regions.find((r) => r.key === regionFilter);
+      parts.push(reg?.label || regionFilter);
+    }
+    if (zoneFilter !== "all") {
+      const zoneOpt = posRegionCatalog.allZones.find(
+        (z) => makeZoneFilterValue(z.regionKey, z.key) === zoneFilter
+      );
+      if (zoneOpt) {
+        if (regionFilter === "all") {
+          parts.push(`${zoneOpt.label} (${zoneOpt.regionLabel})`);
+        } else {
+          parts.push(zoneOpt.label);
+        }
+      }
+    }
+    return parts.join(" · ");
+  }, [posRegionCatalog, regionFilter, zoneFilter]);
+
   const displayedCatalog = useMemo(() => {
-    if (hasSearchQuery) return filteredCatalog;
+    if (hasSearchQuery || hasRegionOrZoneFilter) return filteredCatalog;
     if (salesCountByWineId.size === 0) return filteredCatalog.slice(0, 6);
     return filteredCatalog
       .map((w, idx) => ({
@@ -1222,7 +1696,7 @@ export default function PosView({
       })
       .slice(0, 6)
       .map((entry) => entry.wine);
-  }, [filteredCatalog, hasSearchQuery, salesCountByWineId]);
+  }, [filteredCatalog, hasRegionOrZoneFilter, hasSearchQuery, salesCountByWineId]);
 
   const promoInputLines = useMemo<PromoInputCartLine[]>(
     () =>
@@ -1395,8 +1869,9 @@ export default function PosView({
       });
       showTimedNotice(
         "err",
-        `Código «${clean}» sin coincidencias en el inventario.`
+        `Código «${clean}» sin coincidencias en el inventario. Buscando en Base Global...`
       );
+      void lookupMissingBarcodeInGlobal(clean);
       setSearch("");
     }
   };
@@ -1892,6 +2367,9 @@ export default function PosView({
       stockUpdated:
         stockUpdates.length > 0 || Boolean(activeWebOrder?.stockAlreadyDeducted),
       priceTier,
+      ...(operatorUid ? { soldByUid: operatorUid } : {}),
+      ...(operatorName ? { soldByName: operatorName } : {}),
+      ...(operatorRole ? { soldByRole: operatorRole } : {}),
       status: "completed",
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -1911,14 +2389,26 @@ export default function PosView({
         ).catch(() => undefined);
       }
 
+      if (activeQuote) {
+        const billedQuote = activeQuote;
+        setActiveQuote(null);
+        void onQuoteBilled?.(
+          billedQuote.id,
+          newSale.id,
+          newSale.ticketNumber
+        ).catch(() => undefined);
+      }
+
       // Advance ticket number in config
       void onSaveTicketTemplate({
         ...ticketTemplate,
         nextTicketNumber: ticketNumber + 1,
       }).catch(() => undefined);
 
-      // Refresh active cash shift metrics if open
-      setActiveCashShift(loadActiveShift(tenantUid));
+      // Refresh local cash shift fallback if not controlled
+      if (!isControlledShift) {
+        setLocalActiveCashShift(loadActiveShift(tenantUid));
+      }
 
       // Reset cart & form
       setCart([]);
@@ -2046,6 +2536,7 @@ export default function PosView({
       showCameraScanner ||
       postSaleReceipt !== null ||
       showCustomItemModal ||
+      globalBarcodePrompt !== null ||
       variantPickerWine !== null,
     canSubmitSale,
     autoPrintOnConfirm,
@@ -2063,7 +2554,8 @@ export default function PosView({
       const st = pcShortcutsRef.current;
 
       if (e.key === "Escape") {
-        if (variantPickerWine !== null) setVariantPickerWine(null);
+        if (globalBarcodePrompt !== null) setGlobalBarcodePrompt(null);
+        else if (variantPickerWine !== null) setVariantPickerWine(null);
         else if (showCustomItemModal) setShowCustomItemModal(false);
         else if (hardwareModalTab !== null) setHardwareModalTab(null);
         else if (showCameraScanner) setShowCameraScanner(false);
@@ -2103,6 +2595,7 @@ export default function PosView({
     window.addEventListener("keydown", onShortcutKeyDown);
     return () => window.removeEventListener("keydown", onShortcutKeyDown);
   }, [
+    globalBarcodePrompt,
     hardwareModalTab,
     postSaleReceipt,
     showCameraScanner,
@@ -2722,6 +3215,92 @@ export default function PosView({
                 )}
               </button>
             </div>
+
+            {/* Hierarchical Region & Sub-Zone Filters */}
+            {categoryFilter !== "Combos" && (
+              <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2 pt-0.5">
+                <div className="relative flex items-center">
+                  <MapPin className="w-3.5 h-3.5 text-[#7A1C2E] absolute left-2.5 pointer-events-none" />
+                  <select
+                    value={regionFilter}
+                    onChange={(e) => {
+                      const nextRegion = e.target.value;
+                      setRegionFilter(nextRegion);
+                      if (nextRegion !== "all" && zoneFilter !== "all") {
+                        const validInRegion = (
+                          posRegionCatalog.zonesByRegion[nextRegion] ?? []
+                        ).some(
+                          (z) => makeZoneFilterValue(z.regionKey, z.key) === zoneFilter
+                        );
+                        if (!validInRegion) setZoneFilter("all");
+                      }
+                    }}
+                    aria-label="Filtrar por región o provincia"
+                    className={`w-full min-h-[36px] pl-8 pr-3 rounded-lg border text-xs font-medium tabular-nums transition-colors ${
+                      regionFilter !== "all"
+                        ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.05] text-[#7A1C2E]"
+                        : "border-[#E6DFD5] bg-[#fbf9f6] text-[#171412]"
+                    }`}
+                  >
+                    <option value="all">
+                      {posRegionCatalog.regions.length > 0
+                        ? "Región: Todas"
+                        : "Región: Sin regiones cargadas"}
+                    </option>
+                    {posRegionCatalog.regions.map((r) => (
+                      <option key={r.key} value={r.key}>
+                        {r.label} ({r.count})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <select
+                  value={zoneFilter}
+                  disabled={posAvailableZones.length === 0}
+                  onChange={(e) => setZoneFilter(e.target.value)}
+                  aria-label="Filtrar por zona o subregión específica"
+                  className={`w-full min-h-[36px] px-3 rounded-lg border text-xs font-medium tabular-nums transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
+                    zoneFilter !== "all"
+                      ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.05] text-[#7A1C2E]"
+                      : "border-[#E6DFD5] bg-[#fbf9f6] text-[#171412]"
+                  }`}
+                >
+                  <option value="all">
+                    {posAvailableZones.length === 0
+                      ? regionFilter === "all"
+                        ? "Zona específica: Sin subzonas"
+                        : "Sin subzonas en esta región"
+                      : regionFilter === "all"
+                        ? "Zona específica: Todas"
+                        : "Todas las zonas de la región"}
+                  </option>
+                  {posAvailableZones.map((z) => {
+                    const val = makeZoneFilterValue(z.regionKey, z.key);
+                    return (
+                      <option key={val} value={val}>
+                        {regionFilter === "all"
+                          ? `${z.label} · ${z.regionLabel} (${z.count})`
+                          : `${z.label} (${z.count})`}
+                      </option>
+                    );
+                  })}
+                </select>
+
+                {hasRegionOrZoneFilter && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRegionFilter("all");
+                      setZoneFilter("all");
+                    }}
+                    className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-semibold text-[#7A1C2E] whitespace-nowrap shrink-0"
+                  >
+                    Limpiar zona
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Product & Combos Grid */}
@@ -2730,15 +3309,18 @@ export default function PosView({
             <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 text-center flex flex-col items-center gap-2.5">
               <Wine className="w-7 h-7 text-[#C8B9AA]" />
               <p className="text-sm font-semibold text-[#171412]">
-                No hay productos que coincidan con «{search || categoryFilter}»
+                No hay productos que coincidan con «
+                {search || activeRegionFilterLabel || categoryFilter}»
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 mt-1">
-                {(search || categoryFilter !== "Todos") && (
+                {(search || categoryFilter !== "Todos" || hasRegionOrZoneFilter) && (
                   <button
                     type="button"
                     onClick={() => {
                       setSearch("");
                       setCategoryFilter("Todos");
+                      setRegionFilter("all");
+                      setZoneFilter("all");
                     }}
                     className="min-h-[38px] px-3.5 rounded-xl border border-[#E6DFD5] text-xs font-medium text-[#171412] hover:bg-[#FAF8F5]"
                   >
@@ -2902,11 +3484,13 @@ export default function PosView({
                       <h2 className="font-editorial text-xl lg:text-2xl font-bold text-[#171412] tracking-tight">
                         {hasSearchQuery
                           ? `Resultados para «${search.trim()}»`
-                          : "Más consumidos en mostrador"}
+                          : hasRegionOrZoneFilter
+                            ? `Origen: ${activeRegionFilterLabel}`
+                            : "Más consumidos en mostrador"}
                       </h2>
                     </div>
-                    <span className="font-mono text-[11px] text-[#6E655F]">
-                      {!hasSearchQuery
+                    <span className="font-mono text-[11px] text-[#6E655F] tabular-nums">
+                      {!hasSearchQuery && !hasRegionOrZoneFilter
                         ? `Sugerencias en reposo · ${displayedCatalog.length} producto(s)`
                         : `${filteredCatalog.length} resultado(s)`}
                     </span>
@@ -2915,7 +3499,9 @@ export default function PosView({
                   {/* Responsive Cards: Compact row on mobile, 3-col PC bottle cards on lg+ */}
                   <div
                     className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 lg:gap-3 ${
-                      hasSearchQuery ? "max-h-[64vh] overflow-y-auto pr-0.5" : ""
+                      hasSearchQuery || hasRegionOrZoneFilter
+                        ? "max-h-[64vh] overflow-y-auto pr-0.5"
+                        : ""
                     }`}
                   >
                     {displayedCatalog.map((wine) => {
@@ -2989,7 +3575,7 @@ export default function PosView({
                                 {wine.nombre}
                               </p>
                               <p className="lg:hidden text-[11px] text-[#6E655F] truncate">
-                                {[wine.bodega, wine.varietal, wine.cosecha]
+                                {[wine.bodega, wine.varietal, wine.cosecha, wine.region]
                                   .filter(Boolean)
                                   .join(" · ")}
                               </p>
@@ -2998,7 +3584,9 @@ export default function PosView({
                                 {wine.varietal && <span>{wine.varietal}</span>}
                                 {wine.varietal && wine.cosecha && <span>·</span>}
                                 {wine.cosecha && <span>{wine.cosecha}</span>}
-                                {(wine.varietal || wine.cosecha) && <span>·</span>}
+                                {wine.region && (wine.varietal || wine.cosecha) && <span>·</span>}
+                                {wine.region && <span>{wine.region}</span>}
+                                {(wine.varietal || wine.cosecha || wine.region) && <span>·</span>}
                                 <span
                                   className={`font-medium ${
                                     isOut
@@ -3273,6 +3861,7 @@ export default function PosView({
                     onClick={() => {
                       setCart([]);
                       setActiveWebOrder(null);
+                      setActiveQuote(null);
                       setIsBonusMode(false);
                     }}
                     title="Vaciar ticket actual"
@@ -3307,6 +3896,52 @@ export default function PosView({
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
+              </div>
+            )}
+
+            {activeQuote && (
+              <div className="rounded-lg bg-sky-50 border border-sky-200 px-3 py-2 flex flex-col gap-1.5 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-semibold text-sky-900 truncate">
+                      Facturando Presupuesto {formatQuoteNumber(activeQuote.quoteNumber)} ·{" "}
+                      {activeQuote.customerName}
+                    </p>
+                    <p className="text-[11px] text-sky-800/85 truncate">
+                      Válido hasta {formatIsoDateAr(activeQuote.validUntil)} · Descontará stock al cobrar
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveQuote(null)}
+                    title="Desvincular presupuesto de este ticket"
+                    aria-label="Desvincular presupuesto"
+                    className="p-1 rounded text-sky-800 hover:bg-sky-100 shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                {quotePriceChangesCount > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-sky-200/80">
+                    <span className="text-[11px] font-medium text-amber-900">
+                      {quotePriceChangesCount}{" "}
+                      {quotePriceChangesCount === 1
+                        ? "artículo cambió de precio desde el presupuesto"
+                        : "artículos cambiaron de precio desde el presupuesto"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleApplyQuotePriceMode(!activeQuote.usingCurrentPrices)
+                      }
+                      className="px-2.5 py-1 rounded-md bg-white border border-sky-300 text-[11px] font-semibold text-sky-900 hover:bg-sky-100"
+                    >
+                      {activeQuote.usingCurrentPrices
+                        ? "Mantener precio del presupuesto"
+                        : "Actualizar a precios vigentes"}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -4403,6 +5038,146 @@ export default function PosView({
         </div>
       )}
 
+      {/* Global Catalog Barcode Miss -> Quick Create & Add Modal */}
+      {globalBarcodePrompt && (
+        <div
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Producto encontrado en Base Global"
+        >
+          <form
+            onSubmit={(e) => void handleConfirmGlobalBarcodeCreateAndAdd(e)}
+            className="bg-white w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border border-[#E6DFD5] shadow-2xl overflow-hidden flex flex-col"
+          >
+            <div className="px-5 py-4 border-b border-[#E6DFD5] bg-[#FAF8F5] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Globe className="w-5 h-5 text-[#7A1C2E] shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-[#171412] truncate">
+                    Encontrado en Base Global
+                  </h3>
+                  <p className="text-[11px] font-mono text-[#6E655F] truncate">
+                    Código: {globalBarcodePrompt.code}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGlobalBarcodePrompt(null)}
+                aria-label="Cerrar"
+                className="min-h-[36px] min-w-[36px] rounded-lg flex items-center justify-center text-[#6E655F] hover:bg-[#E6DFD5]/50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 flex flex-col gap-3.5">
+              <div className="flex items-center gap-3 p-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5]">
+                <div className="w-12 h-14 rounded-lg border border-[#E6DFD5] bg-white overflow-hidden flex items-center justify-center shrink-0">
+                  {globalBarcodePrompt.product.imageDataUrl ||
+                  globalBarcodePrompt.product.imageUrl ? (
+                    <img
+                      src={
+                        globalBarcodePrompt.product.imageDataUrl ||
+                        globalBarcodePrompt.product.imageUrl
+                      }
+                      alt={globalBarcodePrompt.product.nombre}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <Wine className="w-5 h-5 text-[#C8B9AA]" />
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-semibold text-[#171412] truncate">
+                    {globalBarcodePrompt.product.nombre}
+                  </p>
+                  <p className="text-xs text-[#6E655F] truncate">
+                    {[
+                      globalBarcodePrompt.product.bodega,
+                      globalBarcodePrompt.product.varietal,
+                      globalBarcodePrompt.product.volumen,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-semibold text-[#7A1C2E]">
+                    Tu precio de venta ($)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    required
+                    autoFocus
+                    value={globalBarcodePrompt.priceStr}
+                    onChange={(e) =>
+                      setGlobalBarcodePrompt((prev) =>
+                        prev ? { ...prev, priceStr: e.target.value, error: null } : null
+                      )
+                    }
+                    placeholder="Ej. 14500"
+                    className="min-h-[42px] px-3 rounded-xl border border-[#7A1C2E]/45 bg-white font-mono tabular-nums text-sm font-bold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-[#6E655F]">
+                    Stock inicial
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    required
+                    value={globalBarcodePrompt.qtyStr}
+                    onChange={(e) =>
+                      setGlobalBarcodePrompt((prev) =>
+                        prev ? { ...prev, qtyStr: e.target.value } : null
+                      )
+                    }
+                    className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] font-mono tabular-nums text-sm font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                  />
+                </label>
+              </div>
+
+              {globalBarcodePrompt.error && (
+                <p className="text-xs text-[#B91C1C] bg-[#FEF2F2] border border-[#FECACA] rounded-lg px-3 py-2">
+                  {globalBarcodePrompt.error}
+                </p>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[#E6DFD5] flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setGlobalBarcodePrompt(null)}
+                className="min-h-[40px] px-4 rounded-xl border border-[#E6DFD5] bg-white text-xs font-medium text-[#6E655F]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={globalBarcodePrompt.saving}
+                className="min-h-[40px] px-4 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 shadow-xs"
+              >
+                {globalBarcodePrompt.saving && (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                )}
+                <span>Crear y agregar al carrito</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Custom Free Item Modal */}
       {showCustomItemModal && (
         <div
@@ -4790,14 +5565,25 @@ export default function PosView({
         isOpen={showCashShiftModal}
         onClose={() => {
           setShowCashShiftModal(false);
-          setActiveCashShift(loadActiveShift(tenantUid));
+          if (!isControlledShift) {
+            setLocalActiveCashShift(loadActiveShift(tenantUid));
+          }
         }}
         tenantUid={tenantUid}
         defaultOperatorName={operatorName}
         sales={sales}
         ticketTemplate={ticketTemplate}
+        activeShift={controlledActiveCashShift}
+        shiftsHistory={cashShiftsHistory}
+        canDeleteHistory={canDeleteShiftHistory}
+        onOpenShift={onOpenCashShift}
+        onRecordMovement={onRecordCashMovement}
+        onCloseShift={onCloseCashShift}
+        onDeleteShift={onDeleteCashShift}
         onShiftStateChanged={() => {
-          setActiveCashShift(loadActiveShift(tenantUid));
+          if (!isControlledShift) {
+            setLocalActiveCashShift(loadActiveShift(tenantUid));
+          }
         }}
       />
     </div>

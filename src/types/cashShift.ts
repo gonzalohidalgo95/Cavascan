@@ -51,6 +51,9 @@ export interface CashShift {
   denominationBreakdown?: CashDenominationBreakdown;
   openingNotes?: string;
   closingNotes?: string;
+  openedByUid?: string;
+  closedByUid?: string;
+  closedByName?: string;
   createdAt: string;
   updatedAt: string;
 }

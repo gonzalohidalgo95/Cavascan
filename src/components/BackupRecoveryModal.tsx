@@ -30,6 +30,7 @@ import {
   type AuditLogEntry,
 } from "../lib/auditLogStore";
 import { formatFirestoreUserError } from "../lib/firebase";
+import StoragePersistencePanel from "./StoragePersistencePanel";
 
 interface BackupRecoveryModalProps {
   uid: string;
@@ -38,6 +39,7 @@ interface BackupRecoveryModalProps {
   actorRole?: "owner" | "employee" | "superadmin";
   wines: WineItem[];
   lists: CustomWineList[];
+  pendingSyncCount?: number;
   onClose: () => void;
 }
 
@@ -100,6 +102,7 @@ export default function BackupRecoveryModal({
   actorRole = "owner",
   wines,
   lists,
+  pendingSyncCount,
   onClose,
 }: BackupRecoveryModalProps) {
   const [activeTab, setActiveTab] = useState<ModalTab>("backups");
@@ -350,6 +353,17 @@ export default function BackupRecoveryModal({
                   <span>Descargar archivo JSON</span>
                 </button>
               </div>
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <h3 className="text-xs font-semibold text-[#6E655F]">
+                Almacenamiento local protegido (IndexedDB)
+              </h3>
+              <StoragePersistencePanel
+                localProductCount={wines.length}
+                pendingSyncCount={pendingSyncCount}
+                surface="white"
+              />
             </div>
 
             {feedback && (

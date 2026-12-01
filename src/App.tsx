@@ -14,7 +14,9 @@ import {
   Cloud,
   Crown,
   Download,
+  FileText,
   FileUp,
+  Globe,
   History,
   Home,
   LayoutGrid,
@@ -84,6 +86,20 @@ import {
   type SuppliersSubTab,
 } from "./types/erp";
 import type { PromotionRule, PromotionType } from "./types/promotions";
+import { formatQuoteNumber, type QuoteRecord } from "./types/quotes";
+import type {
+  CashDenominationBreakdown,
+  CashMovementType,
+  CashShift,
+} from "./types/cashShift";
+import {
+  appendMovementToCashShift,
+  buildClosedCashShiftRecord,
+  createOpenCashShiftRecord,
+  saveActiveShift,
+  saveShiftsHistory,
+  splitActiveAndClosedCashShifts,
+} from "./lib/cashShiftStore";
 import { findDuplicateCandidate, formatARS, syncWinesSnapshotToIndexedDb } from "./lib/storage";
 import {
   auth,
@@ -99,6 +115,7 @@ import {
   applyPurchaseChangesToWines,
   batchUpdateWinePricesInFirestore,
   buildNormalizedPurchaseRecord,
+  buildNormalizedQuoteRecord,
   cancelWebOrderWithStockInFirestore,
   clearAllWinesInFirestore,
   commitPosSaleWithStockUpdate,
@@ -111,24 +128,29 @@ import {
   createCustomWineList,
   createSupplierPaymentInFirestore,
   createWineInFirestore,
+  deleteCashShiftInFirestore,
   deleteCustomerDebtMovementInFirestore,
   deleteCustomerInFirestore,
   deleteCustomWineList,
   deletePosSaleInFirestore,
   deletePromotionInFirestore,
   deletePurchaseWithStockInFirestore,
+  deleteQuoteInFirestore,
   deleteSupplierInFirestore,
   deleteSupplierPaymentInFirestore,
   deleteWineInFirestore,
+  incrementPosQuoteNumberInFirestore,
   incrementPosTicketNumberInFirestore,
   loadErpAlertConfigFromFirestore,
   loadLocalErpAlertConfig,
   loadPosConfigFromFirestore,
+  markQuoteInvoicedInFirestore,
   migrateLocalWinesToFirestore,
   publishListToPublicCatalog,
   publishPromotionsToPublicCatalog,
   removeWineFromCustomList,
   sanitizeFirestoreId,
+  saveCashShiftInFirestore,
   saveCustomerInFirestore,
   saveErpAlertConfigToFirestore,
   saveLocalErpAlertConfig,
@@ -137,8 +159,10 @@ import {
   savePublicCatalogShippingZones,
   savePublicStorefrontSettings,
   savePurchaseWithStockInFirestore,
+  saveQuoteInFirestore,
   saveSupplierInFirestore,
   setCustomWineListProducts,
+  subscribeUserCashShifts,
   subscribeUserCreditNotes,
   subscribeUserCustomerDebtMovements,
   subscribeUserCustomers,
@@ -146,6 +170,7 @@ import {
   subscribeUserPromotions,
   subscribeUserPublicCatalog,
   subscribeUserPurchases,
+  subscribeUserQuotes,
   subscribeUserSupplierPayments,
   subscribeUserSuppliers,
   subscribeUserWebOrders,
@@ -173,18 +198,29 @@ import {
   getSyncQueueOpsSync,
   loadLocalErpSnapshot,
   loadLocalErpSnapshotSync,
+  loadLocalPosSalesIdbSnapshot,
+  loadLocalWinesIdbSnapshot,
   mergeRemoteRecordsWithQueue,
+  runSyncRuleEpochMigrationIfNeeded,
   saveLocalErpSnapshot,
+  saveLocalPosSalesIdbSnapshot,
+  saveLocalWinesIdbSnapshot,
   subscribeSyncQueueState,
   type QueuedSyncOp,
   type SyncQueueSnapshotState,
 } from "./lib/offlineSyncQueue";
 import {
+  loadLocalPosPrinterPrefs,
   loadLocalPosSalesCache,
   loadLocalPosTicketTemplate,
   saveLocalPosSalesCache,
   saveLocalPosTicketTemplate,
 } from "./lib/posPrinter";
+import { findAndOpenAuthorizedSerialPrinter } from "./lib/barcodeUtils";
+import {
+  printEscPosQuoteToSerial,
+  printQuoteToNetworkEndpoint,
+} from "./lib/quoteExport";
 import {
   evaluateCustomerAlerts,
   evaluateSupplierAlerts,
@@ -198,12 +234,16 @@ import {
   createPlanRequest,
   ensureSaasTenantForOwner,
   loadCachedSaasTenant,
+  loadCachedSaasTenantAsync,
   loadCachedTenantSession,
+  loadCachedTenantSessionAsync,
   resolveUserTenantSession,
   saveCachedTenantSession,
   subscribeCurrentEmployeeLink,
   subscribeTenantEmployees,
   subscribeTenantEntitlement,
+  subscribeSaasGlobalConfig,
+  updateTenantGlobalCatalogSetting,
 } from "./lib/saasStore";
 import { logTenantAuditEvent } from "./lib/auditLogStore";
 import {
@@ -217,6 +257,7 @@ import {
   type EmployeeLink,
   type PaymentGatewayChoice,
   type ResolvedTenantSession,
+  type SaasGlobalConfig,
   type SaasPlanId,
   type SaasTenant,
 } from "./types/saas";
@@ -229,11 +270,11 @@ import InventoryView from "./components/InventoryView";
 import LandingPageView from "./components/LandingPageView";
 import ManualArticleView from "./components/ManualArticleView";
 import type { PromoDraftRequest } from "./components/PromotionsView";
+import QuoteA4PrintSheet from "./components/QuoteA4PrintSheet";
 import ThermalReceiptPreview from "./components/ThermalReceiptPreview";
 import WebOrdersView from "./components/WebOrdersView";
 import WineDetailModal from "./components/WineDetailModal";
 import ListImportModal from "./components/ListImportModal";
-import GlobalCatalogModal from "./components/GlobalCatalogModal";
 import BackupRecoveryModal from "./components/BackupRecoveryModal";
 import {
   upsertGlobalCatalogBatchBackground,
@@ -249,11 +290,13 @@ const CatalogHubView = lazy(() => import("./components/CatalogHubView"));
 const CustomersView = lazy(() => import("./components/CustomersView"));
 const EmployeesView = lazy(() => import("./components/EmployeesView"));
 const ExportView = lazy(() => import("./components/ExportView"));
+const GlobalCatalogView = lazy(() => import("./components/GlobalCatalogView"));
 const HowToUseView = lazy(() => import("./components/HowToUseView"));
 const PosView = lazy(() => import("./components/PosView"));
 const PromotionsView = lazy(() => import("./components/PromotionsView"));
 const PublicCatalogView = lazy(() => import("./components/PublicCatalogView"));
 const PurchasesView = lazy(() => import("./components/PurchasesView"));
+const QuotesView = lazy(() => import("./components/QuotesView"));
 const SalesView = lazy(() => import("./components/SalesView"));
 const SuperAdminView = lazy(() => import("./components/SuperAdminView"));
 const SuppliersView = lazy(() => import("./components/SuppliersView"));
@@ -295,6 +338,20 @@ function AuthenticatedCavaScanApp() {
   const [tenantSession, setTenantSession] = useState<ResolvedTenantSession | null>(null);
   const [tenantSessionReady, setTenantSessionReady] = useState(false);
   const [tenantEntitlement, setTenantEntitlement] = useState<SaasTenant | null>(null);
+  const [globalConfig, setGlobalConfig] = useState<SaasGlobalConfig>({
+    disablePdfArticleImportGlobal: false,
+    disablePhotoPurchaseImportGlobal: false,
+    updatedAt: "",
+  });
+
+  useEffect(() => {
+    if (!user?.uid) return;
+    const unsub = subscribeSaasGlobalConfig(
+      (cfg) => setGlobalConfig(cfg),
+      (err) => console.warn("Global config load warning:", err)
+    );
+    return () => unsub();
+  }, [user?.uid]);
   const [tenantEmployees, setTenantEmployees] = useState<EmployeeLink[]>([]);
   const [pendingReqStoreName, setPendingReqStoreName] = useState("");
   const [pendingReqPlanId, setPendingReqPlanId] = useState<Exclude<SaasPlanId, "trial">>("comercio");
@@ -347,6 +404,10 @@ function AuthenticatedCavaScanApp() {
   const [promotions, setPromotions] = useState<PromotionRule[]>([]);
   const promotionsRef = useRef<PromotionRule[]>([]);
   promotionsRef.current = promotions;
+  const [quotes, setQuotes] = useState<QuoteRecord[]>([]);
+  const quotesRef = useRef<QuoteRecord[]>([]);
+  quotesRef.current = quotes;
+  const [pendingQuoteForPos, setPendingQuoteForPos] = useState<QuoteRecord | null>(null);
   const [promoDraftIntent, setPromoDraftIntent] = useState<PromoDraftRequest | null>(null);
   const [editingPurchase, setEditingPurchase] = useState<PurchaseRecord | null>(null);
   const [preselectedPurchaseSupplierId, setPreselectedPurchaseSupplierId] = useState<string | null>(null);
@@ -369,11 +430,12 @@ function AuthenticatedCavaScanApp() {
     purchaseId?: string;
   } | null>(null);
   const [showListImport, setShowListImport] = useState(false);
-  const [showGlobalCatalog, setShowGlobalCatalog] = useState(false);
   const [showBackups, setShowBackups] = useState(false);
   const [showPublishCatalog, setShowPublishCatalog] = useState(false);
   const [showAdminSettings, setShowAdminSettings] = useState(false);
   const [publishCatalogInitialListId, setPublishCatalogInitialListId] = useState<string>("all");
+  const [pendingPricingFocusIds, setPendingPricingFocusIds] = useState<string[]>([]);
+  const [pendingWizardOpenToken, setPendingWizardOpenToken] = useState(0);
   const [rateLimitBanner, setRateLimitBanner] = useState<string | null>(null);
   const [snoozedDuplicateIds, setSnoozedDuplicateIds] = useState<Set<string>>(
     () => new Set()
@@ -386,6 +448,13 @@ function AuthenticatedCavaScanApp() {
   const [posSales, setPosSales] = useState<PosSale[]>([]);
   const posSalesRef = useRef<PosSale[]>([]);
   posSalesRef.current = posSales;
+  const [cashShifts, setCashShifts] = useState<CashShift[]>([]);
+  const cashShiftsRef = useRef<CashShift[]>([]);
+  cashShiftsRef.current = cashShifts;
+  const { activeShift: activeCashShift, closedShifts: closedCashShifts } = useMemo(
+    () => splitActiveAndClosedCashShifts(cashShifts),
+    [cashShifts]
+  );
   const [webOrders, setWebOrders] = useState<WebOrder[]>([]);
   const [pendingWebOrderForPos, setPendingWebOrderForPos] = useState<WebOrder | null>(null);
   const [soundMuted, setSoundMuted] = useState<boolean>(() => loadWebOrdersSoundMuted());
@@ -405,6 +474,11 @@ function AuthenticatedCavaScanApp() {
   const [printReceiptJob, setPrintReceiptJob] = useState<{
     sale?: PosSale;
     creditNote?: CreditNote;
+    quote?: QuoteRecord;
+    template: PosTicketTemplate;
+  } | null>(null);
+  const [printQuoteA4Job, setPrintQuoteA4Job] = useState<{
+    quote: QuoteRecord;
     template: PosTicketTemplate;
   } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
@@ -538,12 +612,22 @@ function AuthenticatedCavaScanApp() {
   const canUseCustomers = isModuleEnabledForTenant(tenantEntitlement, "customers", isSuperAdmin);
   const canUsePurchases = isModuleEnabledForTenant(tenantEntitlement, "purchases", isSuperAdmin);
   const canUseEmployees = isModuleEnabledForTenant(tenantEntitlement, "employees", isSuperAdmin);
+  const canUseQuotes = isModuleEnabledForTenant(tenantEntitlement, "quotes", isSuperAdmin);
   const canViewCost = checkGranularPermission(
     tenantSession,
     tenantEntitlement,
     "inventory",
     "viewCost",
     isSuperAdmin
+  );
+  const isPdfArticleImportDisabled = Boolean(
+    globalConfig.disablePdfArticleImportGlobal || tenantEntitlement?.disablePdfArticleImport
+  );
+  const isPhotoPurchaseImportDisabled = Boolean(
+    globalConfig.disablePhotoPurchaseImportGlobal || tenantEntitlement?.disablePhotoPurchaseImport
+  );
+  const isGlobalCatalogDisabled = Boolean(
+    globalConfig.disableGlobalCatalogGlobal || tenantEntitlement?.disableGlobalCatalog
   );
 
   const renderBlockedModuleMessage = (moduleName: string) => (
@@ -594,6 +678,12 @@ function AuthenticatedCavaScanApp() {
         setCustomers([]);
         setCustomerDebtMovements([]);
         setCreditNotes([]);
+        cashShiftsRef.current = [];
+        setCashShifts([]);
+        quotesRef.current = [];
+        setQuotes([]);
+        setPendingQuoteForPos(null);
+        setPrintQuoteA4Job(null);
         setEditingPurchase(null);
         setRemoteSyncedUid(null);
         setActiveListId("all");
@@ -630,6 +720,17 @@ function AuthenticatedCavaScanApp() {
       if (cachedTenant) setTenantEntitlement(cachedTenant);
     } else {
       setTenantSessionReady(false);
+      void loadCachedTenantSessionAsync(userUid).then(async (idbSession) => {
+        if (!active || !idbSession) return;
+        setTenantSession((prev) => prev ?? idbSession);
+        const idbTenant = await loadCachedSaasTenantAsync(idbSession.cuentaPadreId);
+        if (active && idbTenant) {
+          setTenantEntitlement((prev) => prev ?? idbTenant);
+        }
+        if (active) {
+          setTenantSessionReady(true);
+        }
+      });
     }
 
     let unsubEntitlement: (() => void) | null = null;
@@ -735,6 +836,7 @@ function AuthenticatedCavaScanApp() {
         setArticlesSubTab("inventory");
       } else if (
         activeTab !== "pos" &&
+        activeTab !== "quotes" &&
         activeTab !== "orders" &&
         activeTab !== "articles"
       ) {
@@ -742,8 +844,15 @@ function AuthenticatedCavaScanApp() {
       }
     } else if (activeTab === "superadmin" && !isSuperAdmin) {
       setActiveTab("dashboard");
+    } else if (
+      !isEmployee &&
+      activeTab === "articles" &&
+      articlesSubTab === "global_catalog" &&
+      isGlobalCatalogDisabled
+    ) {
+      setArticlesSubTab("inventory");
     }
-  }, [activeTab, articlesSubTab, isEmployee, isSuperAdmin, tenantSessionReady, userUid]);
+  }, [activeTab, articlesSubTab, isEmployee, isGlobalCatalogDisabled, isSuperAdmin, tenantSessionReady, userUid]);
 
   useEffect(() => {
     if (!authReady || !userUid || !tenantSessionReady || !tenantUid || !tenantAccess.allowed) {
@@ -879,9 +988,39 @@ function AuthenticatedCavaScanApp() {
       promotionsRef.current = merged;
       setPromotions(merged);
     }
+    const syncQuotes = loadLocalErpSnapshotSync<QuoteRecord>(tenantUid, "quotes");
+    if (syncQuotes.length > 0) {
+      const merged = mergeRemoteRecordsWithQueue(
+        syncQuotes,
+        initialQueueOps,
+        ["save_quote"],
+        ["delete_quote"],
+        (op) => (op.payload.quote as QuoteRecord) ?? null,
+        (a, b) => {
+          if (b.quoteNumber !== a.quoteNumber) return b.quoteNumber - a.quoteNumber;
+          return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        }
+      );
+      quotesRef.current = merged;
+      setQuotes(merged);
+    }
+    const syncCashShifts = loadLocalErpSnapshotSync<CashShift>(tenantUid, "cashShifts");
+    if (syncCashShifts.length > 0) {
+      const merged = mergeRemoteRecordsWithQueue(
+        syncCashShifts,
+        initialQueueOps,
+        ["save_cash_shift"],
+        ["delete_cash_shift"],
+        (op) => (op.payload.shift as CashShift) ?? null,
+        (a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime()
+      );
+      cashShiftsRef.current = merged;
+      setCashShifts(merged);
+    }
 
     // Async IndexedDB hydration in case localStorage was skipped/trimmed
     void Promise.all([
+      loadLocalWinesIdbSnapshot(tenantUid),
       loadLocalErpSnapshot<Supplier>(tenantUid, "suppliers"),
       loadLocalErpSnapshot<PurchaseRecord>(tenantUid, "purchases"),
       loadLocalErpSnapshot<SupplierPayment>(tenantUid, "supplierPayments"),
@@ -889,9 +1028,21 @@ function AuthenticatedCavaScanApp() {
       loadLocalErpSnapshot<CustomerDebtMovement>(tenantUid, "customerDebtMovements"),
       loadLocalErpSnapshot<PromotionRule>(tenantUid, "promotions"),
       loadLocalErpSnapshot<CreditNote>(tenantUid, "creditNotes"),
-    ]).then(([idbSup, idbPur, idbPay, idbCus, idbDebt, idbPromo, idbNc]) => {
+      loadLocalErpSnapshot<QuoteRecord>(tenantUid, "quotes"),
+      loadLocalErpSnapshot<CashShift>(tenantUid, "cashShifts"),
+    ]).then(([idbWines, idbSup, idbPur, idbPay, idbCus, idbDebt, idbPromo, idbNc, idbQuotes, idbShifts]) => {
       if (!active) return;
       const ops = pendingQueueOpsRef.current;
+      if (winesRef.current.length === 0) {
+        if (idbWines.length > 0) {
+          const mergedWines = mergeWithPendingWines(idbWines);
+          winesRef.current = mergedWines;
+          setWines(mergedWines);
+          setLoading(false);
+        } else if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          setLoading(false);
+        }
+      }
       if (suppliersRef.current.length === 0 && idbSup.length > 0) {
         const next = mergeRemoteRecordsWithQueue(
           idbSup,
@@ -979,6 +1130,33 @@ function AuthenticatedCavaScanApp() {
         creditNotesRef.current = next;
         setCreditNotes(next);
       }
+      if (quotesRef.current.length === 0 && idbQuotes.length > 0) {
+        const next = mergeRemoteRecordsWithQueue(
+          idbQuotes,
+          ops,
+          ["save_quote"],
+          ["delete_quote"],
+          (op) => (op.payload.quote as QuoteRecord) ?? null,
+          (a, b) => {
+            if (b.quoteNumber !== a.quoteNumber) return b.quoteNumber - a.quoteNumber;
+            return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+          }
+        );
+        quotesRef.current = next;
+        setQuotes(next);
+      }
+      if (cashShiftsRef.current.length === 0 && idbShifts.length > 0) {
+        const next = mergeRemoteRecordsWithQueue(
+          idbShifts,
+          ops,
+          ["save_cash_shift"],
+          ["delete_cash_shift"],
+          (op) => (op.payload.shift as CashShift) ?? null,
+          (a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime()
+        );
+        cashShiftsRef.current = next;
+        setCashShifts(next);
+      }
     });
 
     const unsubQueue = subscribeSyncQueueState(tenantUid, (qState) => {
@@ -1050,8 +1228,21 @@ function AuthenticatedCavaScanApp() {
       );
     };
 
-    // Attempt initial flush on startup if online and items were queued from earlier offline/quota session
-    tryFlushQueue(false);
+    // Attempt initial flush on startup (plus one-time post-rule-fix migration flush)
+    void runSyncRuleEpochMigrationIfNeeded(tenantUid, () => winesRef.current).then(
+      (epochRes) => {
+        if (!active) return;
+        if (epochRes && epochRes.syncedCount > 0 && epochRes.remainingCount === 0) {
+          setSyncStatus("saved");
+          setSyncQuotaExceeded(false);
+          setSyncMessage(
+            `Se sincronizaron ${epochRes.syncedCount} registro(s) pendientes con Firebase.`
+          );
+          return;
+        }
+        tryFlushQueue(false);
+      }
+    );
 
     const handleOnline = () => {
       if (!active) return;
@@ -1076,6 +1267,7 @@ function AuthenticatedCavaScanApp() {
         const next = mergeWithPendingWines(items);
         winesRef.current = next;
         setWines(next);
+        void saveLocalWinesIdbSnapshot(tenantUid, next);
         setRemoteSyncedUid(tenantUid);
         setSyncQuotaExceeded(false);
         setSyncStatus((prev) => (prev === "error" ? "idle" : prev));
@@ -1312,6 +1504,49 @@ function AuthenticatedCavaScanApp() {
       (err) => reportSyncError(err, "Error al sincronizar promociones y combos.")
     );
 
+    const unsubQuotes = subscribeUserQuotes(
+      tenantUid,
+      (items) => {
+        if (!active) return;
+        let merged = mergeRemoteRecordsWithQueue(
+          items,
+          pendingQueueOpsRef.current,
+          ["save_quote"],
+          ["delete_quote"],
+          (op) => (op.payload.quote as QuoteRecord) ?? null,
+          (a, b) => {
+            if (b.quoteNumber !== a.quoteNumber) return b.quoteNumber - a.quoteNumber;
+            return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+          }
+        );
+        const invoicedOps = new Map<string, QueuedSyncOp>();
+        for (const op of pendingQueueOpsRef.current) {
+          if (op.opType === "mark_quote_invoiced") {
+            invoicedOps.set(op.entityId, op);
+          }
+        }
+        if (invoicedOps.size > 0) {
+          merged = merged.map((q) => {
+            const op = invoicedOps.get(q.id);
+            if (!op) return q;
+            return {
+              ...q,
+              status: "invoiced" as const,
+              invoicedAt:
+                q.invoicedAt ||
+                new Date(op.createdAt || Date.now()).toISOString().slice(0, 40),
+              posSaleId: String(op.payload.posSaleId || q.posSaleId || ""),
+              posTicketNumber: Number(op.payload.posTicketNumber || q.posTicketNumber || 0),
+            };
+          });
+        }
+        quotesRef.current = merged;
+        setQuotes(merged);
+        void saveLocalErpSnapshot(tenantUid, "quotes", merged);
+      },
+      (err) => reportSyncError(err, "Error al sincronizar presupuestos.")
+    );
+
     return () => {
       active = false;
       window.removeEventListener("online", handleOnline);
@@ -1329,6 +1564,7 @@ function AuthenticatedCavaScanApp() {
       unsubCreditNotes();
       unsubWebOrders();
       unsubPromotions();
+      unsubQuotes();
     };
   }, [authReady, isEmployee, mergeWithPendingWines, tenantAccess.allowed, tenantSessionReady, tenantUid, userUid]);
 
@@ -1350,6 +1586,19 @@ function AuthenticatedCavaScanApp() {
         (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
       );
       setPosSales((prev) => (prev.length === 0 ? mergedCached : prev));
+    } else {
+      void loadLocalPosSalesIdbSnapshot(tenantUid).then((idbSales) => {
+        if (!active || idbSales.length === 0) return;
+        const mergedIdb = mergeRemoteRecordsWithQueue(
+          idbSales,
+          pendingQueueOpsRef.current,
+          ["commit_pos_sale", "update_pos_sale"],
+          ["delete_pos_sale"],
+          (op) => (op.payload.sale as PosSale) ?? null,
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+        setPosSales((prev) => (prev.length === 0 ? mergedIdb : prev));
+      });
     }
 
     void loadPosConfigFromFirestore(tenantUid, storeNameRef.current)
@@ -1394,6 +1643,7 @@ function AuthenticatedCavaScanApp() {
         posSalesRef.current = merged;
         setPosSales(merged);
         saveLocalPosSalesCache(tenantUid, merged);
+        void saveLocalPosSalesIdbSnapshot(tenantUid, merged);
       },
       (err) => {
         if (!active) return;
@@ -1407,9 +1657,41 @@ function AuthenticatedCavaScanApp() {
       }
     );
 
+    const unsubCashShifts = subscribeUserCashShifts(
+      tenantUid,
+      (items) => {
+        if (!active) return;
+        const merged = mergeRemoteRecordsWithQueue(
+          items,
+          pendingQueueOpsRef.current,
+          ["save_cash_shift"],
+          ["delete_cash_shift"],
+          (op) => (op.payload.shift as CashShift) ?? null,
+          (a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime()
+        );
+        cashShiftsRef.current = merged;
+        setCashShifts(merged);
+        void saveLocalErpSnapshot(tenantUid, "cashShifts", merged);
+        const { activeShift, closedShifts } = splitActiveAndClosedCashShifts(merged);
+        saveActiveShift(tenantUid, activeShift);
+        saveShiftsHistory(tenantUid, closedShifts);
+      },
+      (err) => {
+        if (!active) return;
+        if (isFirestoreQuotaError(err)) {
+          setSyncQuotaExceeded(true);
+        }
+        setSyncStatus("error");
+        setSyncMessage(
+          formatFirestoreUserError(err, "No se pudo sincronizar la caja y turnos.")
+        );
+      }
+    );
+
     return () => {
       active = false;
       unsubPosSales();
+      unsubCashShifts();
     };
   }, [authReady, tenantAccess.allowed, tenantSessionReady, tenantUid, userUid]);
 
@@ -1453,6 +1735,45 @@ function AuthenticatedCavaScanApp() {
       document.body.classList.remove("pos-printing-receipt");
     };
   }, [printReceiptJob]);
+
+  // A4 quote portal printing without window.open
+  useEffect(() => {
+    if (!printQuoteA4Job) return;
+    document.body.classList.add("pos-printing-quote-a4");
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      document.body.classList.remove("pos-printing-quote-a4");
+      setPrintQuoteA4Job(null);
+    };
+
+    const handleAfterPrint = () => cleanup();
+    window.addEventListener("afterprint", handleAfterPrint, { once: true });
+
+    let raf1 = 0;
+    let raf2 = 0;
+    let printTimer = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        printTimer = window.setTimeout(() => {
+          window.print();
+        }, 30);
+      });
+    });
+
+    const safetyTimer = window.setTimeout(cleanup, 45000);
+
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+      window.clearTimeout(printTimer);
+      window.clearTimeout(safetyTimer);
+      window.removeEventListener("afterprint", handleAfterPrint);
+      document.body.classList.remove("pos-printing-quote-a4");
+    };
+  }, [printQuoteA4Job]);
 
   useEffect(() => {
     if (syncStatus !== "saved") return;
@@ -1633,7 +1954,8 @@ function AuthenticatedCavaScanApp() {
   const handleWineScanned = useCallback(
     (
       incoming: WineItem,
-      mergeIfExists: boolean
+      mergeIfExists: boolean,
+      options?: { skipGlobalSync?: boolean }
     ): { id: string; merged: boolean; persisted?: Promise<boolean> } => {
       if (isEmployee) {
         return {
@@ -1673,6 +1995,13 @@ function AuthenticatedCavaScanApp() {
           winesRef.current = nextWines;
           setWines(nextWines);
           const persisted = queueWineSaveLocalFirst(uid, merged, false);
+          if (isSuperAdmin && userUid && !options?.skipGlobalSync) {
+            void upsertGlobalCatalogBatchBackground([wineItemToGlobalCandidate(merged)], {
+              uid: userUid,
+              isSuperAdmin: true,
+              sourceType: "super_admin",
+            });
+          }
           return { id: existing.id, merged: true, persisted };
         }
       }
@@ -1707,9 +2036,16 @@ function AuthenticatedCavaScanApp() {
       winesRef.current = nextWines;
       setWines(nextWines);
       const persisted = queueWineSaveLocalFirst(uid, safeIncoming, true);
+      if (isSuperAdmin && userUid && !options?.skipGlobalSync) {
+        void upsertGlobalCatalogBatchBackground([wineItemToGlobalCandidate(safeIncoming)], {
+          uid: userUid,
+          isSuperAdmin: true,
+          sourceType: "super_admin",
+        });
+      }
       return { id: safeIncoming.id, merged: false, persisted };
     },
-    [isEmployee, isSuperAdmin, queueWineSaveLocalFirst, tenantEntitlement, tenantUid]
+    [isEmployee, isSuperAdmin, queueWineSaveLocalFirst, tenantEntitlement, tenantUid, userUid]
   );
 
   const handleMergeIntoExistingWine = useCallback(
@@ -1760,9 +2096,16 @@ function AuthenticatedCavaScanApp() {
       winesRef.current = nextWines;
       setWines(nextWines);
       const persisted = queueWineSaveLocalFirst(uid, merged, false);
+      if (isSuperAdmin && userUid) {
+        void upsertGlobalCatalogBatchBackground([wineItemToGlobalCandidate(merged)], {
+          uid: userUid,
+          isSuperAdmin: true,
+          sourceType: "super_admin",
+        });
+      }
       return { id: existing.id, merged: true, wine: merged, persisted };
     },
-    [handleWineScanned, isEmployee, queueWineSaveLocalFirst, tenantUid]
+    [handleWineScanned, isEmployee, isSuperAdmin, queueWineSaveLocalFirst, tenantUid, userUid]
   );
 
   const handleCreateWinesFromInvoice = useCallback(
@@ -1880,6 +2223,14 @@ function AuthenticatedCavaScanApp() {
       setWines(nextWines);
       void queueWineSaveLocalFirst(uid, finalWine, false);
 
+      if (isSuperAdmin && userUid) {
+        void upsertGlobalCatalogBatchBackground([wineItemToGlobalCandidate(finalWine)], {
+          uid: userUid,
+          isSuperAdmin: true,
+          sourceType: "super_admin",
+        });
+      }
+
       const priceOrStockChanged =
         (prevWine?.precio ?? null) !== (finalWine.precio ?? null) ||
         (prevWine?.costo ?? null) !== (finalWine.costo ?? null) ||
@@ -1920,9 +2271,18 @@ function AuthenticatedCavaScanApp() {
       winesRef.current = nextWines;
       setWines(nextWines);
       void queueWineSaveLocalFirst(uid, updated, false);
+
+      if (isSuperAdmin && userUid) {
+        void upsertGlobalCatalogBatchBackground([wineItemToGlobalCandidate(updated)], {
+          uid: userUid,
+          isSuperAdmin: true,
+          sourceType: "super_admin",
+        });
+      }
+
       return updated;
     },
-    [queueWineSaveLocalFirst, tenantUid]
+    [queueWineSaveLocalFirst, tenantUid, isSuperAdmin, userUid]
   );
 
   const handleBatchUpdateWinePrices = useCallback(
@@ -1965,6 +2325,17 @@ function AuthenticatedCavaScanApp() {
       winesRef.current = nextWines;
       setWines(nextWines);
       void syncWinesSnapshotToIndexedDb(nextWines).catch(() => undefined);
+
+      if (isSuperAdmin && userUid && updatedWineObjects.length > 0) {
+        void upsertGlobalCatalogBatchBackground(
+          updatedWineObjects.map(wineItemToGlobalCandidate),
+          {
+            uid: userUid,
+            isSuperAdmin: true,
+            sourceType: "super_admin",
+          }
+        );
+      }
 
       if (!uid) {
         return firestorePayload.length;
@@ -2102,12 +2473,14 @@ function AuthenticatedCavaScanApp() {
     stats: backgroundStats,
     enqueueCapture,
     resolveDuplicateJob,
+    resolveGlobalJob,
     retryJob,
     retryAllErrorJobs,
     dismissJob,
     clearFinishedJobs,
   } = useBackgroundScanQueue({
     getWines: getWinesSnapshot,
+    disableGlobalCatalog: isGlobalCatalogDisabled,
     onWineScanned: handleWineScanned,
     onMergeIntoExisting: handleMergeIntoExistingWine,
     onUpdateWineById: handleUpdateWineById,
@@ -2144,7 +2517,9 @@ function AuthenticatedCavaScanApp() {
   }, []);
 
   const confirmDuplicateJobs = backgroundJobs.filter(
-    (j) => j.status === "confirm_duplicate" && j.duplicatePrompt
+    (j) =>
+      (j.status === "confirm_duplicate" && j.duplicatePrompt) ||
+      (j.status === "confirm_global" && j.globalPrompt)
   );
 
   const activeDuplicateJob =
@@ -2192,6 +2567,22 @@ function AuthenticatedCavaScanApp() {
     onUpdateExistingWine: handleUpdateWine,
     onContributeGlobalCatalog: handleContributeGlobalCatalog,
   });
+
+  const resetListImportIfErrored = listImport.resetImport;
+  const listImportPhase = listImport.phase;
+  const openListImportModal = useCallback(() => {
+    if (isPdfArticleImportDisabled) return;
+    if (listImportPhase === "error") {
+      resetListImportIfErrored();
+    }
+    setShowListImport(true);
+  }, [isPdfArticleImportDisabled, listImportPhase, resetListImportIfErrored]);
+
+  useEffect(() => {
+    if (isPdfArticleImportDisabled && showListImport) {
+      setShowListImport(false);
+    }
+  }, [isPdfArticleImportDisabled, showListImport]);
 
   const prevImportPhaseRef = useRef(listImport.phase);
   useEffect(() => {
@@ -2283,11 +2674,14 @@ function AuthenticatedCavaScanApp() {
   ]);
 
   const handleImportFromGlobalCatalog = useCallback(
-    async (items: WineItem[]): Promise<number> => {
+    async (
+      items: WineItem[]
+    ): Promise<{ importedCount: number; importedIds: string[] }> => {
       if (isEmployee) {
         throw new Error("Los empleados tienen acceso solo lectura al inventario.");
       }
       let importedCount = 0;
+      const importedIds: string[] = [];
       for (const item of items) {
         const quotaCheck = validateCanCreateProduct(
           tenantEntitlement,
@@ -2302,10 +2696,32 @@ function AuthenticatedCavaScanApp() {
           }
           break;
         }
-        handleWineScanned(item, false);
+        const res = handleWineScanned(item, false, { skipGlobalSync: true });
         importedCount += 1;
+        if (res.id) {
+          importedIds.push(res.id);
+        }
       }
-      return importedCount;
+      return { importedCount, importedIds };
+    },
+    [handleWineScanned, isEmployee, isSuperAdmin, tenantEntitlement]
+  );
+
+  const handleQuickCreateFromGlobalCatalog = useCallback(
+    async (item: WineItem): Promise<WineItem | null> => {
+      if (isEmployee) return null;
+      const quotaCheck = validateCanCreateProduct(
+        tenantEntitlement,
+        winesRef.current.length,
+        isSuperAdmin
+      );
+      if (!quotaCheck.ok) {
+        setSyncStatus("error");
+        setSyncMessage(quotaCheck.message);
+        throw new Error(quotaCheck.message);
+      }
+      const res = handleWineScanned(item, false, { skipGlobalSync: true });
+      return winesRef.current.find((w) => w.id === res.id) ?? { ...item, id: res.id };
     },
     [handleWineScanned, isEmployee, isSuperAdmin, tenantEntitlement]
   );
@@ -2426,10 +2842,22 @@ function AuthenticatedCavaScanApp() {
       return;
     }
     if (sub === "import_file") {
+      if (isPdfArticleImportDisabled) {
+        setActiveTab("articles");
+        setArticlesSubTab("inventory");
+        setExpandedSidebarGroup("articles");
+        return;
+      }
       setActiveTab("articles");
       setArticlesSubTab("inventory");
       setExpandedSidebarGroup("articles");
-      setShowListImport(true);
+      openListImportModal();
+      return;
+    }
+    if (sub === "global_catalog" && isGlobalCatalogDisabled) {
+      setActiveTab("articles");
+      setArticlesSubTab("inventory");
+      setExpandedSidebarGroup("articles");
       return;
     }
     if (sub === "inventory" && pendingResetToAllRef.current) {
@@ -2439,7 +2867,7 @@ function AuthenticatedCavaScanApp() {
     setActiveTab("articles");
     setArticlesSubTab(sub);
     setExpandedSidebarGroup("articles");
-  }, [isEmployee]);
+  }, [isEmployee, isGlobalCatalogDisabled, isPdfArticleImportDisabled, openListImportModal]);
 
   const handleCreateManualWine = useCallback(
     async (wine: WineItem) => {
@@ -2456,7 +2884,7 @@ function AuthenticatedCavaScanApp() {
         setSyncMessage(quotaCheck.message);
         throw new Error(quotaCheck.message);
       }
-      const res = handleWineScanned(wine, false);
+      const res = handleWineScanned(wine, false, { skipGlobalSync: true });
       await (res.persisted ?? Promise.resolve(true));
       if (user?.emailVerified && userUid) {
         void upsertGlobalCatalogBatchBackground([wineItemToGlobalCandidate(wine)], {
@@ -3493,12 +3921,26 @@ function AuthenticatedCavaScanApp() {
       defaultShippingCost?: number;
       freeShippingEnabled?: boolean;
       freeShippingThreshold?: number;
+      globalCatalogEnabled?: boolean;
     }) => {
       if (!tenantUid) throw new Error("Iniciá sesión para guardar la configuración.");
       setSyncStatus("saving");
       try {
-        const summary = await savePublicStorefrontSettings(tenantUid, input);
+        const { globalCatalogEnabled, ...storefrontInput } = input;
+        const summary = await savePublicStorefrontSettings(tenantUid, storefrontInput);
         setPublishedCatalog(summary);
+        if (
+          typeof globalCatalogEnabled === "boolean" &&
+          !globalConfig.disableGlobalCatalogGlobal
+        ) {
+          const nextDisabled = !globalCatalogEnabled;
+          if (Boolean(tenantEntitlement?.disableGlobalCatalog) !== nextDisabled) {
+            await updateTenantGlobalCatalogSetting(tenantUid, nextDisabled);
+            setTenantEntitlement((prev) =>
+              prev ? { ...prev, disableGlobalCatalog: nextDisabled } : prev
+            );
+          }
+        }
         setSyncStatus("saved");
         setSyncMessage("Configuración del comercio guardada en la nube.");
         return summary;
@@ -3513,7 +3955,7 @@ function AuthenticatedCavaScanApp() {
         throw err;
       }
     },
-    [tenantUid]
+    [globalConfig.disableGlobalCatalogGlobal, tenantEntitlement?.disableGlobalCatalog, tenantUid]
   );
 
   useEffect(() => {
@@ -3686,6 +4128,222 @@ function AuthenticatedCavaScanApp() {
       }
     },
     []
+  );
+
+  const handleSaveQuote = useCallback(
+    async (
+      quoteInput: Omit<QuoteRecord, "createdAt" | "updatedAt"> & {
+        createdAt?: string;
+        updatedAt?: string;
+      },
+      options?: { isNew?: boolean }
+    ): Promise<QuoteRecord> => {
+      if (!tenantUid) {
+        throw new Error("Iniciá sesión para guardar presupuestos.");
+      }
+      const saved = buildNormalizedQuoteRecord(tenantUid, quoteInput);
+      const isNew = Boolean(
+        options?.isNew || !quotesRef.current.some((q) => q.id === saved.id)
+      );
+      const nextQuotes = [
+        saved,
+        ...quotesRef.current.filter((q) => q.id !== saved.id),
+      ].sort((a, b) => {
+        if (b.quoteNumber !== a.quoteNumber) return b.quoteNumber - a.quoteNumber;
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      });
+
+      quotesRef.current = nextQuotes;
+      setQuotes(nextQuotes);
+      await saveLocalErpSnapshot(tenantUid, "quotes", nextQuotes);
+
+      if (isNew) {
+        const nextNum = Math.max(
+          (posConfig.nextQuoteNumber ?? 1) + 1,
+          saved.quoteNumber + 1
+        );
+        const nextTpl: PosTicketTemplate = {
+          ...posConfig,
+          nextQuoteNumber: nextNum,
+          updatedAt: new Date().toISOString(),
+        };
+        setPosConfig(nextTpl);
+        saveLocalPosTicketTemplate(nextTpl);
+        if (isEmployee) {
+          void incrementPosQuoteNumberInFirestore(tenantUid, nextNum).catch(() => undefined);
+        } else {
+          void savePosConfigToFirestore(tenantUid, nextTpl).catch(() => undefined);
+        }
+      }
+
+      setSyncStatus("saving");
+      const res = await enqueueAndExecuteSyncOp({
+        tenantUid,
+        entityKey: `quote:${saved.id}`,
+        entityId: saved.id,
+        opType: "save_quote",
+        createdLocallyOnly: isNew,
+        payload: { quote: saved },
+        executeRemote: () => saveQuoteInFirestore(tenantUid, saved).then(() => undefined),
+      });
+      setSyncStatus("saved");
+      if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+      setSyncMessage(
+        res.synced
+          ? `Presupuesto ${formatQuoteNumber(saved.quoteNumber)} guardado.`
+          : `Presupuesto ${formatQuoteNumber(saved.quoteNumber)} guardado en la PC (pendiente de Firebase).`
+      );
+      return saved;
+    },
+    [isEmployee, posConfig, tenantUid]
+  );
+
+  const handleDeleteQuote = useCallback(
+    async (quoteId: string) => {
+      const nextQuotes = quotesRef.current.filter((q) => q.id !== quoteId);
+      quotesRef.current = nextQuotes;
+      setQuotes(nextQuotes);
+      setPendingQuoteForPos((prev) => (prev?.id === quoteId ? null : prev));
+      if (!tenantUid) return;
+
+      await saveLocalErpSnapshot(tenantUid, "quotes", nextQuotes);
+      setSyncStatus("saving");
+      const res = await enqueueAndExecuteSyncOp({
+        tenantUid,
+        entityKey: `quote:${quoteId}`,
+        entityId: quoteId,
+        opType: "delete_quote",
+        payload: { quoteId },
+        executeRemote: () => deleteQuoteInFirestore(quoteId),
+      });
+      setSyncStatus("saved");
+      if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+      setSyncMessage(
+        res.synced
+          ? "Presupuesto eliminado."
+          : "Presupuesto eliminado en la PC (pendiente de Firebase)."
+      );
+    },
+    [tenantUid]
+  );
+
+  const handleSendQuoteToPos = useCallback(
+    async (quote: QuoteRecord) => {
+      let targetQuote = quote;
+      if (quote.status === "draft" || quote.status === "pending") {
+        targetQuote = await handleSaveQuote(
+          {
+            ...quote,
+            status: "confirmed",
+            confirmedAt: quote.confirmedAt || new Date().toISOString(),
+          },
+          { isNew: false }
+        );
+      }
+      setPendingQuoteForPos(targetQuote);
+      setActiveTab("pos");
+    },
+    [handleSaveQuote]
+  );
+
+  const handleQuoteBilled = useCallback(
+    async (quoteId: string, posSaleId: string, posTicketNumber: number) => {
+      const nowIso = new Date().toISOString();
+      const nextQuotes = quotesRef.current.map((q) =>
+        q.id === quoteId
+          ? {
+              ...q,
+              status: "invoiced" as const,
+              invoicedAt: nowIso,
+              posSaleId,
+              posTicketNumber,
+              updatedAt: nowIso,
+            }
+          : q
+      );
+      quotesRef.current = nextQuotes;
+      setQuotes(nextQuotes);
+      setPendingQuoteForPos((prev) => (prev?.id === quoteId ? null : prev));
+
+      if (!tenantUid) return;
+      await saveLocalErpSnapshot(tenantUid, "quotes", nextQuotes);
+      const res = await enqueueAndExecuteSyncOp({
+        tenantUid,
+        entityKey: `quote:${quoteId}`,
+        entityId: quoteId,
+        opType: "mark_quote_invoiced",
+        payload: { quoteId, posSaleId, posTicketNumber },
+        executeRemote: () =>
+          markQuoteInvoicedInFirestore(quoteId, posSaleId, posTicketNumber),
+      });
+      setSyncStatus("saved");
+      if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+      setSyncMessage(
+        res.synced
+          ? "Presupuesto facturado en Caja POS y stock actualizado."
+          : "Presupuesto marcado como facturado en la PC (pendiente de Firebase)."
+      );
+    },
+    [tenantUid]
+  );
+
+  const handleTriggerQuoteA4Print = useCallback(
+    (quote: QuoteRecord) => {
+      setPrintQuoteA4Job({
+        quote,
+        template: posConfig,
+      });
+    },
+    [posConfig]
+  );
+
+  const handlePrintQuoteThermal80mm = useCallback(
+    async (quote: QuoteRecord) => {
+      const prefs = loadLocalPosPrinterPrefs();
+      if (prefs.connectionType === "network" && prefs.networkEndpoint.trim()) {
+        try {
+          const res = await printQuoteToNetworkEndpoint(
+            prefs.networkEndpoint,
+            quote,
+            posConfig,
+            prefs.networkTimeoutMs
+          );
+          if (res.ok) {
+            setSyncStatus("saved");
+            setSyncMessage(
+              res.message ||
+                `Presupuesto ${formatQuoteNumber(quote.quoteNumber)} impreso por red/IP.`
+            );
+            return;
+          }
+        } catch {
+          // Fall back to system print portal
+        }
+      } else if (prefs.connectionType === "serial") {
+        try {
+          const port = await findAndOpenAuthorizedSerialPrinter(
+            prefs.baudRate,
+            prefs.usbVendorId,
+            prefs.usbProductId
+          );
+          if (port) {
+            await printEscPosQuoteToSerial(port, quote, posConfig);
+            setSyncStatus("saved");
+            setSyncMessage(
+              `Presupuesto ${formatQuoteNumber(quote.quoteNumber)} impreso en térmica USB.`
+            );
+            return;
+          }
+        } catch {
+          // Fall back to system print portal
+        }
+      }
+      setPrintReceiptJob({
+        quote,
+        template: posConfig,
+      });
+    },
+    [posConfig]
   );
 
   const handleCompletePosSale = useCallback(
@@ -3987,6 +4645,193 @@ function AuthenticatedCavaScanApp() {
     [isEmployee, tenantUid]
   );
 
+  const persistLocalCashShifts = useCallback(
+    (uid: string, nextList: CashShift[]) => {
+      cashShiftsRef.current = nextList;
+      setCashShifts(nextList);
+      void saveLocalErpSnapshot(uid, "cashShifts", nextList);
+      const { activeShift, closedShifts } = splitActiveAndClosedCashShifts(nextList);
+      saveActiveShift(uid, activeShift);
+      saveShiftsHistory(uid, closedShifts);
+    },
+    []
+  );
+
+  const handleOpenCashShift = useCallback(
+    async (params: {
+      shiftName: string;
+      operatorName: string;
+      openingCash: number;
+      openingNotes?: string;
+    }): Promise<CashShift> => {
+      const uid = tenantUid;
+      if (!uid) throw new Error("Iniciá sesión para abrir caja.");
+      const existingOpen = cashShiftsRef.current.find((s) => s.status === "open");
+      if (existingOpen) {
+        return existingOpen;
+      }
+
+      const newShift = createOpenCashShiftRecord({
+        tenantUid: uid,
+        shiftName: params.shiftName,
+        operatorName: params.operatorName,
+        openedByUid: userUid || undefined,
+        openingCash: params.openingCash,
+        openingNotes: params.openingNotes,
+      });
+
+      const nextList = [newShift, ...cashShiftsRef.current];
+      persistLocalCashShifts(uid, nextList);
+
+      const res = await enqueueAndExecuteSyncOp({
+        tenantUid: uid,
+        entityKey: `cashShift:${newShift.id}`,
+        entityId: newShift.id,
+        opType: "save_cash_shift",
+        createdLocallyOnly: true,
+        payload: { shift: newShift },
+        executeRemote: async () => {
+          await saveCashShiftInFirestore(uid, newShift);
+        },
+      });
+      setSyncStatus("saved");
+      if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+      setSyncMessage(
+        res.synced
+          ? `Turno "${newShift.shiftName}" abierto y sincronizado.`
+          : `Turno "${newShift.shiftName}" abierto en esta PC (pendiente de nube).`
+      );
+      return newShift;
+    },
+    [persistLocalCashShifts, tenantUid, userUid]
+  );
+
+  const handleRecordCashMovement = useCallback(
+    async (params: {
+      type: CashMovementType;
+      amount: number;
+      reason: string;
+      operatorName: string;
+    }): Promise<CashShift | null> => {
+      const uid = tenantUid;
+      if (!uid) return null;
+      const currentOpen = cashShiftsRef.current.find((s) => s.status === "open");
+      if (!currentOpen) return null;
+
+      const resMov = appendMovementToCashShift(currentOpen, {
+        ...params,
+        currentSales: posSalesRef.current,
+      });
+      if (!resMov) return null;
+
+      const updatedShift = resMov.shift;
+      const nextList = cashShiftsRef.current.map((s) =>
+        s.id === updatedShift.id ? updatedShift : s
+      );
+      persistLocalCashShifts(uid, nextList);
+
+      const res = await enqueueAndExecuteSyncOp({
+        tenantUid: uid,
+        entityKey: `cashShift:${updatedShift.id}`,
+        entityId: updatedShift.id,
+        opType: "save_cash_shift",
+        payload: { shift: updatedShift },
+        executeRemote: async () => {
+          await saveCashShiftInFirestore(uid, updatedShift);
+        },
+      });
+      setSyncStatus("saved");
+      if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+      setSyncMessage(
+        res.synced
+          ? "Movimiento de caja registrado y sincronizado."
+          : "Movimiento guardado en esta PC (pendiente de nube)."
+      );
+      return updatedShift;
+    },
+    [persistLocalCashShifts, tenantUid]
+  );
+
+  const handleCloseCashShift = useCallback(
+    async (params: {
+      countedCash: number;
+      closingNotes?: string;
+      denominationBreakdown?: CashDenominationBreakdown;
+    }): Promise<CashShift | null> => {
+      const uid = tenantUid;
+      if (!uid) return null;
+      const currentOpen = cashShiftsRef.current.find((s) => s.status === "open");
+      if (!currentOpen) return null;
+
+      const closedByName =
+        tenantSession?.employeeRecord?.displayName ||
+        userRef.current?.displayName ||
+        userRef.current?.email ||
+        currentOpen.operatorName;
+
+      const closedShift = buildClosedCashShiftRecord({
+        shift: currentOpen,
+        countedCash: params.countedCash,
+        closingNotes: params.closingNotes,
+        denominationBreakdown: params.denominationBreakdown,
+        currentSales: posSalesRef.current,
+        closedByUid: userUid || undefined,
+        closedByName,
+      });
+      if (!closedShift) return null;
+
+      const nextList = cashShiftsRef.current.map((s) =>
+        s.id === closedShift.id ? closedShift : s
+      );
+      persistLocalCashShifts(uid, nextList);
+
+      const res = await enqueueAndExecuteSyncOp({
+        tenantUid: uid,
+        entityKey: `cashShift:${closedShift.id}`,
+        entityId: closedShift.id,
+        opType: "save_cash_shift",
+        payload: { shift: closedShift },
+        executeRemote: async () => {
+          await saveCashShiftInFirestore(uid, closedShift);
+        },
+      });
+      setSyncStatus("saved");
+      if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+      setSyncMessage(
+        res.synced
+          ? `Arqueo y cierre de "${closedShift.shiftName}" sincronizado.`
+          : `Arqueo guardado en esta PC (pendiente de nube).`
+      );
+      return closedShift;
+    },
+    [persistLocalCashShifts, tenantSession?.employeeRecord?.displayName, tenantUid, userUid]
+  );
+
+  const handleDeleteCashShift = useCallback(
+    async (shiftId: string) => {
+      if (!tenantUid || isEmployee) return;
+      const nextList = cashShiftsRef.current.filter((s) => s.id !== shiftId);
+      persistLocalCashShifts(tenantUid, nextList);
+
+      const res = await enqueueAndExecuteSyncOp({
+        tenantUid,
+        entityKey: `cashShift:${shiftId}`,
+        entityId: shiftId,
+        opType: "delete_cash_shift",
+        payload: { shiftId },
+        executeRemote: () => deleteCashShiftInFirestore(shiftId),
+      });
+      setSyncStatus("saved");
+      if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+      setSyncMessage(
+        res.synced
+          ? "Registro histórico de caja eliminado."
+          : "Eliminado en esta PC (pendiente de Firebase)."
+      );
+    },
+    [isEmployee, persistLocalCashShifts, tenantUid]
+  );
+
   const handleSaveErpAlertConfig = useCallback(
     async (nextConfig: ErpAlertConfig) => {
       setErpAlertConfig(nextConfig);
@@ -4045,6 +4890,7 @@ function AuthenticatedCavaScanApp() {
     if (activeTab === "articles") {
       if (articlesSubTab === "manual") return "Artículos · Agregar manual";
       if (articlesSubTab === "inventory") return "Artículos · Inventario";
+      if (articlesSubTab === "global_catalog") return "Artículos · Base Global";
       if (articlesSubTab === "import_file") return "Artículos · Cargar PDF o Imagen";
       return "Artículos · Escáner / Lotes";
     }
@@ -4068,6 +4914,7 @@ function AuthenticatedCavaScanApp() {
     }
     if (activeTab === "sales") return "Ventas y Registro de Cobros";
     if (activeTab === "pos") return "Caja / Punto de Venta";
+    if (activeTab === "quotes") return "Presupuestos";
     if (activeTab === "promotions") return "Promociones y Combos";
     if (activeTab === "orders") return "Pedidos Web";
     if (activeTab === "catalog") return "Catálogo Público y Vinotecas";
@@ -4078,6 +4925,9 @@ function AuthenticatedCavaScanApp() {
   })();
 
   const pendingWebOrdersCount = webOrders.filter((o) => o.status === "Pendiente").length;
+  const openQuotesCount = quotes.filter(
+    (q) => q.status === "draft" || q.status === "pending" || q.status === "confirmed"
+  ).length;
 
   const navigateSidebarGroup = (
     tab: "articles" | "suppliers" | "customers" | "purchases"
@@ -4174,6 +5024,32 @@ function AuthenticatedCavaScanApp() {
                   >
                     <Receipt className="w-4 h-4 shrink-0" />
                     <span className="truncate">Caja / POS</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("quotes")}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-sm transition-colors text-left ${
+                      activeTab === "quotes"
+                        ? "bg-[#7A1C2E] text-white font-semibold shadow-sm"
+                        : "text-[#564243] font-medium hover:bg-[#eae8e5] hover:text-[#171412]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <FileText className="w-4 h-4 shrink-0" />
+                      <span className="truncate">Presupuestos</span>
+                    </span>
+                    {openQuotesCount > 0 && (
+                      <span
+                        className={`font-mono text-[10px] tabular-nums px-1.5 py-0.5 rounded ${
+                          activeTab === "quotes"
+                            ? "bg-white/20 text-white"
+                            : "bg-[#F2EEE8] text-[#6E655F]"
+                        }`}
+                      >
+                        {openQuotesCount}
+                      </span>
+                    )}
                   </button>
 
                   <button
@@ -4294,14 +5170,16 @@ function AuthenticatedCavaScanApp() {
                           <Camera className="w-3.5 h-3.5 shrink-0" />
                           <span className="truncate">Escanear / Lotes</span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => handleOpenArticlesSection("import_file")}
-                          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs text-left text-[#564243] hover:bg-[#eae8e5]"
-                        >
-                          <FileUp className="w-3.5 h-3.5 shrink-0" />
-                          <span className="truncate">Cargar PDF o imagen</span>
-                        </button>
+                        {!isPdfArticleImportDisabled && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenArticlesSection("import_file")}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs text-left text-[#564243] hover:bg-[#eae8e5]"
+                          >
+                            <FileUp className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">Cargar PDF o imagen</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleOpenArticlesSection("inventory")}
@@ -4314,6 +5192,20 @@ function AuthenticatedCavaScanApp() {
                           <ListChecks className="w-3.5 h-3.5 shrink-0" />
                           <span className="truncate">Inventario</span>
                         </button>
+                        {!isGlobalCatalogDisabled && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenArticlesSection("global_catalog")}
+                            className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs text-left ${
+                              activeTab === "articles" && articlesSubTab === "global_catalog"
+                                ? "bg-[#7A1C2E]/12 text-[#7A1C2E] font-semibold"
+                                : "text-[#564243] hover:bg-[#eae8e5]"
+                            }`}
+                          >
+                            <Globe className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">Base Global</span>
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -4493,20 +5385,22 @@ function AuthenticatedCavaScanApp() {
                         >
                           Registro de compras
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setActiveTab("purchases");
-                            setPurchasesSubTab("scan_invoice");
-                          }}
-                          className={`w-full px-2.5 py-1.5 rounded-md text-xs text-left truncate ${
-                            activeTab === "purchases" && purchasesSubTab === "scan_invoice"
-                              ? "bg-[#7A1C2E]/12 text-[#7A1C2E] font-semibold"
-                              : "text-[#564243] hover:bg-[#eae8e5]"
-                          }`}
-                        >
-                          Escanear factura
-                        </button>
+                        {!isPhotoPurchaseImportDisabled && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveTab("purchases");
+                              setPurchasesSubTab("scan_invoice");
+                            }}
+                            className={`w-full px-2.5 py-1.5 rounded-md text-xs text-left truncate ${
+                              activeTab === "purchases" && purchasesSubTab === "scan_invoice"
+                                ? "bg-[#7A1C2E]/12 text-[#7A1C2E] font-semibold"
+                                : "text-[#564243] hover:bg-[#eae8e5]"
+                            }`}
+                          >
+                            Escanear factura
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -4565,6 +5459,35 @@ function AuthenticatedCavaScanApp() {
                       <span className="truncate">Caja / POS</span>
                     </span>
                     {!canUsePos && <Lock className="w-3.5 h-3.5 opacity-60 shrink-0" />}
+                  </button>
+
+                  {/* 6a. PRESUPUESTOS */}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("quotes")}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm transition-colors text-left ${
+                      activeTab === "quotes"
+                        ? "bg-[#7A1C2E] text-white font-semibold shadow-sm"
+                        : "text-[#564243] font-medium hover:bg-[#eae8e5] hover:text-[#171412]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <FileText className="w-4 h-4 shrink-0" />
+                      <span className="truncate">Presupuestos</span>
+                    </span>
+                    {!canUseQuotes ? (
+                      <Lock className="w-3.5 h-3.5 opacity-60 shrink-0" />
+                    ) : (
+                      <span
+                        className={`font-mono text-[10px] tabular-nums px-1.5 py-0.5 rounded ${
+                          activeTab === "quotes"
+                            ? "bg-white/20 text-white"
+                            : "bg-[#F2EEE8] text-[#6E655F]"
+                        }`}
+                      >
+                        {openQuotesCount}
+                      </span>
+                    )}
                   </button>
 
                   {/* 6b. PROMOCIONES */}
@@ -4960,6 +5883,22 @@ function AuthenticatedCavaScanApp() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => setActiveTab("quotes")}
+                      className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1 ${
+                        activeTab === "quotes"
+                          ? "border-[#7A1C2E] text-[#171412]"
+                          : "border-transparent hover:text-[#171412]"
+                      }`}
+                    >
+                      <span>Presupuestos</span>
+                      {openQuotesCount > 0 && (
+                        <span className="px-1.5 py-0.2 rounded-full bg-[#F2EEE8] text-[#7A1C2E] font-mono text-[10px] font-bold tabular-nums">
+                          {openQuotesCount}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setActiveTab("orders")}
                       className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                         activeTab === "orders"
@@ -5074,6 +6013,22 @@ function AuthenticatedCavaScanApp() {
                       }`}
                     >
                       Caja POS
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("quotes")}
+                      className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1 ${
+                        activeTab === "quotes"
+                          ? "border-[#7A1C2E] text-[#171412]"
+                          : "border-transparent hover:text-[#171412]"
+                      }`}
+                    >
+                      <span>Presupuestos</span>
+                      {openQuotesCount > 0 && (
+                        <span className="px-1.5 py-0.2 rounded-full bg-[#F2EEE8] text-[#7A1C2E] font-mono text-[10px] font-bold tabular-nums">
+                          {openQuotesCount}
+                        </span>
+                      )}
                     </button>
                     <button
                       type="button"
@@ -5450,6 +6405,7 @@ function AuthenticatedCavaScanApp() {
                 canViewCost={canViewCost}
                 wines={wines}
                 posSales={posSales}
+                activeShift={activeCashShift}
                 purchases={purchases}
                 webOrders={webOrders}
                 promotions={promotions}
@@ -5459,7 +6415,13 @@ function AuthenticatedCavaScanApp() {
                 customerAlertsSummary={customerAlertsSummary}
                 onNavigate={(tab: AppTab, options?: DashboardNavigateOptions) => {
                   setActiveTab(tab);
-                  if (options?.articlesSubTab) setArticlesSubTab(options.articlesSubTab);
+                  if (options?.articlesSubTab) {
+                    setArticlesSubTab(
+                      options.articlesSubTab === "global_catalog" && isGlobalCatalogDisabled
+                        ? "inventory"
+                        : options.articlesSubTab
+                    );
+                  }
                   if (options?.suppliersSubTab) setSuppliersSubTab(options.suppliersSubTab);
                   if (options?.customersSubTab) setCustomersSubTab(options.customersSubTab);
                   if (options?.purchasesSubTab) setPurchasesSubTab(options.purchasesSubTab);
@@ -5474,6 +6436,7 @@ function AuthenticatedCavaScanApp() {
                 }}
                 onOpenExport={() => openExportModal(null)}
                 onTriggerSystemPrint={handleTriggerSystemPrint}
+                disablePhotoPurchaseImport={isPhotoPurchaseImportDisabled}
               />
             )}
 
@@ -5517,14 +6480,16 @@ function AuthenticatedCavaScanApp() {
                       <Camera className="w-3.5 h-3.5" />
                       <span>Escanear / Lotes</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowListImport(true)}
-                      className="min-h-[36px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 text-[#564243] hover:bg-[#FAF8F5]"
-                    >
-                      <FileUp className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                      <span>Cargar PDF o imagen</span>
-                    </button>
+                    {!isPdfArticleImportDisabled && (
+                      <button
+                        type="button"
+                        onClick={openListImportModal}
+                        className="min-h-[36px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 text-[#564243] hover:bg-[#FAF8F5]"
+                      >
+                        <FileUp className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                        <span>Cargar PDF o imagen</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleOpenArticlesSection("inventory")}
@@ -5537,6 +6502,20 @@ function AuthenticatedCavaScanApp() {
                       <ListChecks className="w-3.5 h-3.5" />
                       <span>Inventario ({wines.length})</span>
                     </button>
+                    {!isGlobalCatalogDisabled && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenArticlesSection("global_catalog")}
+                        className={`min-h-[36px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                          articlesSubTab === "global_catalog"
+                            ? "bg-[#7A1C2E] text-white"
+                            : "text-[#564243] hover:bg-[#FAF8F5]"
+                        }`}
+                      >
+                        <Globe className="w-3.5 h-3.5" />
+                        <span>Base Global</span>
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -5546,6 +6525,7 @@ function AuthenticatedCavaScanApp() {
                     suppliers={suppliers}
                     userUid={userUid}
                     isSuperAdmin={isSuperAdmin}
+                    disableGlobalCatalog={isGlobalCatalogDisabled}
                     onCreateWine={handleCreateManualWine}
                     onOpenWineDetail={(wine) => setSelectedWineState({ wine })}
                     onGoToInventory={handleOpenInventoryTab}
@@ -5572,13 +6552,34 @@ function AuthenticatedCavaScanApp() {
                       void resolveDuplicateJob(jobId, decision);
                     }}
                     onReviewDuplicateJob={handleReviewDuplicateJob}
+                    onResolveGlobalJob={(jobId, decision) => {
+                      setExplicitDuplicateJobId((prev) =>
+                        prev === jobId ? null : prev
+                      );
+                      void resolveGlobalJob(jobId, decision);
+                    }}
+                    onReviewGlobalJob={handleReviewDuplicateJob}
                     onRetryJob={retryJob}
                     onManualLoadJob={handleManualLoadFromJob}
                     onDismissJob={dismissJob}
                     onClearFinishedJobs={clearFinishedJobs}
                     onSelectWine={(wine) => setSelectedWineState({ wine })}
                     onGoToInventory={handleOpenInventoryTab}
-                    onOpenListImport={() => setShowListImport(true)}
+                    onOpenListImport={isPdfArticleImportDisabled ? undefined : openListImportModal}
+                  />
+                )}
+
+                {!isEmployee && articlesSubTab === "global_catalog" && !isGlobalCatalogDisabled && (
+                  <GlobalCatalogView
+                    wines={wines}
+                    userUid={userUid}
+                    isSuperAdmin={isSuperAdmin}
+                    onImportWines={handleImportFromGlobalCatalog}
+                    onGoToPendingPricing={(ids) => {
+                      setPendingPricingFocusIds(ids);
+                      setPendingWizardOpenToken((t) => t + 1);
+                      setArticlesSubTab("inventory");
+                    }}
                   />
                 )}
 
@@ -5617,6 +6618,13 @@ function AuthenticatedCavaScanApp() {
                       void resolveDuplicateJob(jobId, decision);
                     }}
                     onReviewDuplicateJob={handleReviewDuplicateJob}
+                    onResolveGlobalJob={(jobId, decision) => {
+                      setExplicitDuplicateJobId((prev) =>
+                        prev === jobId ? null : prev
+                      );
+                      void resolveGlobalJob(jobId, decision);
+                    }}
+                    onReviewGlobalJob={handleReviewDuplicateJob}
                     onRetryJob={retryJob}
                     onRetryAllErrorJobs={retryAllErrorJobs}
                     onManualLoadJob={handleManualLoadFromJob}
@@ -5634,8 +6642,12 @@ function AuthenticatedCavaScanApp() {
                       });
                     }}
                     onGoToScanner={() => handleOpenArticlesSection("scanner")}
-                    onOpenListImport={() => setShowListImport(true)}
-                    onOpenGlobalCatalog={() => setShowGlobalCatalog(true)}
+                    onOpenListImport={isPdfArticleImportDisabled ? undefined : openListImportModal}
+                    onOpenGlobalCatalog={
+                      isGlobalCatalogDisabled
+                        ? undefined
+                        : () => handleOpenArticlesSection("global_catalog")
+                    }
                     listImportStatus={{
                       isRunning: listImport.stats.isRunning,
                       done: listImport.stats.done,
@@ -5643,6 +6655,9 @@ function AuthenticatedCavaScanApp() {
                       fileName: listImport.fileName,
                     }}
                     readOnlyEmployee={isEmployee}
+                    pendingPricingFocusIds={pendingPricingFocusIds}
+                    onClearPendingPricingFocus={() => setPendingPricingFocusIds([])}
+                    openPendingWizardToken={pendingWizardOpenToken}
                   />
                 )}
               </div>
@@ -5753,6 +6768,11 @@ function AuthenticatedCavaScanApp() {
                     syncQueueState?.ops ?? [],
                     ["save_purchase"]
                   )}
+                  disablePhotoPurchaseImport={isPhotoPurchaseImportDisabled}
+                  disableGlobalCatalog={isGlobalCatalogDisabled}
+                  onQuickCreateFromGlobalCatalog={
+                    isEmployee ? undefined : handleQuickCreateFromGlobalCatalog
+                  }
                 />
               ) : (
                 renderBlockedModuleMessage("Módulo de Órdenes de Compra")
@@ -5778,6 +6798,13 @@ function AuthenticatedCavaScanApp() {
                     user?.email ||
                     "Cajero"
                   }
+                  activeCashShift={activeCashShift}
+                  cashShiftsHistory={closedCashShifts}
+                  canDeleteShiftHistory={!isEmployee}
+                  onOpenCashShift={handleOpenCashShift}
+                  onRecordCashMovement={handleRecordCashMovement}
+                  onCloseCashShift={handleCloseCashShift}
+                  onDeleteCashShift={handleDeleteCashShift}
                 />
               ) : (
                 <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 text-center flex flex-col items-center gap-3">
@@ -5812,12 +6839,30 @@ function AuthenticatedCavaScanApp() {
                   pendingWebOrder={pendingWebOrderForPos}
                   onClearPendingWebOrder={() => setPendingWebOrderForPos(null)}
                   onWebOrderBilled={handleWebOrderBilled}
+                  pendingQuote={pendingQuoteForPos}
+                  onClearPendingQuote={() => setPendingQuoteForPos(null)}
+                  onQuoteBilled={handleQuoteBilled}
                   tenantUid={tenantUid || userUid || "local"}
+                  operatorUid={userUid || ""}
+                  operatorRole={
+                    isSuperAdmin ? "superadmin" : isEmployee ? "employee" : "owner"
+                  }
                   operatorName={
                     tenantSession?.employeeRecord?.displayName ||
                     user?.displayName ||
                     user?.email ||
                     "Cajero"
+                  }
+                  activeCashShift={activeCashShift}
+                  cashShiftsHistory={closedCashShifts}
+                  canDeleteShiftHistory={!isEmployee}
+                  onOpenCashShift={handleOpenCashShift}
+                  onRecordCashMovement={handleRecordCashMovement}
+                  onCloseCashShift={handleCloseCashShift}
+                  onDeleteCashShift={handleDeleteCashShift}
+                  disableGlobalCatalog={isGlobalCatalogDisabled}
+                  onQuickCreateFromGlobalCatalog={
+                    isEmployee ? undefined : handleQuickCreateFromGlobalCatalog
                   }
                 />
               ) : (
@@ -5830,6 +6875,34 @@ function AuthenticatedCavaScanApp() {
                     El módulo de Caja / Punto de Venta se encuentra desactivado para este comercio.
                   </p>
                 </div>
+              )
+            )}
+
+            {/* 6a. PRESUPUESTOS */}
+            {activeTab === "quotes" && (
+              canUseQuotes ? (
+                <QuotesView
+                  quotes={quotes}
+                  wines={wines}
+                  customers={customers}
+                  promotions={promotions}
+                  ticketTemplate={posConfig}
+                  canDelete={!isEmployee}
+                  operatorName={
+                    tenantSession?.employeeRecord?.displayName ||
+                    user?.displayName ||
+                    user?.email ||
+                    "Operador"
+                  }
+                  onSaveQuote={handleSaveQuote}
+                  onDeleteQuote={handleDeleteQuote}
+                  onSendToPos={handleSendQuoteToPos}
+                  onPrintA4={handleTriggerQuoteA4Print}
+                  onPrintThermal80mm={handlePrintQuoteThermal80mm}
+                  onSaveCustomer={handleSaveCustomer}
+                />
+              ) : (
+                renderBlockedModuleMessage("Módulo de Presupuestos")
               )
             )}
 
@@ -5958,7 +7031,13 @@ function AuthenticatedCavaScanApp() {
               <HowToUseView
                 onNavigate={(tab, options) => {
                   setActiveTab(tab);
-                  if (options?.articlesSubTab) setArticlesSubTab(options.articlesSubTab);
+                  if (options?.articlesSubTab) {
+                    setArticlesSubTab(
+                      options.articlesSubTab === "global_catalog" && isGlobalCatalogDisabled
+                        ? "inventory"
+                        : options.articlesSubTab
+                    );
+                  }
                   if (options?.suppliersSubTab) setSuppliersSubTab(options.suppliersSubTab);
                   if (options?.customersSubTab) setCustomersSubTab(options.customersSubTab);
                   if (options?.purchasesSubTab) setPurchasesSubTab(options.purchasesSubTab);
@@ -5983,7 +7062,7 @@ function AuthenticatedCavaScanApp() {
           className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#E6DFD5] pb-safe"
         >
           {isEmployee ? (
-            <div className="grid grid-cols-3 items-center h-15">
+            <div className="grid grid-cols-4 items-center h-15">
               <button
                 type="button"
                 onClick={() => setActiveTab("pos")}
@@ -5999,6 +7078,24 @@ function AuthenticatedCavaScanApp() {
 
               <button
                 type="button"
+                onClick={() => setActiveTab("quotes")}
+                className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                  activeTab === "quotes" ? "text-[#7A1C2E]" : "text-[#6E655F]"
+                }`}
+              >
+                <FileText className="w-5 h-5" />
+                {openQuotesCount > 0 && (
+                  <span className="absolute top-1.5 right-4 min-w-[16px] h-4 px-1 rounded-full bg-[#7A1C2E] text-white font-mono text-[9px] font-bold flex items-center justify-center tabular-nums">
+                    {openQuotesCount}
+                  </span>
+                )}
+                <span className="text-[10px] font-medium whitespace-nowrap">
+                  Presup.
+                </span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setActiveTab("orders")}
                 className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
                   activeTab === "orders" ? "text-[#7A1C2E]" : "text-[#6E655F]"
@@ -6006,7 +7103,7 @@ function AuthenticatedCavaScanApp() {
               >
                 <ClipboardList className="w-5 h-5" />
                 {pendingWebOrdersCount > 0 && (
-                  <span className="absolute top-1.5 right-6 min-w-[16px] h-4 px-1 rounded-full bg-[#DC2626] text-white font-mono text-[9px] font-bold flex items-center justify-center tabular-nums">
+                  <span className="absolute top-1.5 right-4 min-w-[16px] h-4 px-1 rounded-full bg-[#DC2626] text-white font-mono text-[9px] font-bold flex items-center justify-center tabular-nums">
                     {pendingWebOrdersCount}
                   </span>
                 )}
@@ -6089,6 +7186,7 @@ function AuthenticatedCavaScanApp() {
                   activeTab === "purchases" ||
                   activeTab === "suppliers" ||
                   activeTab === "customers" ||
+                  activeTab === "quotes" ||
                   activeTab === "promotions" ||
                   activeTab === "orders" ||
                   activeTab === "catalog" ||
@@ -6149,17 +7247,35 @@ function AuthenticatedCavaScanApp() {
                 <ShoppingBag className="w-4 h-4 text-[#7A1C2E] shrink-0" />
                 <span>Compras</span>
               </button>
+              {!isPhotoPurchaseImportDisabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab("purchases");
+                    setPurchasesSubTab("scan_invoice");
+                    setShowMobileModulesDrawer(false);
+                  }}
+                  className="p-3 rounded-xl border border-[#E6DFD5] bg-white text-left font-semibold flex items-center gap-2 text-[#171412]"
+                >
+                  <Camera className="w-4 h-4 text-[#7A1C2E] shrink-0" />
+                  <span>Escanear factura</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
-                  setActiveTab("purchases");
-                  setPurchasesSubTab("scan_invoice");
+                  setActiveTab("quotes");
                   setShowMobileModulesDrawer(false);
                 }}
-                className="p-3 rounded-xl border border-[#E6DFD5] bg-white text-left font-semibold flex items-center gap-2 text-[#171412]"
+                className="col-span-2 p-3 rounded-xl border border-[#7A1C2E]/30 bg-[#7A1C2E]/[0.06] text-left font-semibold flex items-center justify-between text-[#171412]"
               >
-                <Camera className="w-4 h-4 text-[#7A1C2E] shrink-0" />
-                <span>Escanear factura</span>
+                <span className="inline-flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-[#7A1C2E]" />
+                  <span>Presupuestos</span>
+                </span>
+                <span className="font-mono text-[11px] font-bold text-[#7A1C2E] tabular-nums">
+                  {openQuotesCount} abiertos
+                </span>
               </button>
               <button
                 type="button"
@@ -6215,6 +7331,18 @@ function AuthenticatedCavaScanApp() {
               >
                 Artículos · Inventario
               </button>
+              {!isEmployee && !isGlobalCatalogDisabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleOpenArticlesSection("global_catalog");
+                    setShowMobileModulesDrawer(false);
+                  }}
+                  className="p-3 rounded-xl border border-[#E6DFD5] bg-white text-left font-semibold"
+                >
+                  Artículos · Base Global
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -6340,6 +7468,7 @@ function AuthenticatedCavaScanApp() {
           promotions={promotions}
           autoSearchImages={Boolean(selectedWineState.autoSearchImages)}
           isNewDraft={Boolean(selectedWineState.sourceErrorJobId)}
+          disableGlobalCatalog={isGlobalCatalogDisabled}
           onClose={() => setSelectedWineState(null)}
           onSave={(savedWine) => {
             if (selectedWineState.sourceErrorJobId) {
@@ -6368,6 +7497,7 @@ function AuthenticatedCavaScanApp() {
           userEmail={user.email || ""}
           wines={wines}
           lists={customLists}
+          pendingSyncCount={syncQueueState?.pendingCount ?? 0}
           actorUid={userUid || tenantUid}
           actorRole={isSuperAdmin ? "superadmin" : "owner"}
           onClose={() => setShowBackups(false)}
@@ -6391,6 +7521,10 @@ function AuthenticatedCavaScanApp() {
       {showAppShell && !isEmployee && showAdminSettings && user && (
         <AdminSettingsModal
           publishedCatalog={publishedCatalog}
+          globalCatalogEnabled={!tenantEntitlement?.disableGlobalCatalog}
+          globalCatalogLockedBySuperAdmin={Boolean(globalConfig.disableGlobalCatalogGlobal)}
+          localProductCount={wines.length}
+          pendingSyncCount={syncQueueState?.pendingCount ?? 0}
           onSaveSettings={handleSaveAdminSettings}
           onOpenPublishCatalog={() => {
             setPublishCatalogInitialListId(activeListId);
@@ -6401,7 +7535,7 @@ function AuthenticatedCavaScanApp() {
       )}
 
       {/* Import List (Excel / PDF / Image) Modal (Owner only) */}
-      {showAppShell && !isEmployee && showListImport && (
+      {showAppShell && !isEmployee && showListImport && !isPdfArticleImportDisabled && (
         <ListImportModal
           phase={listImport.phase}
           fileName={listImport.fileName}
@@ -6409,6 +7543,8 @@ function AuthenticatedCavaScanApp() {
           lastPdfSession={listImport.lastPdfSession}
           extractProgress={listImport.extractProgress}
           errorMessage={listImport.errorMessage}
+          partialWarning={listImport.partialWarning}
+          canRetry={listImport.canRetry}
           items={listImport.items}
           stats={listImport.stats}
           importWithPrices={listImport.importWithPrices}
@@ -6458,7 +7594,15 @@ function AuthenticatedCavaScanApp() {
           }}
           onCancelImport={listImport.cancelImport}
           onReset={listImport.resetImport}
-          onClose={() => setShowListImport(false)}
+          onRetry={() => {
+            void listImport.retryLastImport();
+          }}
+          onClose={() => {
+            setShowListImport(false);
+            if (listImport.phase === "error") {
+              listImport.resetImport();
+            }
+          }}
           onGoToInventory={() => {
             setShowListImport(false);
             setActiveListId("all");
@@ -6466,18 +7610,6 @@ function AuthenticatedCavaScanApp() {
             setArticlesSubTab("inventory");
             setExpandedSidebarGroup("articles");
           }}
-        />
-      )}
-
-      {/* Global Collaborative Product Database Modal (Owner only) */}
-      {showAppShell && !isEmployee && showGlobalCatalog && (
-        <GlobalCatalogModal
-          mode="import"
-          wines={wines}
-          userUid={userUid}
-          isSuperAdmin={isSuperAdmin}
-          onImportWines={handleImportFromGlobalCatalog}
-          onClose={() => setShowGlobalCatalog(false)}
         />
       )}
 
@@ -6494,6 +7626,21 @@ function AuthenticatedCavaScanApp() {
             const jobId = activeDuplicateJob.id;
             setExplicitDuplicateJobId((prev) => (prev === jobId ? null : prev));
             void resolveDuplicateJob(jobId, "merge_existing");
+          }}
+          onIncorporateGlobalWithPrice={() => {
+            const jobId = activeDuplicateJob.id;
+            setExplicitDuplicateJobId((prev) => (prev === jobId ? null : prev));
+            void resolveGlobalJob(jobId, "incorporate_with_price");
+          }}
+          onIncorporateGlobalWithoutPrice={() => {
+            const jobId = activeDuplicateJob.id;
+            setExplicitDuplicateJobId((prev) => (prev === jobId ? null : prev));
+            void resolveGlobalJob(jobId, "incorporate_without_price");
+          }}
+          onKeepScannedGlobal={() => {
+            const jobId = activeDuplicateJob.id;
+            setExplicitDuplicateJobId((prev) => (prev === jobId ? null : prev));
+            void resolveGlobalJob(jobId, "keep_scanned");
           }}
           onDiscard={() => {
             const jobId = activeDuplicateJob.id;
@@ -6588,8 +7735,22 @@ function AuthenticatedCavaScanApp() {
             <ThermalReceiptPreview
               sale={printReceiptJob.sale}
               creditNote={printReceiptJob.creditNote}
+              quote={printReceiptJob.quote}
               template={printReceiptJob.template}
               printMode
+            />
+          </div>,
+          document.body
+        )}
+
+      {printQuoteA4Job &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div className="quote-a4-print-only">
+            <style>{`@page { size: A4 portrait; margin: 12mm; }`}</style>
+            <QuoteA4PrintSheet
+              quote={printQuoteA4Job.quote}
+              template={printQuoteA4Job.template}
             />
           </div>,
           document.body

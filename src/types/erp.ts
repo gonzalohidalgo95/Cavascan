@@ -3,6 +3,7 @@ export type ArticlesSubTab =
   | "scanner"
   | "import_file"
   | "inventory"
+  | "global_catalog"
   | "stores";
 
 export type SuppliersSubTab = "add" | "list" | "debts" | "payments";
