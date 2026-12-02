@@ -7,6 +7,7 @@ import {
   doc,
   enableNetwork,
   getDoc,
+  getDocFromCache,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
@@ -406,10 +407,14 @@ if (typeof window !== "undefined") {
 }
 
 export async function ensureUserProfile(user: User): Promise<void> {
-  const sessionKey = `cavascan_profile_synced_v1:${user.uid}`;
-  if (typeof sessionStorage !== "undefined") {
+  const displayName = (user.displayName || user.email?.split("@")[0] || "Usuario").slice(0, 120);
+  const email = (user.email || "").slice(0, 200);
+  const fingerprint = `${displayName}|${email}`;
+  const storageKey = `cavascan_profile_synced_v2:${user.uid}`;
+
+  if (typeof localStorage !== "undefined") {
     try {
-      if (sessionStorage.getItem(sessionKey) === "1") {
+      if (localStorage.getItem(storageKey) === fingerprint) {
         return;
       }
     } catch {
@@ -419,11 +424,21 @@ export async function ensureUserProfile(user: User): Promise<void> {
 
   const path = `users/${user.uid}`;
   const ref = doc(db, "users", user.uid);
-  const displayName = (user.displayName || user.email?.split("@")[0] || "Usuario").slice(0, 120);
-  const email = (user.email || "").slice(0, 200);
 
   try {
-    const snap = await getDoc(ref);
+    let snap = null;
+    try {
+      const cached = await getDocFromCache(ref);
+      if (cached.exists()) {
+        snap = cached;
+      }
+    } catch {
+      // Cache miss; fall through to network getDoc
+    }
+    if (!snap) {
+      snap = await getDoc(ref);
+    }
+
     if (!snap.exists()) {
       await setDoc(ref, {
         uid: user.uid,
@@ -443,9 +458,9 @@ export async function ensureUserProfile(user: User): Promise<void> {
         });
       }
     }
-    if (typeof sessionStorage !== "undefined") {
+    if (typeof localStorage !== "undefined") {
       try {
-        sessionStorage.setItem(sessionKey, "1");
+        localStorage.setItem(storageKey, fingerprint);
       } catch {
         // Ignore
       }

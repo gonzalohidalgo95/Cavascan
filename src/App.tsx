@@ -143,7 +143,6 @@ import {
   incrementPosTicketNumberInFirestore,
   loadErpAlertConfigFromFirestore,
   loadLocalErpAlertConfig,
-  loadPosConfigFromFirestore,
   markQuoteInvoicedInFirestore,
   migrateLocalWinesToFirestore,
   publishListToPublicCatalog,
@@ -162,6 +161,7 @@ import {
   saveQuoteInFirestore,
   saveSupplierInFirestore,
   setCustomWineListProducts,
+  subscribePosConfigFromFirestore,
   subscribeUserCashShifts,
   subscribeUserCreditNotes,
   subscribeUserCustomerDebtMovements,
@@ -467,6 +467,8 @@ function AuthenticatedCavaScanApp() {
   const [posConfig, setPosConfig] = useState<PosTicketTemplate>(() =>
     loadLocalPosTicketTemplate()
   );
+  const posConfigRef = useRef<PosTicketTemplate>(posConfig);
+  posConfigRef.current = posConfig;
   const [savingPosConfig, setSavingPosConfig] = useState(false);
   const [erpAlertConfig, setErpAlertConfig] = useState<ErpAlertConfig>(() =>
     loadLocalErpAlertConfig()
@@ -754,22 +756,17 @@ function AuthenticatedCavaScanApp() {
         return resolved;
       });
 
+      let ensuredSent = false;
       if (resolved.role === "owner" && !resolved.accessBlockedReason) {
         const hasCachedTenant = Boolean(loadCachedSaasTenant(resolved.cuentaPadreId));
         if (!hasCachedTenant) {
+          ensuredSent = true;
           try {
             const ensured = await ensureSaasTenantForOwner(currentUser, storeNameRef.current);
             if (active) setTenantEntitlement(ensured);
           } catch {
             // Fall through so offline/fallback does not hang loading gate
           }
-        } else {
-          void ensureSaasTenantForOwner(currentUser, storeNameRef.current)
-            .then((ensured) => {
-              if (!active) return;
-              setTenantEntitlement(ensured);
-            })
-            .catch(() => undefined);
         }
       }
 
@@ -780,7 +777,20 @@ function AuthenticatedCavaScanApp() {
         resolved.cuentaPadreId,
         (tenant) => {
           if (!active) return;
-          if (tenant) setTenantEntitlement(tenant);
+          if (tenant) {
+            setTenantEntitlement(tenant);
+          } else if (
+            !ensuredSent &&
+            resolved.role === "owner" &&
+            !resolved.accessBlockedReason
+          ) {
+            ensuredSent = true;
+            void ensureSaasTenantForOwner(currentUser, storeNameRef.current)
+              .then((ensured) => {
+                if (active) setTenantEntitlement(ensured);
+              })
+              .catch(() => undefined);
+          }
         },
         () => undefined
       );
@@ -853,6 +863,108 @@ function AuthenticatedCavaScanApp() {
       setArticlesSubTab("inventory");
     }
   }, [activeTab, articlesSubTab, isEmployee, isGlobalCatalogDisabled, isSuperAdmin, tenantSessionReady, userUid]);
+
+  const reportSyncError = useCallback((err: unknown, fallback: string) => {
+    setSyncStatus("error");
+    if (isFirestoreQuotaError(err)) {
+      setSyncQuotaExceeded(true);
+    }
+    setSyncMessage(formatFirestoreUserError(err, fallback));
+  }, []);
+
+  // Latched synchronization scopes: hydrate historical ERP/POS collections immediately from
+  // IndexedDB on startup, and only attach Firestore real-time listeners once the device
+  // accesses each module (avoiding wasted reads on scanner-only or cashier-only sessions).
+  const [activatedSyncScopes, setActivatedSyncScopes] = useState<{
+    uid: string | null;
+    purchases: boolean;
+    supplierPayments: boolean;
+    customerDebts: boolean;
+    creditNotes: boolean;
+    quotes: boolean;
+    posSales: boolean;
+  }>({
+    uid: null,
+    purchases: false,
+    supplierPayments: false,
+    customerDebts: false,
+    creditNotes: false,
+    quotes: false,
+    posSales: false,
+  });
+
+  useEffect(() => {
+    if (!tenantUid) {
+      setActivatedSyncScopes({
+        uid: null,
+        purchases: false,
+        supplierPayments: false,
+        customerDebts: false,
+        creditNotes: false,
+        quotes: false,
+        posSales: false,
+      });
+      return;
+    }
+
+    const wantPurchases =
+      !isEmployee &&
+      (canUsePurchases || canUseSuppliers) &&
+      (activeTab === "purchases" || activeTab === "suppliers" || activeTab === "dashboard");
+    const wantSupplierPayments =
+      !isEmployee &&
+      canUseSuppliers &&
+      (activeTab === "suppliers" || activeTab === "purchases" || activeTab === "dashboard");
+    const wantCustomerDebts =
+      !isEmployee &&
+      canUseCustomers &&
+      (activeTab === "customers" || activeTab === "dashboard");
+    const wantCreditNotes =
+      !isEmployee &&
+      canUseCustomers &&
+      (activeTab === "customers" || activeTab === "sales" || activeTab === "dashboard");
+    const wantQuotes = canUseQuotes && activeTab === "quotes";
+    const wantPosSales =
+      (canUsePos || canUseCustomers) &&
+      (activeTab === "pos" ||
+        activeTab === "sales" ||
+        activeTab === "customers" ||
+        activeTab === "dashboard");
+
+    setActivatedSyncScopes((prev) => {
+      const sameUid = prev.uid === tenantUid;
+      const next = {
+        uid: tenantUid,
+        purchases: (sameUid && prev.purchases) || wantPurchases,
+        supplierPayments: (sameUid && prev.supplierPayments) || wantSupplierPayments,
+        customerDebts: (sameUid && prev.customerDebts) || wantCustomerDebts,
+        creditNotes: (sameUid && prev.creditNotes) || wantCreditNotes,
+        quotes: (sameUid && prev.quotes) || wantQuotes,
+        posSales: (sameUid && prev.posSales) || wantPosSales,
+      };
+      if (
+        sameUid &&
+        next.purchases === prev.purchases &&
+        next.supplierPayments === prev.supplierPayments &&
+        next.customerDebts === prev.customerDebts &&
+        next.creditNotes === prev.creditNotes &&
+        next.quotes === prev.quotes &&
+        next.posSales === prev.posSales
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [
+    activeTab,
+    canUseCustomers,
+    canUsePos,
+    canUsePurchases,
+    canUseQuotes,
+    canUseSuppliers,
+    isEmployee,
+    tenantUid,
+  ]);
 
   useEffect(() => {
     if (!authReady || !userUid || !tenantSessionReady || !tenantUid || !tenantAccess.allowed) {
@@ -1190,15 +1302,6 @@ function AuthenticatedCavaScanApp() {
       // Ignore malformed/unavailable localStorage
     }
 
-    const reportSyncError = (err: unknown, fallback: string) => {
-      if (!active) return;
-      setSyncStatus("error");
-      if (isFirestoreQuotaError(err)) {
-        setSyncQuotaExceeded(true);
-      }
-      setSyncMessage(formatFirestoreUserError(err, fallback));
-    };
-
     const syncUserProfile = () => {
       const currentUser = userRef.current ?? auth.currentUser;
       if (!currentUser) return;
@@ -1254,7 +1357,12 @@ function AuthenticatedCavaScanApp() {
         tryFlushQueue(false);
       }
     };
+    const handleFocus = () => {
+      if (!active) return;
+      tryFlushQueue(false);
+    };
     window.addEventListener("online", handleOnline);
+    window.addEventListener("focus", handleFocus);
     document.addEventListener("visibilitychange", handleVisibility);
     const retryInterval = window.setInterval(() => {
       tryFlushQueue(false);
@@ -1321,235 +1429,115 @@ function AuthenticatedCavaScanApp() {
       }
     );
 
-    const unsubSuppliers = !isEmployee
-      ? subscribeUserSuppliers(
-          tenantUid,
-          (items) => {
-            if (!active) return;
-            const merged = mergeRemoteRecordsWithQueue(
-              items,
-              pendingQueueOpsRef.current,
-              ["save_supplier"],
-              ["delete_supplier"],
-              (op) => (op.payload.supplier as Supplier) ?? null,
-              (a, b) => a.name.localeCompare(b.name, "es")
-            );
-            suppliersRef.current = merged;
-            setSuppliers(merged);
-            void saveLocalErpSnapshot(tenantUid, "suppliers", merged);
-          },
-          (err) => reportSyncError(err, "Error al sincronizar proveedores.")
-        )
-      : () => undefined;
+    const unsubSuppliers =
+      !isEmployee && (canUseSuppliers || canUsePurchases || canUseInventory)
+        ? subscribeUserSuppliers(
+            tenantUid,
+            (items) => {
+              if (!active) return;
+              const merged = mergeRemoteRecordsWithQueue(
+                items,
+                pendingQueueOpsRef.current,
+                ["save_supplier"],
+                ["delete_supplier"],
+                (op) => (op.payload.supplier as Supplier) ?? null,
+                (a, b) => a.name.localeCompare(b.name, "es")
+              );
+              suppliersRef.current = merged;
+              setSuppliers(merged);
+              void saveLocalErpSnapshot(tenantUid, "suppliers", merged);
+            },
+            (err) => {
+              if (active) reportSyncError(err, "Error al sincronizar proveedores.");
+            }
+          )
+        : () => undefined;
 
-    const unsubPurchases = !isEmployee
-      ? subscribeUserPurchases(
-          tenantUid,
-          (items) => {
-            if (!active) return;
-            const merged = mergeRemoteRecordsWithQueue(
-              items,
-              pendingQueueOpsRef.current,
-              ["save_purchase"],
-              ["delete_purchase"],
-              (op) => (op.payload.purchase as PurchaseRecord) ?? null,
-              (a, b) => {
-                const cmp = b.purchaseDate.localeCompare(a.purchaseDate);
-                return cmp !== 0
-                  ? cmp
-                  : new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-              }
-            );
-            purchasesRef.current = merged;
-            setPurchases(merged);
-            void saveLocalErpSnapshot(tenantUid, "purchases", merged);
-          },
-          (err) => reportSyncError(err, "Error al sincronizar compras.")
-        )
-      : () => undefined;
-
-    const unsubSupplierPayments = !isEmployee
-      ? subscribeUserSupplierPayments(
-          tenantUid,
-          (items) => {
-            if (!active) return;
-            const merged = mergeRemoteRecordsWithQueue(
-              items,
-              pendingQueueOpsRef.current,
-              ["create_supplier_payment", "update_supplier_payment"],
-              ["delete_supplier_payment"],
-              (op) => (op.payload.payment as SupplierPayment) ?? null,
-              (a, b) => {
-                const cmp = b.paymentDate.localeCompare(a.paymentDate);
-                return cmp !== 0
-                  ? cmp
-                  : new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-              }
-            );
-            supplierPaymentsRef.current = merged;
-            setSupplierPayments(merged);
-            void saveLocalErpSnapshot(tenantUid, "supplierPayments", merged);
-          },
-          (err) => reportSyncError(err, "Error al sincronizar pagos a proveedores.")
-        )
-      : () => undefined;
-
-    const unsubCustomers = subscribeUserCustomers(
-      tenantUid,
-      (items) => {
-        if (!active) return;
-        const merged = mergeRemoteRecordsWithQueue(
-          items,
-          pendingQueueOpsRef.current,
-          ["save_customer"],
-          ["delete_customer"],
-          (op) => (op.payload.customer as Customer) ?? null,
-          (a, b) => a.name.localeCompare(b.name, "es")
-        );
-        customersRef.current = merged;
-        setCustomers(merged);
-        void saveLocalErpSnapshot(tenantUid, "customers", merged);
-      },
-      (err) => reportSyncError(err, "Error al sincronizar clientes.")
-    );
-
-    const unsubCustomerDebts = subscribeUserCustomerDebtMovements(
-      tenantUid,
-      (items) => {
-        if (!active) return;
-        const merged = mergeRemoteRecordsWithQueue(
-          items,
-          pendingQueueOpsRef.current,
-          ["create_customer_debt", "update_customer_debt"],
-          ["delete_customer_debt"],
-          (op) => (op.payload.movement as CustomerDebtMovement) ?? null,
-          (a, b) => {
-            const cmp = b.movementDate.localeCompare(a.movementDate);
-            return cmp !== 0
-              ? cmp
-              : new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-          }
-        );
-        customerDebtMovementsRef.current = merged;
-        setCustomerDebtMovements(merged);
-        void saveLocalErpSnapshot(tenantUid, "customerDebtMovements", merged);
-      },
-      (err) => reportSyncError(err, "Error al sincronizar cuentas corrientes de clientes.")
-    );
-
-    const unsubCreditNotes = subscribeUserCreditNotes(
-      tenantUid,
-      (items) => {
-        if (!active) return;
-        const merged = mergeRemoteRecordsWithQueue(
-          items,
-          pendingQueueOpsRef.current,
-          ["create_credit_note"],
-          [],
-          (op) => (op.payload.creditNote as CreditNote) ?? null,
-          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-        );
-        creditNotesRef.current = merged;
-        setCreditNotes(merged);
-        void saveLocalErpSnapshot(tenantUid, "creditNotes", merged);
-      },
-      (err) => reportSyncError(err, "Error al sincronizar Notas de Crédito.")
-    );
+    const unsubCustomers =
+      canUsePos || canUseCustomers || canUseQuotes
+        ? subscribeUserCustomers(
+            tenantUid,
+            (items) => {
+              if (!active) return;
+              const merged = mergeRemoteRecordsWithQueue(
+                items,
+                pendingQueueOpsRef.current,
+                ["save_customer"],
+                ["delete_customer"],
+                (op) => (op.payload.customer as Customer) ?? null,
+                (a, b) => a.name.localeCompare(b.name, "es")
+              );
+              customersRef.current = merged;
+              setCustomers(merged);
+              void saveLocalErpSnapshot(tenantUid, "customers", merged);
+            },
+            (err) => {
+              if (active) reportSyncError(err, "Error al sincronizar clientes.");
+            }
+          )
+        : () => undefined;
 
     webOrdersLoadedRef.current = false;
     knownWebOrderIdsRef.current.clear();
 
-    const unsubWebOrders = subscribeUserWebOrders(
-      tenantUid,
-      (orders) => {
-        if (!active) return;
-        if (!webOrdersLoadedRef.current) {
-          knownWebOrderIdsRef.current = new Set(orders.map((o) => o.id));
-          webOrdersLoadedRef.current = true;
-        } else {
-          const newlyArrivedPending = orders.filter(
-            (o) => !knownWebOrderIdsRef.current.has(o.id) && o.status === "Pendiente"
-          );
-          for (const o of orders) {
-            knownWebOrderIdsRef.current.add(o.id);
-          }
-          if (newlyArrivedPending.length > 0) {
-            setNewOrderToast(newlyArrivedPending[0]);
-            if (!soundMutedRef.current) {
-              playNewWebOrderChime();
+    const unsubWebOrders = canUseWebOrders
+      ? subscribeUserWebOrders(
+          tenantUid,
+          (orders) => {
+            if (!active) return;
+            if (!webOrdersLoadedRef.current) {
+              knownWebOrderIdsRef.current = new Set(orders.map((o) => o.id));
+              webOrdersLoadedRef.current = true;
+            } else {
+              const newlyArrivedPending = orders.filter(
+                (o) => !knownWebOrderIdsRef.current.has(o.id) && o.status === "Pendiente"
+              );
+              for (const o of orders) {
+                knownWebOrderIdsRef.current.add(o.id);
+              }
+              if (newlyArrivedPending.length > 0) {
+                setNewOrderToast(newlyArrivedPending[0]);
+                if (!soundMutedRef.current) {
+                  playNewWebOrderChime();
+                }
+              }
             }
+            setWebOrders(orders);
+          },
+          (err) => {
+            if (active) reportSyncError(err, "Error al sincronizar pedidos web.");
           }
-        }
-        setWebOrders(orders);
-      },
-      (err) => reportSyncError(err, "Error al sincronizar pedidos web.")
-    );
+        )
+      : () => undefined;
 
-    const unsubPromotions = subscribeUserPromotions(
-      tenantUid,
-      (items) => {
-        if (!active) return;
-        const merged = mergeRemoteRecordsWithQueue(
-          items,
-          pendingQueueOpsRef.current,
-          ["save_promotion"],
-          ["delete_promotion"],
-          (op) => (op.payload.promotion as PromotionRule) ?? null,
-          (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-        );
-        promotionsRef.current = merged;
-        setPromotions(merged);
-        void saveLocalErpSnapshot(tenantUid, "promotions", merged);
-      },
-      (err) => reportSyncError(err, "Error al sincronizar promociones y combos.")
-    );
-
-    const unsubQuotes = subscribeUserQuotes(
-      tenantUid,
-      (items) => {
-        if (!active) return;
-        let merged = mergeRemoteRecordsWithQueue(
-          items,
-          pendingQueueOpsRef.current,
-          ["save_quote"],
-          ["delete_quote"],
-          (op) => (op.payload.quote as QuoteRecord) ?? null,
-          (a, b) => {
-            if (b.quoteNumber !== a.quoteNumber) return b.quoteNumber - a.quoteNumber;
-            return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-          }
-        );
-        const invoicedOps = new Map<string, QueuedSyncOp>();
-        for (const op of pendingQueueOpsRef.current) {
-          if (op.opType === "mark_quote_invoiced") {
-            invoicedOps.set(op.entityId, op);
-          }
-        }
-        if (invoicedOps.size > 0) {
-          merged = merged.map((q) => {
-            const op = invoicedOps.get(q.id);
-            if (!op) return q;
-            return {
-              ...q,
-              status: "invoiced" as const,
-              invoicedAt:
-                q.invoicedAt ||
-                new Date(op.createdAt || Date.now()).toISOString().slice(0, 40),
-              posSaleId: String(op.payload.posSaleId || q.posSaleId || ""),
-              posTicketNumber: Number(op.payload.posTicketNumber || q.posTicketNumber || 0),
-            };
-          });
-        }
-        quotesRef.current = merged;
-        setQuotes(merged);
-        void saveLocalErpSnapshot(tenantUid, "quotes", merged);
-      },
-      (err) => reportSyncError(err, "Error al sincronizar presupuestos.")
-    );
+    const unsubPromotions =
+      canUsePos || canUseInventory || canUseCatalog || canUseQuotes
+        ? subscribeUserPromotions(
+            tenantUid,
+            (items) => {
+              if (!active) return;
+              const merged = mergeRemoteRecordsWithQueue(
+                items,
+                pendingQueueOpsRef.current,
+                ["save_promotion"],
+                ["delete_promotion"],
+                (op) => (op.payload.promotion as PromotionRule) ?? null,
+                (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+              );
+              promotionsRef.current = merged;
+              setPromotions(merged);
+              void saveLocalErpSnapshot(tenantUid, "promotions", merged);
+            },
+            (err) => {
+              if (active) reportSyncError(err, "Error al sincronizar promociones y combos.");
+            }
+          )
+        : () => undefined;
 
     return () => {
       active = false;
       window.removeEventListener("online", handleOnline);
+      window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleVisibility);
       window.clearInterval(retryInterval);
       unsubQueue();
@@ -1557,18 +1545,228 @@ function AuthenticatedCavaScanApp() {
       unsubLists();
       unsubPublicCatalog();
       unsubSuppliers();
-      unsubPurchases();
-      unsubSupplierPayments();
       unsubCustomers();
-      unsubCustomerDebts();
-      unsubCreditNotes();
       unsubWebOrders();
       unsubPromotions();
+    };
+  }, [
+    authReady,
+    canUseCatalog,
+    canUseCustomers,
+    canUseInventory,
+    canUsePos,
+    canUsePurchases,
+    canUseQuotes,
+    canUseSuppliers,
+    canUseWebOrders,
+    isEmployee,
+    mergeWithPendingWines,
+    reportSyncError,
+    tenantAccess.allowed,
+    tenantSessionReady,
+    tenantUid,
+    userUid,
+  ]);
+
+  // Latched listeners for historical ERP collections (Purchases, Supplier Payments, Debts, Credit Notes, Quotes)
+  useEffect(() => {
+    if (
+      !authReady ||
+      !userUid ||
+      !tenantSessionReady ||
+      !tenantUid ||
+      !tenantAccess.allowed ||
+      activatedSyncScopes.uid !== tenantUid
+    ) {
+      return;
+    }
+    let active = true;
+
+    const unsubPurchases =
+      activatedSyncScopes.purchases && !isEmployee
+        ? subscribeUserPurchases(
+            tenantUid,
+            (items) => {
+              if (!active) return;
+              const merged = mergeRemoteRecordsWithQueue(
+                items,
+                pendingQueueOpsRef.current,
+                ["save_purchase"],
+                ["delete_purchase"],
+                (op) => (op.payload.purchase as PurchaseRecord) ?? null,
+                (a, b) => {
+                  const cmp = b.purchaseDate.localeCompare(a.purchaseDate);
+                  return cmp !== 0
+                    ? cmp
+                    : new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+                }
+              );
+              purchasesRef.current = merged;
+              setPurchases(merged);
+              void saveLocalErpSnapshot(tenantUid, "purchases", merged);
+            },
+            (err) => {
+              if (active) reportSyncError(err, "Error al sincronizar compras.");
+            }
+          )
+        : () => undefined;
+
+    const unsubSupplierPayments =
+      activatedSyncScopes.supplierPayments && !isEmployee
+        ? subscribeUserSupplierPayments(
+            tenantUid,
+            (items) => {
+              if (!active) return;
+              const merged = mergeRemoteRecordsWithQueue(
+                items,
+                pendingQueueOpsRef.current,
+                ["create_supplier_payment", "update_supplier_payment"],
+                ["delete_supplier_payment"],
+                (op) => (op.payload.payment as SupplierPayment) ?? null,
+                (a, b) => {
+                  const cmp = b.paymentDate.localeCompare(a.paymentDate);
+                  return cmp !== 0
+                    ? cmp
+                    : new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+                }
+              );
+              supplierPaymentsRef.current = merged;
+              setSupplierPayments(merged);
+              void saveLocalErpSnapshot(tenantUid, "supplierPayments", merged);
+            },
+            (err) => {
+              if (active) reportSyncError(err, "Error al sincronizar pagos a proveedores.");
+            }
+          )
+        : () => undefined;
+
+    const unsubCustomerDebts =
+      activatedSyncScopes.customerDebts && !isEmployee
+        ? subscribeUserCustomerDebtMovements(
+            tenantUid,
+            (items) => {
+              if (!active) return;
+              const merged = mergeRemoteRecordsWithQueue(
+                items,
+                pendingQueueOpsRef.current,
+                ["create_customer_debt", "update_customer_debt"],
+                ["delete_customer_debt"],
+                (op) => (op.payload.movement as CustomerDebtMovement) ?? null,
+                (a, b) => {
+                  const cmp = b.movementDate.localeCompare(a.movementDate);
+                  return cmp !== 0
+                    ? cmp
+                    : new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+                }
+              );
+              customerDebtMovementsRef.current = merged;
+              setCustomerDebtMovements(merged);
+              void saveLocalErpSnapshot(tenantUid, "customerDebtMovements", merged);
+            },
+            (err) => {
+              if (active) {
+                reportSyncError(err, "Error al sincronizar cuentas corrientes de clientes.");
+              }
+            }
+          )
+        : () => undefined;
+
+    const unsubCreditNotes =
+      activatedSyncScopes.creditNotes && !isEmployee
+        ? subscribeUserCreditNotes(
+            tenantUid,
+            (items) => {
+              if (!active) return;
+              const merged = mergeRemoteRecordsWithQueue(
+                items,
+                pendingQueueOpsRef.current,
+                ["create_credit_note"],
+                [],
+                (op) => (op.payload.creditNote as CreditNote) ?? null,
+                (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+              );
+              creditNotesRef.current = merged;
+              setCreditNotes(merged);
+              void saveLocalErpSnapshot(tenantUid, "creditNotes", merged);
+            },
+            (err) => {
+              if (active) reportSyncError(err, "Error al sincronizar Notas de Crédito.");
+            }
+          )
+        : () => undefined;
+
+    const unsubQuotes = activatedSyncScopes.quotes
+      ? subscribeUserQuotes(
+          tenantUid,
+          (items) => {
+            if (!active) return;
+            let merged = mergeRemoteRecordsWithQueue(
+              items,
+              pendingQueueOpsRef.current,
+              ["save_quote"],
+              ["delete_quote"],
+              (op) => (op.payload.quote as QuoteRecord) ?? null,
+              (a, b) => {
+                if (b.quoteNumber !== a.quoteNumber) return b.quoteNumber - a.quoteNumber;
+                return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+              }
+            );
+            const invoicedOps = new Map<string, QueuedSyncOp>();
+            for (const op of pendingQueueOpsRef.current) {
+              if (op.opType === "mark_quote_invoiced") {
+                invoicedOps.set(op.entityId, op);
+              }
+            }
+            if (invoicedOps.size > 0) {
+              merged = merged.map((q) => {
+                const op = invoicedOps.get(q.id);
+                if (!op) return q;
+                return {
+                  ...q,
+                  status: "invoiced" as const,
+                  invoicedAt:
+                    q.invoicedAt ||
+                    new Date(op.createdAt || Date.now()).toISOString().slice(0, 40),
+                  posSaleId: String(op.payload.posSaleId || q.posSaleId || ""),
+                  posTicketNumber: Number(op.payload.posTicketNumber || q.posTicketNumber || 0),
+                };
+              });
+            }
+            quotesRef.current = merged;
+            setQuotes(merged);
+            void saveLocalErpSnapshot(tenantUid, "quotes", merged);
+          },
+          (err) => {
+            if (active) reportSyncError(err, "Error al sincronizar presupuestos.");
+          }
+        )
+      : () => undefined;
+
+    return () => {
+      active = false;
+      unsubPurchases();
+      unsubSupplierPayments();
+      unsubCustomerDebts();
+      unsubCreditNotes();
       unsubQuotes();
     };
-  }, [authReady, isEmployee, mergeWithPendingWines, tenantAccess.allowed, tenantSessionReady, tenantUid, userUid]);
+  }, [
+    activatedSyncScopes.creditNotes,
+    activatedSyncScopes.customerDebts,
+    activatedSyncScopes.purchases,
+    activatedSyncScopes.quotes,
+    activatedSyncScopes.supplierPayments,
+    activatedSyncScopes.uid,
+    authReady,
+    isEmployee,
+    reportSyncError,
+    tenantAccess.allowed,
+    tenantSessionReady,
+    tenantUid,
+    userUid,
+  ]);
 
-  // Eagerly sync POS sales & ticket template for Ventas, Clientes (Cta. Cte.) & Caja POS
+  // Hydrate POS configs once per tenant session; attach live POS sales & cashShifts listeners only when relevant
   useEffect(() => {
     if (!authReady || !userUid || !tenantSessionReady || !tenantUid || !tenantAccess.allowed) {
       return;
@@ -1601,22 +1799,60 @@ function AuthenticatedCavaScanApp() {
       });
     }
 
-    void loadPosConfigFromFirestore(tenantUid, storeNameRef.current)
-      .then((remoteTpl) => {
-        if (!active || !remoteTpl) return;
-        setPosConfig(remoteTpl);
-        saveLocalPosTicketTemplate(remoteTpl);
-      })
-      .catch(() => undefined);
+    const unsubPosConfig =
+      canUsePos || canUseQuotes
+        ? subscribePosConfigFromFirestore(
+            tenantUid,
+            storeNameRef.current,
+            (remoteTpl) => {
+              if (!active || !remoteTpl) return;
+              posConfigRef.current = remoteTpl;
+              setPosConfig(remoteTpl);
+              saveLocalPosTicketTemplate(remoteTpl);
+            },
+            () => undefined
+          )
+        : () => undefined;
 
     setErpAlertConfig(loadLocalErpAlertConfig(tenantUid));
-    void loadErpAlertConfigFromFirestore(tenantUid)
-      .then((remoteAlerts) => {
-        if (!active || !remoteAlerts) return;
-        setErpAlertConfig(remoteAlerts);
-        saveLocalErpAlertConfig(tenantUid, remoteAlerts);
-      })
-      .catch(() => undefined);
+    if (!isEmployee) {
+      void loadErpAlertConfigFromFirestore(tenantUid)
+        .then((remoteAlerts) => {
+          if (!active || !remoteAlerts) return;
+          setErpAlertConfig(remoteAlerts);
+          saveLocalErpAlertConfig(tenantUid, remoteAlerts);
+        })
+        .catch(() => undefined);
+    }
+
+    return () => {
+      active = false;
+      unsubPosConfig();
+    };
+  }, [
+    authReady,
+    canUsePos,
+    canUseQuotes,
+    isEmployee,
+    tenantAccess.allowed,
+    tenantSessionReady,
+    tenantUid,
+    userUid,
+  ]);
+
+  useEffect(() => {
+    if (
+      !authReady ||
+      !userUid ||
+      !tenantSessionReady ||
+      !tenantUid ||
+      !tenantAccess.allowed ||
+      activatedSyncScopes.uid !== tenantUid ||
+      !activatedSyncScopes.posSales
+    ) {
+      return;
+    }
+    let active = true;
 
     const unsubPosSales = subscribeUserPosSales(
       tenantUid,
@@ -1647,13 +1883,7 @@ function AuthenticatedCavaScanApp() {
       },
       (err) => {
         if (!active) return;
-        if (isFirestoreQuotaError(err)) {
-          setSyncQuotaExceeded(true);
-        }
-        setSyncStatus("error");
-        setSyncMessage(
-          formatFirestoreUserError(err, "No se pudo sincronizar la caja POS.")
-        );
+        reportSyncError(err, "No se pudo sincronizar la caja POS.");
       }
     );
 
@@ -1678,13 +1908,7 @@ function AuthenticatedCavaScanApp() {
       },
       (err) => {
         if (!active) return;
-        if (isFirestoreQuotaError(err)) {
-          setSyncQuotaExceeded(true);
-        }
-        setSyncStatus("error");
-        setSyncMessage(
-          formatFirestoreUserError(err, "No se pudo sincronizar la caja y turnos.")
-        );
+        reportSyncError(err, "No se pudo sincronizar la caja y turnos.");
       }
     );
 
@@ -1693,7 +1917,16 @@ function AuthenticatedCavaScanApp() {
       unsubPosSales();
       unsubCashShifts();
     };
-  }, [authReady, tenantAccess.allowed, tenantSessionReady, tenantUid, userUid]);
+  }, [
+    activatedSyncScopes.posSales,
+    activatedSyncScopes.uid,
+    authReady,
+    reportSyncError,
+    tenantAccess.allowed,
+    tenantSessionReady,
+    tenantUid,
+    userUid,
+  ]);
 
 
 
@@ -4158,22 +4391,20 @@ function AuthenticatedCavaScanApp() {
       await saveLocalErpSnapshot(tenantUid, "quotes", nextQuotes);
 
       if (isNew) {
+        const currentTpl = posConfigRef.current;
         const nextNum = Math.max(
-          (posConfig.nextQuoteNumber ?? 1) + 1,
+          (currentTpl.nextQuoteNumber ?? 1) + 1,
           saved.quoteNumber + 1
         );
         const nextTpl: PosTicketTemplate = {
-          ...posConfig,
+          ...currentTpl,
           nextQuoteNumber: nextNum,
           updatedAt: new Date().toISOString(),
         };
+        posConfigRef.current = nextTpl;
         setPosConfig(nextTpl);
         saveLocalPosTicketTemplate(nextTpl);
-        if (isEmployee) {
-          void incrementPosQuoteNumberInFirestore(tenantUid, nextNum).catch(() => undefined);
-        } else {
-          void savePosConfigToFirestore(tenantUid, nextTpl).catch(() => undefined);
-        }
+        void incrementPosQuoteNumberInFirestore(tenantUid, nextNum).catch(() => undefined);
       }
 
       setSyncStatus("saving");
@@ -4195,7 +4426,7 @@ function AuthenticatedCavaScanApp() {
       );
       return saved;
     },
-    [isEmployee, posConfig, tenantUid]
+    [tenantUid]
   );
 
   const handleDeleteQuote = useCallback(
@@ -4623,18 +4854,42 @@ function AuthenticatedCavaScanApp() {
 
   const handleSavePosConfig = useCallback(
     async (nextTpl: PosTicketTemplate) => {
+      const prevTpl = posConfigRef.current;
+      posConfigRef.current = nextTpl;
       setPosConfig(nextTpl);
       saveLocalPosTicketTemplate(nextTpl);
       if (!tenantUid) return;
+      const onlyTicketCounterChanged =
+        prevTpl.paperWidthMm === nextTpl.paperWidthMm &&
+        prevTpl.fontSize === nextTpl.fontSize &&
+        prevTpl.storeTitle === nextTpl.storeTitle &&
+        prevTpl.storeSubtitle === nextTpl.storeSubtitle &&
+        prevTpl.address === nextTpl.address &&
+        prevTpl.phone === nextTpl.phone &&
+        prevTpl.cuitOrSocial === nextTpl.cuitOrSocial &&
+        prevTpl.nonFiscalLegend === nextTpl.nonFiscalLegend &&
+        prevTpl.footerLine1 === nextTpl.footerLine1 &&
+        prevTpl.footerLine2 === nextTpl.footerLine2 &&
+        prevTpl.showLogoMonogram === nextTpl.showLogoMonogram &&
+        prevTpl.showTicketNumber === nextTpl.showTicketNumber &&
+        prevTpl.showTimestamp === nextTpl.showTimestamp &&
+        prevTpl.showCustomerName === nextTpl.showCustomerName &&
+        prevTpl.showSku === nextTpl.showSku &&
+        prevTpl.showUnitBreakdown === nextTpl.showUnitBreakdown &&
+        prevTpl.showPaymentBreakdown === nextTpl.showPaymentBreakdown &&
+        prevTpl.autoCut === nextTpl.autoCut &&
+        prevTpl.transferAlias === nextTpl.transferAlias &&
+        (prevTpl.nextQuoteNumber ?? 1) === (nextTpl.nextQuoteNumber ?? 1);
       setSavingPosConfig(true);
       try {
-        if (isEmployee) {
+        if (isEmployee || onlyTicketCounterChanged) {
           await incrementPosTicketNumberInFirestore(
             tenantUid,
             nextTpl.nextTicketNumber
           );
         } else {
           const saved = await savePosConfigToFirestore(tenantUid, nextTpl);
+          posConfigRef.current = saved;
           setPosConfig(saved);
           saveLocalPosTicketTemplate(saved);
         }

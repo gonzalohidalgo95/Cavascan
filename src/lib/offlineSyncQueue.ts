@@ -6,6 +6,7 @@ import {
   idbSaveTenantSnapshot,
 } from "../db/localDb";
 import {
+  auth,
   extractFirestoreErrorMessage,
   isFirestoreOfflineError,
   isFirestoreQuotaError,
@@ -441,6 +442,16 @@ function notifySyncListeners(tenantUid: string): void {
   }
 }
 
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (!event.key || !event.key.startsWith(SYNC_QUEUE_LS_PREFIX)) return;
+    const changedUid = event.key.slice(SYNC_QUEUE_LS_PREFIX.length);
+    if (!changedUid) return;
+    queueCache.set(changedUid, readQueueFromLocalStorage(changedUid));
+    notifySyncListeners(changedUid);
+  });
+}
+
 export function subscribeSyncQueueState(
   tenantUid: string,
   callback: (state: SyncQueueSnapshotState) => void
@@ -850,6 +861,22 @@ export async function flushPendingSyncQueue(
     };
   }
 
+  // Wait for Firebase Auth session hydration on wake/startup before attempting writes
+  try {
+    await (auth as { authStateReady?: () => Promise<void> }).authStateReady?.();
+  } catch {
+    // Ignore
+  }
+  if (!auth.currentUser) {
+    const ops = getSyncQueueOpsSync(tenantUid);
+    return {
+      syncedCount: 0,
+      remainingCount: ops.length,
+      errorKind: null,
+      errorMessage: null,
+    };
+  }
+
   flushingUids.add(tenantUid);
   notifySyncListeners(tenantUid);
 
@@ -1143,6 +1170,19 @@ export async function retrySingleQueuedOp(
       synced: false,
       errorKind: "offline",
       errorMessage: formatPendingSyncNotice("offline"),
+    };
+  }
+
+  try {
+    await (auth as { authStateReady?: () => Promise<void> }).authStateReady?.();
+  } catch {
+    // Ignore
+  }
+  if (!auth.currentUser) {
+    return {
+      synced: false,
+      errorKind: "permission",
+      errorMessage: "Sesión todavía iniciándose. Reintentá en un instante.",
     };
   }
 

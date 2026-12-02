@@ -5,9 +5,15 @@ const DB_NAME = "cavascan_db";
 const DB_VERSION = 1;
 const STORE_NAME = "wines";
 
+let openStorageDbPromise: Promise<IDBDatabase> | null = null;
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (openStorageDbPromise) {
+    return openStorageDbPromise;
+  }
+  const promise = new Promise<IDBDatabase>((resolve, reject) => {
     if (typeof indexedDB === "undefined") {
+      openStorageDbPromise = null;
       reject(new Error("IndexedDB no disponible"));
       return;
     }
@@ -19,9 +25,34 @@ function openDb(): Promise<IDBDatabase> {
         store.createIndex("scannedAt", "scannedAt", { unique: false });
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("Error al abrir IndexedDB"));
+    request.onblocked = () => {
+      openStorageDbPromise = null;
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors
+        }
+        openStorageDbPromise = null;
+      };
+      db.onclose = () => {
+        openStorageDbPromise = null;
+      };
+      db.onerror = () => {
+        openStorageDbPromise = null;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      openStorageDbPromise = null;
+      reject(request.error ?? new Error("Error al abrir IndexedDB"));
+    };
   });
+  openStorageDbPromise = promise;
+  return promise;
 }
 
 export async function getAllWines(): Promise<WineItem[]> {

@@ -34,9 +34,15 @@ export type LocalStoreName = (typeof LOCAL_STORES)[number];
 const SYNC_QUEUE_STORE = "syncQueue";
 const TENANT_SNAPSHOTS_STORE = "tenantSnapshots";
 
+let openLocalDbPromise: Promise<IDBDatabase> | null = null;
+
 function openLocalDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (openLocalDbPromise) {
+    return openLocalDbPromise;
+  }
+  const promise = new Promise<IDBDatabase>((resolve, reject) => {
     if (typeof indexedDB === "undefined") {
+      openLocalDbPromise = null;
       reject(new Error("IndexedDB no disponible en este entorno"));
       return;
     }
@@ -59,10 +65,34 @@ function openLocalDb(): Promise<IDBDatabase> {
         db.createObjectStore(TENANT_SNAPSHOTS_STORE, { keyPath: "key" });
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () =>
+    request.onblocked = () => {
+      openLocalDbPromise = null;
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors
+        }
+        openLocalDbPromise = null;
+      };
+      db.onclose = () => {
+        openLocalDbPromise = null;
+      };
+      db.onerror = () => {
+        openLocalDbPromise = null;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      openLocalDbPromise = null;
       reject(request.error ?? new Error("Error al abrir base local IndexedDB"));
+    };
   });
+  openLocalDbPromise = promise;
+  return promise;
 }
 
 export async function getLocalStoreItems<T extends LocalEntityBase>(

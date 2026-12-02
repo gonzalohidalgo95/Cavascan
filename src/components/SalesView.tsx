@@ -268,6 +268,7 @@ export default function SalesView({
         wineId,
         nextCantidad,
         nextOutOfStock: nextCantidad === 0,
+        delta: qty,
       });
     }
     return res;

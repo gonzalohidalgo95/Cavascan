@@ -2325,6 +2325,7 @@ export default function PosView({
         wineId,
         nextCantidad,
         nextOutOfStock: nextCantidad === 0 ? true : Boolean(targetWine.outOfStock),
+        delta: -soldQty,
       });
     }
 
