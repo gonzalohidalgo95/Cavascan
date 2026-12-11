@@ -36,6 +36,8 @@ import {
   openCashShift,
   recordCashMovement,
 } from "../lib/cashShiftStore";
+import { calculateArcaShiftLiveMetrics } from "../lib/arcaCashShiftStore";
+import type { ArcaInvoiceRecord } from "../types/arca";
 
 interface CashShiftModalProps {
   isOpen: boolean;
@@ -43,6 +45,12 @@ interface CashShiftModalProps {
   tenantUid: string;
   defaultOperatorName: string;
   sales: PosSale[];
+  arcaInvoices?: ArcaInvoiceRecord[];
+  isFiscal?: boolean;
+  scopeSwitcher?: {
+    value: "fiscal" | "non_fiscal";
+    onChange: (next: "fiscal" | "non_fiscal") => void;
+  };
   ticketTemplate: PosTicketTemplate;
   onShiftStateChanged?: () => void;
   activeShift?: CashShift | null;
@@ -76,6 +84,9 @@ export default function CashShiftModal({
   tenantUid,
   defaultOperatorName,
   sales,
+  arcaInvoices = [],
+  isFiscal = false,
+  scopeSwitcher,
   ticketTemplate,
   onShiftStateChanged,
   activeShift: controlledActiveShift,
@@ -162,8 +173,11 @@ export default function CashShiftModal({
   // Live Metrics for active shift
   const liveMetrics = useMemo(() => {
     if (!activeShift) return null;
+    if (isFiscal) {
+      return calculateArcaShiftLiveMetrics(activeShift, arcaInvoices);
+    }
     return calculateShiftLiveMetrics(activeShift, sales);
-  }, [activeShift, sales]);
+  }, [activeShift, arcaInvoices, isFiscal, sales]);
 
   // Effective counted cash in closing screen
   const computedCountedCash = useMemo(() => {
@@ -332,12 +346,14 @@ export default function CashShiftModal({
               <Banknote className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2
                   id="cash-shift-modal-title"
                   className="text-base sm:text-lg font-bold text-[#171412]"
                 >
-                  Control de Caja y Arqueo de Turno
+                  {isFiscal
+                    ? "Caja Fiscal AFIP / ARCA"
+                    : "Control de Caja y Arqueo de Turno"}
                 </h2>
                 <span className="text-[11px] font-medium bg-[#E6DFD5] text-[#57534E] px-2 py-0.5 rounded-full">
                   Opcional
@@ -350,8 +366,36 @@ export default function CashShiftModal({
                 )}
               </div>
               <p className="text-xs text-[#6E655F]">
-                Auditoría de efectivo, cobros del turno, entradas/salidas y cálculo de sobrante/faltante.
+                {isFiscal
+                  ? "Arqueo exclusivo de comprobantes autorizados AFIP (aislado de tickets internos)."
+                  : "Auditoría de efectivo, cobros del turno, entradas/salidas y cálculo de sobrante/faltante."}
               </p>
+              {scopeSwitcher && (
+                <div className="mt-2 inline-flex items-center p-0.5 rounded-xl bg-white border border-[#E6DFD5] gap-1">
+                  <button
+                    type="button"
+                    onClick={() => scopeSwitcher.onChange("non_fiscal")}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                      scopeSwitcher.value === "non_fiscal"
+                        ? "bg-[#7A1C2E] text-white"
+                        : "text-[#6E655F] hover:text-[#171412]"
+                    }`}
+                  >
+                    Caja No Fiscal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => scopeSwitcher.onChange("fiscal")}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                      scopeSwitcher.value === "fiscal"
+                        ? "bg-emerald-700 text-white"
+                        : "text-[#6E655F] hover:text-[#171412]"
+                    }`}
+                  >
+                    Caja Fiscal AFIP
+                  </button>
+                </div>
+              )}
             </div>
           </div>
           <button

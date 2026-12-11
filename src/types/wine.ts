@@ -350,7 +350,7 @@ export function inferBeverageCategory(
   if (/\b(filtro|filtros|boquilla)\b/.test(combined)) return "Filtros";
   if (/\b(papelillo|papelillos|seda|sedas|ocb|raw)\b/.test(combined)) return "Papelillos";
   if (/\b(habano|habanos|puro|puros|cigarro|cigarros)\b/.test(combined)) return "Habanos";
-  if (exact) return exact;
+  if (cleanRaw && cleanRaw !== "Otro" && exact) return exact;
   if (cleanRaw && cleanRaw !== "Otro") return cleanRaw;
   if (/\b(espumante|champagne|champana|brut nature|extra brut|demi sec|prosecco|spumante|spritz|cava|sparkling)\b/.test(combined)) return "Espumante";
   if (/\b(rose|rosado|rosada|rosato)\b/.test(combined)) return "Rosado";
@@ -358,7 +358,7 @@ export function inferBeverageCategory(
   if (/\b(blanco|chardonnay|sauvignon blanc|torrontes|viognier|semillon|pinot grigio|chenin|riesling|gewurztraminer|moscatel|trebbiano|pecorino|blanc de blancs)\b/.test(combined)) return "Blanco";
   if (/\b(tinto|malbec|cabernet|merlot|syrah|pinot noir|bonarda|tempranillo|tannat|petit verdot|sangiovese|montepulciano|carmenere|criolla|corte de tintas)\b/.test(combined)) return "Tinto";
 
-  return /\b(vino|wine|bodega|cosecha|doc|igt|750 ml|375 ml)\b/.test(combined) ? "Tinto" : "Otro";
+  return /\b(vino|wine|bodega|cosecha|doc|igt|750 ml|375 ml)\b/.test(combined) ? "Tinto" : (exact || "Otro");
 }
 
 export type ActiveImagePreference = 'scanned' | 'store';
@@ -574,8 +574,12 @@ export interface WineItem {
   enriched: boolean;
   outOfStock?: boolean;
   codigoBarra?: string;
+  sku?: string;
+  globalId?: string;
+  imagenPath?: string;
   codigoBarraCaja?: string;
   unidadesPorCaja?: number;
+  stockMinimo?: number | null;
   variants?: WineVariant[];
   supplierIds?: string[];
   supplierNames?: string[];
@@ -736,11 +740,13 @@ export interface ScanApiResponse {
 export type AppTab =
   | 'dashboard'
   | 'articles'
+  | 'stocks'
   | 'promotions'
   | 'suppliers'
   | 'customers'
   | 'purchases'
   | 'sales'
+  | 'arca'
   | 'quotes'
   | 'pos'
   | 'orders'
@@ -864,6 +870,7 @@ export interface ExtractedListItem {
   costo?: number | null;
   costoCaja?: number | null;
   precio: number | null;
+  precioMayorista?: number | null;
   precioSugeridoBodega?: number | null;
   codigoBarra?: string;
   codigoProveedor?: string;
@@ -879,6 +886,37 @@ export interface ExtractedListItem {
 export interface ImportListApiResponse {
   totalFound: number;
   items: ExtractedListItem[];
+  truncated?: boolean;
+}
+
+export interface ListImportDiagnostics {
+  sourceKind: 'excel' | 'csv' | 'pdf' | 'image' | null;
+  totalPages: number;
+  pagesProcessed: number;
+  localParsedPages: number;
+  localOcrPages?: number;
+  aiCallsCount: number;
+  aiCacheHits?: number;
+  truncatedResponsesCount: number;
+  rawExtractedCount: number;
+  duplicateInInventoryCount: number;
+  duplicateInBatchCount: number;
+  skippedSheetOrHeaderRows: number;
+  cleanedDiscardedCount?: number;
+  newCount?: number;
+  modifiedCount?: number;
+  unchangedCount?: number;
+  qualityScore?: number;
+  mappingFailed?: boolean;
+  providerMappingKey?: string;
+  importCheckpointId?: string;
+  lastSaveReport: {
+    created: number;
+    updated: number;
+    skippedQuota: number;
+    failed: number;
+    skippedReasons: Array<{ nombre: string; motivo: string }>;
+  } | null;
 }
 
 export type ImportItemStatus =
@@ -889,10 +927,16 @@ export type ImportItemStatus =
   | 'error'
   | 'skipped';
 
+export type ImportRowDiffStatus = 'nuevo' | 'modificado' | 'sin_cambios' | 'descartado';
+
 export interface ListImportItem {
   id: string;
   extracted: ExtractedListItem;
   selected: boolean;
+  diffStatus?: ImportRowDiffStatus;
+  discardReason?: string;
+  huella?: string;
+  needsAiResolution?: boolean;
   isDuplicateInInventory?: boolean;
   isDuplicateInBatch?: boolean;
   duplicateWineId?: string;

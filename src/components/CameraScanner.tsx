@@ -19,6 +19,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   SwitchCamera,
   Trash2,
   Upload,
@@ -77,6 +78,13 @@ interface CameraScannerProps {
   onSelectWine: (wine: WineItem) => void;
   onGoToInventory: () => void;
   onOpenListImport?: () => void;
+  aiQuota?: {
+    usedScans: number;
+    limit: number;
+    remaining: number;
+    isSuperAdmin?: boolean;
+    monthKey?: string;
+  } | null;
 }
 
 function downscaleCanvasToJpeg(
@@ -165,6 +173,7 @@ export default function CameraScanner({
   onSelectWine,
   onGoToInventory,
   onOpenListImport,
+  aiQuota,
 }: CameraScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -203,6 +212,23 @@ export default function CameraScanner({
   const lastCaptureTimeRef = useRef<number>(0);
   const scanPipelineCountRef = useRef(0);
   scanPipelineCountRef.current = jobStats.scanPipelineCount;
+
+  const quotaExhausted = Boolean(
+    aiQuota && !aiQuota.isSuperAdmin && aiQuota.remaining <= 0
+  );
+  const quotaPct =
+    aiQuota && aiQuota.limit > 0
+      ? Math.min(100, Math.round((aiQuota.usedScans / aiQuota.limit) * 100))
+      : 0;
+  const quotaNearLimit = Boolean(
+    aiQuota && !aiQuota.isSuperAdmin && !quotaExhausted && quotaPct >= 85
+  );
+
+  useEffect(() => {
+    if (quotaExhausted && continuousActive) {
+      setContinuousActive(false);
+    }
+  }, [continuousActive, quotaExhausted]);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -402,6 +428,12 @@ export default function CameraScanner({
   };
 
   const handleManualCapture = useCallback(() => {
+    if (quotaExhausted) {
+      setLastFeedback(
+        `Alcanzaste el cupo mensual de ${aiQuota?.limit ?? 0} escaneos IA. Podés usar carga manual, lector de código de barras o importar Excel/CSV.`
+      );
+      return;
+    }
     const video = videoRef.current;
     if (!video || !cameraActive || video.videoWidth === 0) {
       setLastFeedback(
@@ -444,12 +476,14 @@ export default function CameraScanner({
       return next;
     });
   }, [
+    aiQuota?.limit,
     autoEnrich,
     cameraActive,
     captureMode,
     groupDuplicates,
     onClearRateLimitBanner,
     onEnqueueCapture,
+    quotaExhausted,
   ]);
 
   // Desktop keyboard shortcut: Spacebar snaps a photo quickly in photo_batch mode
@@ -470,7 +504,7 @@ export default function CameraScanner({
 
   // Continuous fast auto-scan loop (active only in "continuous" mode)
   useEffect(() => {
-    if (captureMode !== "continuous" || !cameraActive || !continuousActive) {
+    if (captureMode !== "continuous" || !cameraActive || !continuousActive || quotaExhausted) {
       return;
     }
 
@@ -529,11 +563,21 @@ export default function CameraScanner({
     continuousActive,
     groupDuplicates,
     onEnqueueCapture,
+    quotaExhausted,
   ]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
+
+    if (quotaExhausted) {
+      setLastFeedback(
+        `Alcanzaste el cupo mensual de ${aiQuota?.limit ?? 0} escaneos IA. Podés usar carga manual, lector de código de barras o importar Excel/CSV.`
+      );
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      if (nativeCameraInputRef.current) nativeCameraInputRef.current.value = "";
+      return;
+    }
 
     onClearRateLimitBanner();
     let queued = 0;
@@ -658,6 +702,44 @@ export default function CameraScanner({
           </button>
         </div>
       </div>
+
+      {aiQuota && !aiQuota.isSuperAdmin && (
+        <div
+          className={`rounded-xl border px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+            quotaExhausted
+              ? "bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]"
+              : quotaNearLimit
+                ? "bg-[#FFFBEB] border-[#FCD34D] text-[#92400E]"
+                : "bg-white border-[#E6DFD5] text-[#171412]"
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Sparkles className="w-4 h-4 shrink-0" />
+            <span className="leading-snug">
+              {quotaExhausted
+                ? `Cupo mensual de escaneos IA agotado (${aiQuota.usedScans}/${aiQuota.limit}). Podés seguir cargando por código de barras, Carga Manual o importación Excel/CSV.`
+                : `Escaneos IA este mes: ${aiQuota.usedScans} / ${aiQuota.limit} · Quedan ${aiQuota.remaining} disponibles`}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0 sm:w-40">
+            <div className="flex-1 h-2 rounded-full bg-black/10 overflow-hidden">
+              <div
+                className={`h-full transition-all ${
+                  quotaExhausted
+                    ? "bg-[#B91C1C]"
+                    : quotaNearLimit
+                      ? "bg-[#D97706]"
+                      : "bg-[#1E6B43]"
+                }`}
+                style={{ width: `${quotaPct}%` }}
+              />
+            </div>
+            <span className="font-mono font-semibold tabular-nums text-[11px]">
+              {quotaPct}%
+            </span>
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Main Camera Viewfinder */}

@@ -1,3 +1,10 @@
+import { useEffect, useState } from "react";
+import {
+  formatCuitDisplay,
+  getArcaCbteShortName,
+  type ArcaConfig,
+  type ArcaInvoiceRecord,
+} from "../types/arca";
 import type { PosSale, PosTicketTemplate } from "../types/wine";
 import type { CreditNote } from "../types/erp";
 import {
@@ -5,6 +12,11 @@ import {
   getEffectiveQuoteStatus,
   type QuoteRecord,
 } from "../types/quotes";
+import {
+  formatArcaEmitterIvaLabel,
+  formatArcaYyyymmdd,
+  generateArcaQrDataUrl,
+} from "../lib/arcaReceipt";
 import { formatIsoDateAr } from "../lib/quoteExport";
 import { formatARS } from "../lib/storage";
 import { formatTicketNumber } from "../lib/posPrinter";
@@ -13,6 +25,8 @@ interface ThermalReceiptPreviewProps {
   sale?: PosSale;
   creditNote?: CreditNote;
   quote?: QuoteRecord;
+  arcaInvoice?: ArcaInvoiceRecord;
+  arcaConfig?: ArcaConfig | null;
   template: PosTicketTemplate;
   printMode?: boolean;
 }
@@ -21,9 +35,26 @@ export default function ThermalReceiptPreview({
   sale,
   creditNote,
   quote,
+  arcaInvoice,
+  arcaConfig,
   template,
   printMode = false,
 }: ThermalReceiptPreviewProps) {
+  const [qrDataUrl, setQrDataUrl] = useState<string>("");
+
+  useEffect(() => {
+    let active = true;
+    if (!arcaInvoice?.qrUrl) {
+      setQrDataUrl("");
+      return;
+    }
+    void generateArcaQrDataUrl(arcaInvoice.qrUrl).then((url) => {
+      if (active) setQrDataUrl(url);
+    });
+    return () => {
+      active = false;
+    };
+  }, [arcaInvoice?.qrUrl]);
   const is58 = template.paperWidthMm === 58;
   const widthCss = is58 ? "58mm" : "80mm";
   const screenWidthClass = is58 ? "w-[238px]" : "w-[316px]";
@@ -48,6 +79,232 @@ export default function ThermalReceiptPreview({
   const monoFamilyStyle = printMode
     ? { fontFamily: 'ui-monospace, "Consolas", "Liberation Mono", "Courier New", monospace' }
     : undefined;
+
+  if (arcaInvoice) {
+    const emitterTitle =
+      arcaConfig?.razonSocial?.trim() || template.storeTitle.trim() || "Comercio";
+    const emitterCuit = arcaConfig?.cuit
+      ? formatCuitDisplay(arcaConfig.cuit)
+      : template.cuitOrSocial;
+    const emitterAddress =
+      arcaConfig?.domicilioFiscal?.trim() || template.address.trim();
+
+    return (
+      <div
+        style={
+          printMode
+            ? {
+                width: widthCss,
+                margin: 0,
+                padding: "2.5mm 3mm",
+                color: "#000000",
+                backgroundColor: "#ffffff",
+                ...monoFamilyStyle,
+              }
+            : { color: "#000000" }
+        }
+        className={`${
+          printMode
+            ? "bg-white text-black font-mono"
+            : `${screenWidthClass} mx-auto bg-white text-black font-mono px-4 py-5 border border-[#E6DFD5] shadow-sm rounded-sm`
+        } ${fontSizeClass} select-text antialiased-none`}
+      >
+        {/* Official Emitter Header */}
+        <div className="text-center flex flex-col items-center gap-0.5 text-black">
+          <p className={`${titleClass} font-bold tracking-tight text-black`}>
+            {emitterTitle}
+          </p>
+          {arcaConfig?.fantasiaName?.trim() && (
+            <p className="text-[0.92em] font-semibold text-black">
+              {arcaConfig.fantasiaName}
+            </p>
+          )}
+          {emitterCuit && (
+            <p className="text-[0.92em] font-semibold text-black tabular-nums">
+              CUIT: {emitterCuit}
+            </p>
+          )}
+          {arcaConfig?.ingresosBrutos?.trim() && (
+            <p className="text-[0.88em] text-black">
+              IIBB: {arcaConfig.ingresosBrutos}
+            </p>
+          )}
+          {arcaConfig?.inicioActividades?.trim() && (
+            <p className="text-[0.88em] text-black tabular-nums">
+              Inicio Act.: {arcaConfig.inicioActividades}
+            </p>
+          )}
+          <p className="text-[0.9em] font-semibold text-black">
+            {formatArcaEmitterIvaLabel(arcaConfig?.ivaCondition)}
+          </p>
+          {emitterAddress && (
+            <p className="text-[0.88em] text-black">{emitterAddress}</p>
+          )}
+        </div>
+
+        {/* Official Letter Box & Voucher Type */}
+        <div className="my-2.5 py-2 border-y-[1.5px] border-dashed border-black flex flex-col items-center gap-1 text-black">
+          <div className="w-11 h-11 border-2 border-black flex flex-col items-center justify-center leading-none">
+            <span className="text-[20px] font-bold">{arcaInvoice.cbteLetra}</span>
+            <span className="text-[8.5px] font-bold tracking-tight">
+              Cód.{String(arcaInvoice.cbteTipo).padStart(3, "0")}
+            </span>
+          </div>
+          <p className="font-bold uppercase tracking-wide text-[0.98em]">
+            {getArcaCbteShortName(arcaInvoice.cbteTipo)}
+          </p>
+          <p className="font-bold tabular-nums text-[0.95em]">
+            Nro {arcaInvoice.cbteFormatted}
+          </p>
+          <p className="text-[0.88em] tabular-nums">
+            Fecha: {formatArcaYyyymmdd(arcaInvoice.cbteFch)}
+            {arcaInvoice.environment === "homologacion" ? " · HOMOLOGACIÓN" : ""}
+          </p>
+        </div>
+
+        {/* Receiver & RG 5616 Condition */}
+        <div className="pb-2 mb-2 border-b-[1.5px] border-dashed border-black flex flex-col gap-0.5 text-black">
+          <p className="text-[0.95em] font-semibold">
+            Cliente: {arcaInvoice.customerName}
+          </p>
+          <p className="text-[0.9em]">
+            IVA: {arcaInvoice.condicionIvaReceptorLabel}
+          </p>
+          {arcaInvoice.docTipo !== 99 && arcaInvoice.docNro && arcaInvoice.docNro !== "0" && (
+            <p className="text-[0.9em] tabular-nums">
+              {arcaInvoice.docTipo === 80 ? "CUIT" : "DNI"}:{" "}
+              {arcaInvoice.docTipo === 80
+                ? formatCuitDisplay(arcaInvoice.docNro)
+                : arcaInvoice.docNro}
+            </p>
+          )}
+          {arcaInvoice.associatedCbteFormatted && (
+            <p className="text-[0.9em] font-bold tabular-nums">
+              Comp. Asociado: {arcaInvoice.associatedCbteFormatted}
+            </p>
+          )}
+        </div>
+
+        {/* Items */}
+        <div className="flex flex-col gap-2 pb-2 border-b-[1.5px] border-dashed border-black text-black">
+          <div className="flex items-center justify-between text-[0.88em] font-bold uppercase text-black">
+            <span>Detalle</span>
+            <span>Importe</span>
+          </div>
+          {arcaInvoice.items.map((item, idx) => {
+            const fullName = item.variantLabel
+              ? `${item.nombre} (${item.variantLabel})`
+              : item.nombre;
+            return (
+              <div key={`${item.wineId}_${item.variantId}_${idx}`} className="flex flex-col">
+                <span className="font-bold text-black leading-snug">{fullName}</span>
+                <div className="flex items-baseline justify-between gap-2 tabular-nums font-medium text-black">
+                  <span className="pl-2 text-[0.92em]">
+                    {item.qty} x {formatARS(item.unitPrice)}
+                    {arcaInvoice.cbteLetra === "A" ? ` (${item.vatRate}%)` : ""}
+                  </span>
+                  <span className="font-bold">{formatARS(item.lineTotal)}</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Tax Breakdown & Total */}
+        <div className="py-2 flex flex-col gap-1 tabular-nums text-black">
+          {arcaInvoice.cbteLetra === "A" && (
+            <>
+              <div className="flex items-center justify-between text-[0.92em]">
+                <span>Neto Gravado</span>
+                <span className="font-semibold">{formatARS(arcaInvoice.neto)}</span>
+              </div>
+              {(arcaInvoice.iva21Amount || 0) > 0 && (
+                <div className="flex items-center justify-between text-[0.9em]">
+                  <span>IVA 21%</span>
+                  <span className="font-semibold">{formatARS(arcaInvoice.iva21Amount || 0)}</span>
+                </div>
+              )}
+              {(arcaInvoice.iva105Amount || 0) > 0 && (
+                <div className="flex items-center justify-between text-[0.9em]">
+                  <span>IVA 10.5%</span>
+                  <span className="font-semibold">{formatARS(arcaInvoice.iva105Amount || 0)}</span>
+                </div>
+              )}
+              {(arcaInvoice.iva27Amount || 0) > 0 && (
+                <div className="flex items-center justify-between text-[0.9em]">
+                  <span>IVA 27%</span>
+                  <span className="font-semibold">{formatARS(arcaInvoice.iva27Amount || 0)}</span>
+                </div>
+              )}
+              {(arcaInvoice.exemptAmount || 0) > 0 && (
+                <div className="flex items-center justify-between text-[0.9em]">
+                  <span>Op. Exentas</span>
+                  <span className="font-semibold">{formatARS(arcaInvoice.exemptAmount || 0)}</span>
+                </div>
+              )}
+            </>
+          )}
+          {arcaInvoice.adjustmentAmount !== 0 && arcaInvoice.cbteLetra !== "A" && (
+            <>
+              <div className="flex items-center justify-between text-[0.92em]">
+                <span>Subtotal</span>
+                <span className="font-semibold">{formatARS(arcaInvoice.subtotal)}</span>
+              </div>
+              <div className="flex items-center justify-between text-[0.92em]">
+                <span>
+                  {arcaInvoice.adjustmentLabel.trim() ||
+                    (arcaInvoice.adjustmentAmount < 0 ? "Descuento" : "Recargo")}
+                </span>
+                <span className="font-semibold">
+                  {arcaInvoice.adjustmentAmount > 0 ? "+" : "-"}
+                  {formatARS(Math.abs(arcaInvoice.adjustmentAmount))}
+                </span>
+              </div>
+            </>
+          )}
+          <div className="flex items-baseline justify-between text-[1.26em] font-bold pt-0.5 text-black">
+            <span>TOTAL</span>
+            <span>{formatARS(arcaInvoice.total)}</span>
+          </div>
+        </div>
+
+        {/* Payments */}
+        {template.showPaymentBreakdown && arcaInvoice.payments.length > 0 && (
+          <div className="pt-2 pb-2 border-t-[1.5px] border-dashed border-black flex flex-col gap-0.5 tabular-nums text-[0.9em] text-black">
+            {arcaInvoice.payments.map((p, idx) => (
+              <div key={idx} className="flex items-center justify-between gap-2">
+                <span>
+                  {p.method}
+                  {p.reference ? ` (${p.reference})` : ""}
+                </span>
+                <span className="font-semibold">{formatARS(p.amount)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* CAE & Official ARCA QR */}
+        <div className="pt-2 border-t-[1.5px] border-dashed border-black text-center flex flex-col items-center gap-1 text-black">
+          <p className="font-bold text-[0.95em] tabular-nums">
+            CAE: {arcaInvoice.cae}
+          </p>
+          <p className="text-[0.88em] tabular-nums">
+            Vto. CAE: {formatArcaYyyymmdd(arcaInvoice.caeFchVto)}
+          </p>
+          {qrDataUrl && (
+            <img
+              src={qrDataUrl}
+              alt="QR ARCA"
+              className="w-32 h-32 mx-auto my-1.5 object-contain"
+            />
+          )}
+          <p className="text-[0.84em] font-bold uppercase tracking-wide">
+            Comprobante Autorizado ARCA
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   if (quote) {
     const effectiveStatus = getEffectiveQuoteStatus(quote);

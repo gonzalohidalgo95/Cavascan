@@ -109,7 +109,8 @@
           "type": "number"
         },
         "cantidad": {
-          "type": "integer"
+          "type": "integer",
+          "description": "Stock actual en unidades (-100000 a 100000 tras ventas en Caja POS sin stock)"
         },
         "fuentePrecio": {
           "type": "string",
@@ -240,11 +241,15 @@
         "cosecha",
         "region",
         "volumen",
+        "precio",
+        "precioEtiqueta",
         "cantidad",
         "fuentePrecio",
         "productoUrl",
         "notas",
         "scannedImageDataUrl",
+        "storeImageDataUrl",
+        "storeImageUrl",
         "activeImage",
         "scannedAt",
         "enriched",
@@ -1227,7 +1232,21 @@
         "subtotal": { "type": "number" },
         "total": { "type": "number" },
         "totalUnits": { "type": "integer" },
-        "status": { "type": "string", "enum": ["Pendiente", "Confirmado", "Completado", "Cancelado"] },
+        "status": {
+          "type": "string",
+          "enum": [
+            "Pendiente",
+            "Confirmado",
+            "recibido",
+            "preparado",
+            "facturado",
+            "cobrado",
+            "entregado",
+            "finalizado",
+            "Completado",
+            "Cancelado"
+          ]
+        },
         "stockDeducted": { "type": "boolean" },
         "posSaleId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -1259,17 +1278,34 @@
             "publicCatalog": { "type": "boolean" },
             "webOrders": { "type": "boolean" },
             "advancedReports": { "type": "boolean" },
-            "quotes": { "type": "boolean" }
+            "inventory": { "type": "boolean" },
+            "suppliers": { "type": "boolean" },
+            "customers": { "type": "boolean" },
+            "purchases": { "type": "boolean" },
+            "employees": { "type": "boolean" },
+            "quotes": { "type": "boolean" },
+            "arcaFiscal": { "type": "boolean" },
+            "auditTrail": { "type": "boolean" }
           },
-          "required": ["posSales", "publicCatalog", "webOrders", "advancedReports"]
+          "required": [
+            "posSales", "publicCatalog", "webOrders", "advancedReports",
+            "inventory", "suppliers", "customers", "purchases", "employees"
+          ]
+        },
+        "granularPermissions": {
+          "type": "object",
+          "description": "Optional per-module granular action permissions"
         },
         "limite_productos": { "type": "integer" },
         "limite_ventas_mes": { "type": "integer" },
         "limite_empleados": { "type": "integer" },
+        "limite_escaneos_mes": { "type": "integer" },
         "disablePdfArticleImport": { "type": "boolean" },
         "disablePhotoPurchaseImport": { "type": "boolean" },
         "disableGlobalCatalog": { "type": "boolean" },
-        "notes": { "type": "string", "maxLength": 500 },
+        "disableAuditPanel": { "type": "boolean" },
+        "lockAuditPanel": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 1000 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -1292,6 +1328,10 @@
         "ownerStoreName": { "type": "string", "maxLength": 120 },
         "role": { "type": "string", "enum": ["employee"] },
         "active": { "type": "boolean" },
+        "granularPermissions": {
+          "type": "object",
+          "description": "Optional per-module granular action permissions for employee"
+        },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -1307,12 +1347,14 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "planId": { "type": "string", "enum": ["inicial", "comercio", "full"] },
-        "planName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "planName": { "type": "string", "minLength": 1, "maxLength": 80 },
         "monthlyPriceArs": { "type": "number" },
         "storeName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "contactEmail": { "type": "string", "format": "email", "maxLength": 200 },
-        "whatsapp": { "type": "string", "maxLength": 35 },
+        "whatsapp": { "type": "string", "minLength": 6, "maxLength": 30, "pattern": "^[+0-9\\s()\\-]+$" },
         "paymentGateway": { "type": "string", "enum": ["mercadopago", "stripe", "transferencia"] },
+        "transferReference": { "type": "string", "maxLength": 120 },
+        "transferSenderName": { "type": "string", "maxLength": 120 },
         "applicantUid": { "type": "string", "maxLength": 128 },
         "status": { "type": "string", "enum": ["pending", "contacted", "activated", "rejected"] },
         "notes": { "type": "string", "maxLength": 500 },
@@ -1458,30 +1500,86 @@
     },
     "AuditLog": {
       "title": "AuditLog",
-      "description": "Immutable append-only audit log recording critical tenant inventory, pricing, POS, web order, employee, and backup restore events",
+      "description": "Immutable append-only audit log recording critical tenant inventory, pricing, POS, purchases, supplier payments, web orders, devices, employees, ARCA, and backup events",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "actorUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "actorEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "actorName": { "type": "string", "maxLength": 120 },
         "actorRole": { "type": "string", "enum": ["owner", "employee", "superadmin"] },
         "action": {
           "type": "string",
           "enum": [
-            "wine_update", "wine_batch_price_update", "wine_delete", "wine_clear_all",
-            "pos_sale_void", "pos_sale_delete", "web_order_confirm", "web_order_cancel",
-            "employee_add", "employee_toggle", "employee_remove", "backup_restore", "import_commit"
+            "wine_create", "wine_update", "wine_batch_price_update", "wine_batch_stock_update", "wine_delete", "wine_clear_all",
+            "pos_sale_create", "pos_sale_update", "pos_sale_void", "pos_sale_delete",
+            "purchase_create", "purchase_update", "purchase_delete",
+            "supplier_payment_create", "supplier_payment_check_update", "supplier_payment_delete",
+            "customer_create", "customer_update", "customer_delete",
+            "web_order_confirm", "web_order_cancel",
+            "employee_add", "employee_toggle", "employee_remove",
+            "device_register", "device_rename", "device_revoke", "device_restore",
+            "backup_restore", "import_commit",
+            "arca_config_update", "arca_invoice_emit", "arca_credit_note_emit",
+            "audit_governance_update"
           ]
+        },
+        "module": {
+          "type": "string",
+          "enum": ["ventas", "compras", "pagos", "inventario", "clientes", "empleados", "dispositivos", "arca", "sistema"]
+        },
+        "operation": {
+          "type": "string",
+          "enum": ["CREATE", "UPDATE", "DELETE"]
         },
         "targetType": { "type": "string", "minLength": 1, "maxLength": 60 },
         "targetId": { "type": "string", "maxLength": 128 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "deviceName": { "type": "string", "maxLength": 120 },
+        "ipAddress": { "type": "string", "maxLength": 64 },
+        "userAgent": { "type": "string", "maxLength": 300 },
+        "localTimestamp": { "type": "string", "maxLength": 48 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "oldValues": { "type": ["object", "null"] },
+        "newValues": { "type": ["object", "null"] },
+        "readablePhrase": { "type": "string", "maxLength": 500 },
         "summary": { "type": "string", "minLength": 1, "maxLength": 400 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "id", "ownerId", "actorUid", "actorEmail", "actorRole",
         "action", "targetType", "targetId", "summary", "createdAt"
+      ]
+    },
+    "TenantDevice": {
+      "title": "TenantDevice",
+      "description": "Authorized browser/terminal device registry per tenant with custom naming and revocation status",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deviceUuid": { "type": "string", "minLength": 8, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "isCustomNamed": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "userAgent": { "type": "string", "maxLength": 400 },
+        "os": { "type": "string", "maxLength": 64 },
+        "browser": { "type": "string", "maxLength": 64 },
+        "lastIp": { "type": "string", "maxLength": 64 },
+        "lastActorUid": { "type": "string", "maxLength": 128 },
+        "lastActorEmail": { "type": "string", "maxLength": 200 },
+        "lastSeenAt": { "type": "string", "format": "date-time" },
+        "revokedAt": { "type": ["string", "null"] },
+        "revokedByUid": { "type": ["string", "null"] },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "ownerId", "deviceUuid", "name", "isCustomNamed", "status",
+        "userAgent", "os", "browser", "lastIp", "lastActorUid", "lastActorEmail",
+        "lastSeenAt", "createdAt", "updatedAt"
       ]
     },
     "QuoteRecord": {
@@ -1615,15 +1713,418 @@
     },
     "SaasGlobalConfig": {
       "title": "SaasGlobalConfig",
-      "description": "Global SaaS platform feature flags controlled exclusively by the Super-Admin",
+      "description": "Global SaaS platform feature flags and bank transfer payment instructions controlled exclusively by the Super-Admin",
       "type": "object",
       "properties": {
         "disablePdfArticleImportGlobal": { "type": "boolean" },
         "disablePhotoPurchaseImportGlobal": { "type": "boolean" },
         "disableGlobalCatalogGlobal": { "type": "boolean" },
+        "disableAuditPanelGlobal": { "type": "boolean" },
+        "lockAuditPanelGlobal": { "type": "boolean" },
+        "bankTransferHolder": { "type": "string", "maxLength": 120 },
+        "bankTransferCuit": { "type": "string", "maxLength": 32 },
+        "bankTransferBank": { "type": "string", "maxLength": 120 },
+        "bankTransferCbu": { "type": "string", "maxLength": 40 },
+        "bankTransferAlias": { "type": "string", "maxLength": 80 },
+        "bankTransferWhatsapp": { "type": "string", "maxLength": 40 },
+        "bankTransferInstructions": { "type": "string", "maxLength": 500 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["disablePdfArticleImportGlobal", "disablePhotoPurchaseImportGlobal", "updatedAt"]
+    },
+    "TenantAiUsage": {
+      "title": "TenantAiUsage",
+      "description": "Monthly AI scan quota usage counter per tenant (ownerUid + YYYYMM)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "monthKey": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}-[0-9]{2}$" },
+        "usedScans": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+        "labelScans": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+        "listPagesScanned": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+        "invoicePagesScanned": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+        "lastScanAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "ownerId", "monthKey", "usedScans", "labelScans",
+        "listPagesScanned", "invoicePagesScanned", "lastScanAt", "createdAt", "updatedAt"
+      ]
+    },
+    "ArcaConfig": {
+      "title": "ArcaConfig",
+      "description": "Tenant AFIP/ARCA electronic invoicing public fiscal configuration and certificate metadata (no private keys or API secrets)",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "cuit": { "type": "string", "maxLength": 16 },
+        "razonSocial": { "type": "string", "maxLength": 150 },
+        "fantasiaName": { "type": "string", "maxLength": 150 },
+        "ivaCondition": { "type": "string", "enum": ["monotributo", "responsable_inscripto", "exento"] },
+        "pointOfSale": { "type": "integer", "minimum": 1, "maximum": 99999 },
+        "domicilioFiscal": { "type": "string", "maxLength": 220 },
+        "ingresosBrutos": { "type": "string", "maxLength": 60 },
+        "inicioActividades": { "type": "string", "maxLength": 32 },
+        "defaultVatRate": { "type": "number" },
+        "concepto": { "type": "integer", "enum": [1, 2, 3] },
+        "environment": { "type": "string", "enum": ["homologacion", "produccion"] },
+        "connectionMode": { "type": "string", "enum": ["direct_cert", "api_provider"] },
+        "apiProviderId": { "type": "string", "enum": ["afipsdk", "tusfacturas", "custom_rest"] },
+        "apiProviderEndpoint": { "type": "string", "maxLength": 300 },
+        "hasPrivateKey": { "type": "boolean" },
+        "hasCertificate": { "type": "boolean" },
+        "hasApiToken": { "type": "boolean" },
+        "certSubject": { "type": "string", "maxLength": 250 },
+        "certSerial": { "type": "string", "maxLength": 128 },
+        "certValidTo": { "type": "string", "maxLength": 64 },
+        "lastTestOkAt": { "type": "string", "maxLength": 64 },
+        "lastTestMessage": { "type": "string", "maxLength": 300 },
+        "anonFinalConsumerLimit": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "cuit", "razonSocial", "ivaCondition", "pointOfSale",
+        "domicilioFiscal", "ingresosBrutos", "inicioActividades", "defaultVatRate",
+        "concepto", "environment", "connectionMode", "createdAt", "updatedAt"
+      ]
+    },
+    "ArcaSecret": {
+      "title": "ArcaSecret",
+      "description": "Server-encrypted AES-256-GCM credential vault storing encrypted ARCA private key / API token envelopes and public certificate PEM",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "environment": { "type": "string", "enum": ["homologacion", "produccion"] },
+        "encryptedKey": {
+          "type": "object",
+          "properties": {
+            "kver": { "type": "string", "maxLength": 32 },
+            "iv": { "type": "string", "maxLength": 64 },
+            "tag": { "type": "string", "maxLength": 64 },
+            "ciphertext": { "type": "string", "maxLength": 24000 }
+          }
+        },
+        "encryptedApiToken": {
+          "type": "object",
+          "properties": {
+            "kver": { "type": "string", "maxLength": 32 },
+            "iv": { "type": "string", "maxLength": 64 },
+            "tag": { "type": "string", "maxLength": 64 },
+            "ciphertext": { "type": "string", "maxLength": 12000 }
+          }
+        },
+        "certificatePem": { "type": "string", "maxLength": 20000 },
+        "certSubject": { "type": "string", "maxLength": 250 },
+        "certSerial": { "type": "string", "maxLength": 128 },
+        "certValidTo": { "type": "string", "maxLength": 64 },
+        "apiProviderId": { "type": "string", "enum": ["afipsdk", "tusfacturas", "custom_rest"] },
+        "apiProviderEndpoint": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "environment", "createdAt", "updatedAt"]
+    },
+    "ArcaInvoice": {
+      "title": "ArcaInvoice",
+      "description": "Independent AFIP/ARCA electronic fiscal invoice or credit note ledger record (Factura A/B/C and Nota de Crédito A/B/C)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "pointOfSale": { "type": "integer", "minimum": 1, "maximum": 99999 },
+        "cbteTipo": { "type": "integer", "enum": [1, 3, 6, 8, 11, 13] },
+        "cbteLetra": { "type": "string", "enum": ["A", "B", "C"] },
+        "isCreditNote": { "type": "boolean" },
+        "cbteNumero": { "type": "integer", "minimum": 1, "maximum": 99999999 },
+        "cbteFormatted": { "type": "string", "maxLength": 32 },
+        "cbteFch": { "type": "string", "maxLength": 16 },
+        "cae": { "type": "string", "maxLength": 32 },
+        "caeFchVto": { "type": "string", "maxLength": 16 },
+        "qrUrl": { "type": "string", "maxLength": 1500 },
+        "qrPayloadBase64": { "type": "string", "maxLength": 1200 },
+        "environment": { "type": "string", "enum": ["homologacion", "produccion"] },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 150 },
+        "docTipo": { "type": "integer", "enum": [80, 96, 99] },
+        "docNro": { "type": "string", "maxLength": 32 },
+        "condicionIvaReceptorId": { "type": "integer", "enum": [1, 4, 5, 6] },
+        "condicionIvaReceptorLabel": { "type": "string", "maxLength": 80 },
+        "subtotal": { "type": "number" },
+        "adjustmentAmount": { "type": "number" },
+        "adjustmentLabel": { "type": "string", "maxLength": 80 },
+        "neto": { "type": "number" },
+        "ivaAmount": { "type": "number" },
+        "iva21Amount": { "type": "number" },
+        "iva105Amount": { "type": "number" },
+        "iva27Amount": { "type": "number" },
+        "exemptAmount": { "type": "number" },
+        "total": { "type": "number" },
+        "items": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "properties": {
+              "wineId": { "type": "string", "maxLength": 128 },
+              "variantId": { "type": "string", "maxLength": 128 },
+              "nombre": { "type": "string", "minLength": 1, "maxLength": 200 },
+              "variantLabel": { "type": "string", "maxLength": 120 },
+              "codigoBarra": { "type": "string", "maxLength": 64 },
+              "qty": { "type": "integer" },
+              "unitPrice": { "type": "number" },
+              "discountType": { "type": "string", "enum": ["percent", "amount"] },
+              "discountValue": { "type": "number" },
+              "discountAmount": { "type": "number" },
+              "lineTotal": { "type": "number" },
+              "vatRate": { "type": "number" },
+              "netAmount": { "type": "number" },
+              "vatAmount": { "type": "number" },
+              "promoId": { "type": "string", "maxLength": 128 },
+              "promoName": { "type": "string", "maxLength": 150 },
+              "promoType": { "type": "string", "enum": ["combo", "product_qty", "winery_qty", "category_qty"] },
+              "comboComponents": { "type": "array", "maxItems": 30 }
+            },
+            "required": [
+              "wineId", "variantId", "nombre", "variantLabel", "codigoBarra",
+              "qty", "unitPrice", "lineTotal", "vatRate", "netAmount", "vatAmount"
+            ]
+          }
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["Efectivo", "Transferencia", "QR", "QR Mercado Pago", "QR Cuenta DNI", "QR MODO", "QR Otros", "Posnet Debito", "Posnet Credito", "Cuenta Corriente", "Mixto"]
+        },
+        "priceTier": { "type": "string", "enum": ["retail", "wholesale"] },
+        "payments": { "type": "array", "maxItems": 6 },
+        "cashTendered": { "type": "number" },
+        "changeDue": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 300 },
+        "stockUpdated": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["authorized", "credited"] },
+        "associatedInvoiceId": { "type": "string", "maxLength": 128 },
+        "associatedCbteTipo": { "type": "integer", "enum": [1, 3, 6, 8, 11, 13] },
+        "associatedCbteFormatted": { "type": "string", "maxLength": 32 },
+        "creditNoteId": { "type": "string", "maxLength": 128 },
+        "creditNoteNumber": { "type": "string", "maxLength": 32 },
+        "issuedByUid": { "type": "string", "maxLength": 128 },
+        "issuedByName": { "type": "string", "maxLength": 120 },
+        "issuedByRole": { "type": "string", "enum": ["owner", "employee", "superadmin"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "ownerId", "idempotencyKey", "pointOfSale", "cbteTipo", "cbteLetra",
+        "isCreditNote", "cbteNumero", "cbteFormatted", "cbteFch", "cae", "caeFchVto",
+        "qrUrl", "qrPayloadBase64", "environment", "customerName", "docTipo", "docNro",
+        "condicionIvaReceptorId", "condicionIvaReceptorLabel", "subtotal", "adjustmentAmount",
+        "adjustmentLabel", "neto", "ivaAmount", "total", "items", "paymentMethod",
+        "payments", "cashTendered", "changeDue", "notes", "stockUpdated", "status",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "ArcaCashShift": {
+      "title": "ArcaCashShift",
+      "description": "Independent fiscal cash register shift & arqueo linked exclusively to AFIP/ARCA electronic invoices",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shiftName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "operatorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "openedAt": { "type": "string", "maxLength": 64 },
+        "closedAt": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "openingCash": { "type": "number" },
+        "movements": { "type": "array", "maxItems": 200 },
+        "summary": { "type": "object" },
+        "expectedCash": { "type": "number" },
+        "countedCash": { "type": "number" },
+        "difference": { "type": "number" },
+        "denominationBreakdown": { "type": "object" },
+        "openingNotes": { "type": "string", "maxLength": 500 },
+        "closingNotes": { "type": "string", "maxLength": 500 },
+        "openedByUid": { "type": "string", "maxLength": 128 },
+        "closedByUid": { "type": "string", "maxLength": 128 },
+        "closedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "ownerId", "shiftName", "operatorName", "openedAt", "closedAt",
+        "status", "openingCash", "movements", "summary", "expectedCash",
+        "countedCash", "difference", "createdAt", "updatedAt"
+      ]
+    },
+    "CatalogoGlobalItem": {
+      "title": "CatalogoGlobalItem",
+      "description": "Shared descriptive-only master catalog item (never prices, costs, margins, stock, or harvest year)",
+      "type": "object",
+      "properties": {
+        "articleId": { "type": "string", "maxLength": 128 },
+        "nombre": { "type": "string", "maxLength": 200 },
+        "nombreNorm": { "type": "string", "maxLength": 220 },
+        "marca": { "type": "string", "maxLength": 150 },
+        "categoria": { "type": "string", "maxLength": 40 },
+        "varietal": { "type": "string", "maxLength": 120 },
+        "volumen": { "type": "string", "maxLength": 40 },
+        "region": { "type": "string", "maxLength": 150 },
+        "eanUnidad": { "type": "string", "maxLength": 13 },
+        "eanCaja": { "type": "string", "maxLength": 14 },
+        "unidadesPorCaja": { "type": "integer" },
+        "imagenPath": { "type": "string", "maxLength": 500 },
+        "estado": { "type": "string", "enum": ["aprobado"] },
+        "confirmaciones": { "type": "integer" },
+        "huella": { "type": "string", "maxLength": 64 },
+        "creadoEn": { "type": "string", "format": "date-time" },
+        "actualizadoEn": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "articleId", "nombre", "nombreNorm", "marca", "categoria", "varietal",
+        "volumen", "region", "eanUnidad", "eanCaja", "unidadesPorCaja",
+        "imagenPath", "estado", "confirmaciones", "huella", "creadoEn", "actualizadoEn"
+      ]
+    },
+    "PropuestaGlobalItem": {
+      "title": "PropuestaGlobalItem",
+      "description": "Tenant-submitted descriptive article proposal pending moderation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "articleId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "comercioId": { "type": "string", "maxLength": 128 },
+        "estado": { "type": "string", "enum": ["pendiente", "aprobada", "rechazada"] },
+        "nombre": { "type": "string", "maxLength": 200 },
+        "nombreNorm": { "type": "string", "maxLength": 220 },
+        "marca": { "type": "string", "maxLength": 150 },
+        "categoria": { "type": "string", "maxLength": 40 },
+        "varietal": { "type": "string", "maxLength": 120 },
+        "volumen": { "type": "string", "maxLength": 40 },
+        "region": { "type": "string", "maxLength": 150 },
+        "eanUnidad": { "type": "string", "maxLength": 13 },
+        "eanCaja": { "type": "string", "maxLength": 14 },
+        "unidadesPorCaja": { "type": "integer" },
+        "imagenPath": { "type": "string", "maxLength": 500 },
+        "huella": { "type": "string", "maxLength": 64 },
+        "creadoEn": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "articleId", "uid", "comercioId", "estado", "nombre", "nombreNorm",
+        "marca", "categoria", "varietal", "volumen", "region", "eanUnidad",
+        "eanCaja", "unidadesPorCaja", "imagenPath", "huella", "creadoEn"
+      ]
+    },
+    "ReporteGlobalItem": {
+      "title": "ReporteGlobalItem",
+      "description": "User error report on a shared global catalog article",
+      "type": "object",
+      "properties": {
+        "articleId": { "type": "string", "maxLength": 128 },
+        "motivo": { "type": "string", "maxLength": 500 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "resuelto": { "type": "boolean" },
+        "creadoEn": { "type": "string", "format": "date-time" }
+      },
+      "required": ["articleId", "motivo", "uid", "creadoEn"]
+    },
+    "ComercioConfig": {
+      "title": "ComercioConfig",
+      "description": "Multi-tenant store root configuration and quota caps",
+      "type": "object",
+      "properties": {
+        "comercioId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "compartirEnGlobal": { "type": "boolean" },
+        "nombreComercio": { "type": "string", "maxLength": 120 },
+        "planId": { "type": "string", "enum": ["trial", "inicial", "comercio", "full"] },
+        "estado": { "type": "string", "enum": ["pending", "active", "suspended"] },
+        "maxArticulosImportacion": { "type": "integer" },
+        "maxEscriturasDia": { "type": "integer" },
+        "maxIaMes": { "type": "integer" },
+        "creadoEn": { "type": "string", "format": "date-time" },
+        "actualizadoEn": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "comercioId", "ownerUid", "compartirEnGlobal", "nombreComercio",
+        "planId", "estado", "maxArticulosImportacion", "maxEscriturasDia",
+        "maxIaMes", "creadoEn", "actualizadoEn"
+      ]
+    },
+    "ComercioMiembro": {
+      "title": "ComercioMiembro",
+      "description": "Member role inside a comercio",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "rol": { "type": "string", "enum": ["dueno", "admin", "empleado"] },
+        "activo": { "type": "boolean" },
+        "creadoEn": { "type": "string", "format": "date-time" },
+        "actualizadoEn": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "rol", "activo", "creadoEn", "actualizadoEn"]
+    },
+    "ComercioArticulo": {
+      "title": "ComercioArticulo",
+      "description": "Tenant-private article record with pricing, stock, SKU, and cosecha",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "globalId": { "type": "string", "maxLength": 128 },
+        "nombre": { "type": "string", "maxLength": 200 },
+        "marca": { "type": "string", "maxLength": 150 },
+        "categoria": { "type": "string", "maxLength": 40 },
+        "varietal": { "type": "string", "maxLength": 120 },
+        "volumen": { "type": "string", "maxLength": 40 },
+        "cosecha": { "type": "string", "maxLength": 32 },
+        "region": { "type": "string", "maxLength": 150 },
+        "sku": { "type": "string", "maxLength": 64 },
+        "eanUnidad": { "type": "string", "maxLength": 13 },
+        "eanCaja": { "type": "string", "maxLength": 14 },
+        "unidadesPorCaja": { "type": "integer" },
+        "costo": { "type": "number" },
+        "margenMinorista": { "type": "number" },
+        "margenMayorista": { "type": "number" },
+        "precioMinorista": { "type": "number" },
+        "precioMayorista": { "type": "number" },
+        "precioEtiqueta": { "type": "number" },
+        "precioSugeridoBodega": { "type": "number" },
+        "stock": { "type": "integer" },
+        "proveedorId": { "type": "string", "maxLength": 128 },
+        "notas": { "type": "string", "maxLength": 1000 },
+        "imagenPath": { "type": "string", "maxLength": 500 },
+        "activo": { "type": "boolean" },
+        "huella": { "type": "string", "maxLength": 64 },
+        "creadoEn": { "type": "string", "format": "date-time" },
+        "actualizadoEn": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "globalId", "nombre", "categoria", "volumen", "stock", "activo", "creadoEn", "actualizadoEn"]
+    },
+    "ComercioImportacion": {
+      "title": "ComercioImportacion",
+      "description": "Resumable batch import checkpoint inside a comercio",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "archivo": { "type": "string", "maxLength": 200 },
+        "estado": { "type": "string", "enum": ["en_progreso", "pausada_cuota", "completada", "error"] },
+        "total": { "type": "integer" },
+        "procesados": { "type": "integer" },
+        "creados": { "type": "integer" },
+        "modificados": { "type": "integer" },
+        "sinCambios": { "type": "integer" },
+        "descartados": { "type": "integer" },
+        "errores": { "type": "integer" },
+        "ultimoLote": { "type": "integer" },
+        "creadoEn": { "type": "string", "format": "date-time" },
+        "actualizadoEn": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "archivo", "estado", "total", "procesados", "errores", "ultimoLote", "creadoEn", "actualizadoEn"]
     }
   },
   "firestore": {
@@ -1793,7 +2294,71 @@
       "schema": {
         "$ref": "#/entities/SaasGlobalConfig"
       },
-      "description": "Global platform configuration flags readable by signed-in users and writable strictly by Super-Admin"
+      "description": "Global platform configuration flags and bank transfer details readable publicly on get(global) and writable strictly by Super-Admin"
+    },
+    "/tenantAiUsage/{usageId}": {
+      "schema": {
+        "$ref": "#/entities/TenantAiUsage"
+      },
+      "description": "Monthly AI scan usage counters per tenant owner (YYYYMM), monotonic increments for active tenant members and full management by Super-Admin"
+    },
+    "/arcaConfigs/{ownerUid}": {
+      "schema": {
+        "$ref": "#/entities/ArcaConfig"
+      },
+      "description": "AFIP/ARCA electronic invoicing fiscal configuration per tenant (no private keys or API secrets)"
+    },
+    "/arcaSecrets/{ownerUid}": {
+      "schema": {
+        "$ref": "#/entities/ArcaSecret"
+      },
+      "description": "Server-encrypted AES-256-GCM credential vault for ARCA private keys and API provider tokens"
+    },
+    "/arcaInvoices/{invoiceId}": {
+      "schema": {
+        "$ref": "#/entities/ArcaInvoice"
+      },
+      "description": "Independent AFIP/ARCA authorized invoices and credit notes isolated from non-fiscal POS sales"
+    },
+    "/arcaCashShifts/{shiftId}": {
+      "schema": {
+        "$ref": "#/entities/ArcaCashShift"
+      },
+      "description": "Independent fiscal cash register shifts and arqueos tied strictly to ARCA receipts"
+    },
+    "/tenantDevices/{deviceDocId}": {
+      "schema": {
+        "$ref": "#/entities/TenantDevice"
+      },
+      "description": "Authorized tenant devices/terminals with custom names, IP metadata, and revocation status"
+    },
+    "/catalogo_global/{articleId}": {
+      "schema": { "$ref": "#/entities/CatalogoGlobalItem" },
+      "description": "Shared descriptive-only master catalog readable by authenticated non-anonymous users and writable only by Super-Admin"
+    },
+    "/propuestas/{propuestaId}": {
+      "schema": { "$ref": "#/entities/PropuestaGlobalItem" },
+      "description": "Moderation queue for new descriptive items proposed by verified tenants"
+    },
+    "/reportes/{reporteId}": {
+      "schema": { "$ref": "#/entities/ReporteGlobalItem" },
+      "description": "Data quality reports on shared global catalog articles"
+    },
+    "/comercios/{comercioId}": {
+      "schema": { "$ref": "#/entities/ComercioConfig" },
+      "description": "Tenant root configuration including compartirEnGlobal toggle and quota limits"
+    },
+    "/comercios/{comercioId}/miembros/{memberUid}": {
+      "schema": { "$ref": "#/entities/ComercioMiembro" },
+      "description": "Comercio members with role dueno | admin | empleado"
+    },
+    "/comercios/{comercioId}/articulos/{articuloId}": {
+      "schema": { "$ref": "#/entities/ComercioArticulo" },
+      "description": "Private tenant articles isolated strictly to comercio members"
+    },
+    "/comercios/{comercioId}/importaciones/{importId}": {
+      "schema": { "$ref": "#/entities/ComercioImportacion" },
+      "description": "Resumable bulk import checkpoints isolated strictly to comercio members"
     }
   }
 }

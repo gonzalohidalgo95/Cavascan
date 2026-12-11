@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   Clock,
   ExternalLink,
+  Flag,
   Globe,
   History,
   Image as ImageIcon,
@@ -50,10 +51,16 @@ import { generateInternalSku, normalizeBarcode } from "../lib/barcodeUtils";
 import { fetchProxiedImageAsDataUrl, formatARS } from "../lib/storage";
 import { fetchEnrichWithCache } from "../lib/enrichCache";
 import { authFetch } from "../lib/authFetch";
+import { auth, formatFirestoreUserError, isVerifiedNonAnonymousUser } from "../lib/firebase";
 import {
-  findBestGlobalMatchForWine,
-  type GlobalCatalogProduct,
-} from "../lib/globalCatalog";
+  classifyEanOrSku,
+  normalizeVolumenCanonico,
+} from "../lib/catalogIdentity";
+import type { CatalogoGlobalDoc } from "../types/globalCatalog";
+import {
+  autocompleteFromGlobalCatalog,
+  reportGlobalCatalogArticle,
+} from "../lib/globalCatalogV2";
 import ArticlePricingEditor, {
   type ArticlePricingValues,
 } from "./ArticlePricingEditor";
@@ -243,14 +250,16 @@ export default function WineDetailModal({
   const [form, setForm] = useState<WineItem>({ ...wine });
   const [checkingGlobal, setCheckingGlobal] = useState(false);
   const [globalSyncMatch, setGlobalSyncMatch] =
-    useState<GlobalCatalogProduct | null>(null);
+    useState<CatalogoGlobalDoc | null>(null);
   const [globalSyncStatus, setGlobalSyncStatus] = useState<string | null>(null);
+  const [reportDraft, setReportDraft] = useState("");
+  const [showReportBox, setShowReportBox] = useState(false);
+  const [sendingReport, setSendingReport] = useState(false);
   const [globalSyncSelected, setGlobalSyncSelected] = useState<
     Record<
       | "nombre"
       | "bodega"
       | "varietal"
-      | "cosecha"
       | "region"
       | "volumen"
       | "codigoBarra"
@@ -263,7 +272,6 @@ export default function WineDetailModal({
     nombre: false,
     bodega: false,
     varietal: false,
-    cosecha: false,
     region: false,
     volumen: false,
     codigoBarra: false,
@@ -307,19 +315,24 @@ export default function WineDetailModal({
   const variantsSectionRef = useRef<HTMLDivElement | null>(null);
   const autoTriggeredRef = useRef(false);
 
+  const codeClassification = useMemo(
+    () => classifyEanOrSku(form.codigoBarra ?? form.sku ?? ""),
+    [form.codigoBarra, form.sku]
+  );
+
   const handleCheckGlobalCatalog = async () => {
     if (checkingGlobal || disableGlobalCatalog) return;
     setCheckingGlobal(true);
     setGlobalSyncStatus(null);
     setGlobalSyncMatch(null);
     try {
-      const match = await findBestGlobalMatchForWine({
+      const lookup = await autocompleteFromGlobalCatalog({
+        eanOrSku: form.codigoBarra,
         nombre: form.nombre,
-        bodega: form.bodega,
-        varietal: form.varietal,
+        marca: form.bodega,
         volumen: form.volumen,
-        codigoBarra: form.codigoBarra,
       });
+      const match = lookup.exactMatch || lookup.suggestions[0] || null;
       if (!match) {
         setGlobalSyncStatus(
           "No se encontró coincidencia en la Base Global para este producto."
@@ -329,17 +342,16 @@ export default function WineDetailModal({
       const hasLocalPhoto = Boolean(
         form.storeImageDataUrl || form.scannedImageDataUrl || form.storeImageUrl
       );
-      const hasGlobalPhoto = Boolean(match.imageDataUrl || match.imageUrl);
+      const hasGlobalPhoto = Boolean(match.imagenPath);
       setGlobalSyncSelected({
         nombre: !form.nombre?.trim() && Boolean(match.nombre?.trim()),
-        bodega: !form.bodega?.trim() && Boolean(match.bodega?.trim()),
+        bodega: !form.bodega?.trim() && Boolean(match.marca?.trim()),
         varietal: !form.varietal?.trim() && Boolean(match.varietal?.trim()),
-        cosecha: !form.cosecha?.trim() && Boolean(match.cosecha?.trim()),
         region: !form.region?.trim() && Boolean(match.region?.trim()),
         volumen: !form.volumen?.trim() && Boolean(match.volumen?.trim()),
-        codigoBarra: !form.codigoBarra?.trim() && Boolean(match.codigoBarra?.trim()),
+        codigoBarra: !form.codigoBarra?.trim() && Boolean(match.eanUnidad?.trim()),
         codigoBarraCaja:
-          !form.codigoBarraCaja?.trim() && Boolean(match.codigoBarraCaja?.trim()),
+          !form.codigoBarraCaja?.trim() && Boolean(match.eanCaja?.trim()),
         unidadesPorCaja:
           !form.unidadesPorCaja && Boolean(match.unidadesPorCaja),
         foto: !hasLocalPhoto && hasGlobalPhoto,
@@ -357,36 +369,66 @@ export default function WineDetailModal({
   const handleApplyGlobalFields = () => {
     if (!globalSyncMatch) return;
     const m = globalSyncMatch;
+    const hasHttpImg = Boolean(m.imagenPath && m.imagenPath.startsWith("http"));
     setForm((prev) => ({
       ...prev,
+      globalId: m.articleId,
       ...(globalSyncSelected.nombre && m.nombre ? { nombre: m.nombre } : {}),
-      ...(globalSyncSelected.bodega && m.bodega ? { bodega: m.bodega } : {}),
+      ...(globalSyncSelected.bodega && m.marca ? { bodega: m.marca } : {}),
       ...(globalSyncSelected.varietal && m.varietal ? { varietal: m.varietal } : {}),
-      ...(globalSyncSelected.cosecha && m.cosecha ? { cosecha: m.cosecha } : {}),
       ...(globalSyncSelected.region && m.region ? { region: m.region } : {}),
       ...(globalSyncSelected.volumen && m.volumen ? { volumen: m.volumen } : {}),
-      ...(globalSyncSelected.codigoBarra && m.codigoBarra
-        ? { codigoBarra: m.codigoBarra }
+      ...(globalSyncSelected.codigoBarra && m.eanUnidad
+        ? { codigoBarra: m.eanUnidad, sku: "" }
         : {}),
-      ...(globalSyncSelected.codigoBarraCaja && m.codigoBarraCaja
-        ? { codigoBarraCaja: m.codigoBarraCaja }
+      ...(globalSyncSelected.codigoBarraCaja && m.eanCaja
+        ? { codigoBarraCaja: m.eanCaja }
         : {}),
       ...(globalSyncSelected.unidadesPorCaja && m.unidadesPorCaja
         ? { unidadesPorCaja: m.unidadesPorCaja }
         : {}),
-      ...(globalSyncSelected.foto && (m.imageDataUrl || m.imageUrl)
+      ...(globalSyncSelected.foto && m.imagenPath
         ? {
-            storeImageDataUrl: m.imageDataUrl || prev.storeImageDataUrl,
-            storeImageUrl: m.imageUrl || prev.storeImageUrl,
-            activeImage: "store" as const,
+            imagenPath: m.imagenPath,
+            ...(hasHttpImg ? { storeImageUrl: m.imagenPath, activeImage: "store" as const } : {}),
             enriched: true,
           }
         : {}),
     }));
     setGlobalSyncMatch(null);
     setGlobalSyncStatus(
-      "Campos aplicados en la ficha. Tocá «Guardar cambios» para confirmar."
+      "Ficha descriptiva aplicada. Cosecha, precio, costo y stock permanecen privados. Tocá «Guardar cambios» para confirmar."
     );
+  };
+
+  const handleSendGlobalReport = async () => {
+    const targetId = form.globalId || globalSyncMatch?.articleId || "";
+    if (!targetId) {
+      setGlobalSyncStatus("Primero vinculá o consultá un artículo de la Base Global.");
+      return;
+    }
+    const currentUser = auth.currentUser;
+    if (!currentUser || !isVerifiedNonAnonymousUser(currentUser)) {
+      setGlobalSyncStatus("Verificá tu correo electrónico para poder enviar reportes.");
+      return;
+    }
+    setSendingReport(true);
+    try {
+      await reportGlobalCatalogArticle({
+        articleId: targetId,
+        motivo: reportDraft,
+        uid: currentUser.uid,
+      });
+      setShowReportBox(false);
+      setReportDraft("");
+      setGlobalSyncStatus("Reporte enviado a moderación de la Base Global.");
+    } catch (err) {
+      setGlobalSyncStatus(
+        formatFirestoreUserError(err, "No se pudo enviar el reporte.")
+      );
+    } finally {
+      setSendingReport(false);
+    }
   };
 
   const profile = useMemo(() => getCategoryFieldProfile(form.tipo), [form.tipo]);
@@ -1016,8 +1058,10 @@ export default function WineDetailModal({
       new Set([...syncedNames, ...legacyNames].filter(Boolean))
     ).slice(0, 50);
 
-    const cleanCodigoBarra = normalizeBarcode(form.codigoBarra ?? "");
-    const cleanCodigoBarraCaja = normalizeBarcode(form.codigoBarraCaja ?? "");
+    const codeInfo = classifyEanOrSku(form.codigoBarra ?? form.sku ?? "");
+    const cleanCodigoBarra = codeInfo.kind === "ean" ? codeInfo.ean : codeInfo.kind === "sku" ? codeInfo.sku : "";
+    const cleanSku = codeInfo.kind === "sku" ? codeInfo.sku : "";
+    const cleanCodigoBarraCaja = String(form.codigoBarraCaja ?? "").replace(/\s+/g, "").slice(0, 64);
     const cleanUnidadesPorCaja = Math.min(
       10_000,
       Math.max(1, Math.round(Number(form.unidadesPorCaja) || 6))
@@ -1030,9 +1074,11 @@ export default function WineDetailModal({
 
     const candidate: WineItem = {
       ...form,
+      volumen: normalizeVolumenCanonico(form.volumen, "750 ml"),
       cantidad: cleanCantidad,
       outOfStock: cleanCantidad === 0 ? true : Boolean(form.outOfStock),
       codigoBarra: cleanCodigoBarra,
+      sku: cleanSku,
       codigoBarraCaja: cleanCodigoBarraCaja,
       unidadesPorCaja: cleanUnidadesPorCaja,
       supplierIds: cleanSupplierIds,
@@ -1394,30 +1440,21 @@ export default function WineDetailModal({
 
               <div className="sm:col-span-2 flex flex-col gap-1">
                 <span className="text-xs font-medium text-[#6E655F]">
-                  Código de barras / SKU — Unidad (para Caja POS y Compras)
+                  EAN o SKU (Campo único — conserva ceros a la izquierda)
                 </span>
                 <div className="flex flex-wrap sm:flex-nowrap gap-2">
                   <input
                     type="text"
                     maxLength={64}
-                    value={form.codigoBarra ?? ""}
+                    value={form.codigoBarra ?? form.sku ?? ""}
                     onChange={(e) =>
                       setForm({
                         ...form,
                         codigoBarra: e.target.value.slice(0, 64),
                       })
                     }
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        setForm((prev) => ({
-                          ...prev,
-                          codigoBarra: normalizeBarcode(prev.codigoBarra ?? ""),
-                        }));
-                      }
-                    }}
-                    placeholder="Escaneá código de unidad con lector USB o generá SKU..."
-                    aria-label="Código de barras o SKU de unidad del producto"
+                    placeholder="Escaneá EAN-8 / EAN-13 o ingresá SKU privado..."
+                    aria-label="EAN o SKU del producto"
                     className="flex-1 min-w-[180px] min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-sm font-mono tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                   />
                   <button
@@ -1442,6 +1479,16 @@ export default function WineDetailModal({
                     <span>Escanear</span>
                   </button>
                 </div>
+                {codeClassification.kind === "ean" && (
+                  <span className="text-[11px] font-medium text-[#1E6B43]">
+                    EAN válido ({codeClassification.ean.length} dígitos · clave global).
+                  </span>
+                )}
+                {codeClassification.kind === "sku" && (
+                  <span className={`text-[11px] font-medium ${codeClassification.warning ? "text-[#92400E]" : "text-[#6E655F]"}`}>
+                    {codeClassification.warning || "SKU privado del comercio (no se envía como EAN global)."}
+                  </span>
+                )}
               </div>
 
               <div className="sm:col-span-2 flex flex-col gap-1">
@@ -1676,22 +1723,61 @@ export default function WineDetailModal({
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={checkingGlobal}
-                  onClick={() => void handleCheckGlobalCatalog()}
-                  className="min-h-[38px] px-3.5 rounded-xl border border-[#7A1C2E]/35 bg-[#7A1C2E]/[0.06] hover:bg-[#7A1C2E]/10 text-xs font-semibold text-[#7A1C2E] inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`w-3.5 h-3.5 ${checkingGlobal ? "animate-spin" : ""}`}
-                  />
-                  <span>
-                    {checkingGlobal
-                      ? "Consultando..."
-                      : "Verificar actualización en Base Global"}
-                  </span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={checkingGlobal}
+                    onClick={() => void handleCheckGlobalCatalog()}
+                    className="min-h-[38px] px-3.5 rounded-xl border border-[#7A1C2E]/35 bg-[#7A1C2E]/[0.06] hover:bg-[#7A1C2E]/10 text-xs font-semibold text-[#7A1C2E] inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${checkingGlobal ? "animate-spin" : ""}`}
+                    />
+                    <span>
+                      {checkingGlobal
+                        ? "Consultando..."
+                        : "Autocompletar desde Base Global"}
+                    </span>
+                  </button>
+
+                  {(form.globalId || globalSyncMatch) && (
+                    <button
+                      type="button"
+                      onClick={() => setShowReportBox((v) => !v)}
+                      className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-medium text-[#6E655F] inline-flex items-center gap-1.5"
+                    >
+                      <Flag className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                      <span>Reportar error</span>
+                    </button>
+                  )}
+                </div>
               </div>
+
+              {showReportBox && (
+                <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3 flex flex-col gap-2">
+                  <p className="text-xs font-semibold text-[#92400E]">
+                    Reportar error en ficha de Base Global
+                  </p>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      maxLength={500}
+                      value={reportDraft}
+                      onChange={(e) => setReportDraft(e.target.value)}
+                      placeholder="Describí el error detectado (EAN, marca, volumen, nombre)..."
+                      className="flex-1 min-h-[36px] px-3 rounded-lg border border-[#FDE68A] bg-white text-xs text-[#171412]"
+                    />
+                    <button
+                      type="button"
+                      disabled={sendingReport || reportDraft.trim().length < 3}
+                      onClick={() => void handleSendGlobalReport()}
+                      className="min-h-[36px] px-3 rounded-lg bg-[#7A1C2E] text-white text-xs font-semibold disabled:opacity-50"
+                    >
+                      {sendingReport ? "Enviando..." : "Enviar reporte"}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {globalSyncStatus && (
                 <p className="rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] px-3 py-2 text-xs text-[#57534E]">
@@ -1706,21 +1792,20 @@ export default function WineDetailModal({
                       Coincidencia encontrada: <span className="text-[#7A1C2E]">{globalSyncMatch.nombre}</span>
                     </p>
                     <span className="text-[11px] font-medium text-[#1E6B43]">
-                      Tu precio, costo y stock actual no se modifican
+                      Cosecha, precio, costo y stock permanecen privados
                     </span>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                     {(
                       [
-                        ["foto", "Foto del producto", globalSyncMatch.imageDataUrl || globalSyncMatch.imageUrl ? "Disponible en Base Global" : ""],
-                        ["bodega", "Bodega / Marca", globalSyncMatch.bodega],
+                        ["foto", "Foto del producto", globalSyncMatch.imagenPath ? "Disponible en Base Global" : ""],
+                        ["bodega", "Marca / Bodega", globalSyncMatch.marca],
                         ["varietal", "Varietal / Tipo", globalSyncMatch.varietal],
-                        ["cosecha", "Cosecha", globalSyncMatch.cosecha],
                         ["region", "Región", globalSyncMatch.region],
                         ["volumen", "Volumen", globalSyncMatch.volumen],
-                        ["codigoBarra", "Código barra unidad", globalSyncMatch.codigoBarra],
-                        ["codigoBarraCaja", "Código barra caja", globalSyncMatch.codigoBarraCaja],
+                        ["codigoBarra", "EAN unidad", globalSyncMatch.eanUnidad],
+                        ["codigoBarraCaja", "EAN caja", globalSyncMatch.eanCaja],
                         ["unidadesPorCaja", "Unidades por caja", globalSyncMatch.unidadesPorCaja ? String(globalSyncMatch.unidadesPorCaja) : ""],
                         ["nombre", "Nombre del producto", globalSyncMatch.nombre],
                       ] as const

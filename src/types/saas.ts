@@ -1,7 +1,5 @@
 import type { PosSale } from "./wine";
 
-export const SUPER_ADMIN_EMAIL = "gonzalohidalgo1995@gmail.com";
-
 export type SaasPlanId = "trial" | "inicial" | "comercio" | "full";
 export type SaasTenantStatus = "pending" | "active" | "suspended";
 export type PaymentGatewayChoice = "mercadopago" | "stripe" | "transferencia";
@@ -18,6 +16,8 @@ export interface SaasModuleFlags {
   purchases: boolean;
   employees: boolean;
   quotes?: boolean;
+  arcaFiscal?: boolean;
+  auditTrail?: boolean;
 }
 
 export interface GranularPermissionsMap {
@@ -27,6 +27,14 @@ export interface GranularPermissionsMap {
   suppliers: { view: boolean; create: boolean; edit: boolean; delete: boolean };
   customers: { view: boolean; create: boolean; edit: boolean; delete: boolean };
   advancedReports: { view: boolean; exportReport: boolean };
+  arcaFiscal?: {
+    view: boolean;
+    issue: boolean;
+    creditNote: boolean;
+    configure: boolean;
+    cashShift: boolean;
+    switchLedgerView: boolean;
+  };
 }
 
 export const DEFAULT_GRANULAR_PERMISSIONS: GranularPermissionsMap = {
@@ -36,6 +44,14 @@ export const DEFAULT_GRANULAR_PERMISSIONS: GranularPermissionsMap = {
   suppliers: { view: true, create: true, edit: true, delete: true },
   customers: { view: true, create: true, edit: true, delete: true },
   advancedReports: { view: true, exportReport: true },
+  arcaFiscal: {
+    view: true,
+    issue: true,
+    creditNote: true,
+    configure: true,
+    cashShift: true,
+    switchLedgerView: true,
+  },
 };
 
 export const DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS: GranularPermissionsMap = {
@@ -45,6 +61,14 @@ export const DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS: GranularPermissionsMap = {
   suppliers: { view: false, create: false, edit: false, delete: false },
   customers: { view: true, create: true, edit: true, delete: false },
   advancedReports: { view: false, exportReport: false },
+  arcaFiscal: {
+    view: true,
+    issue: true,
+    creditNote: false,
+    configure: false,
+    cashShift: true,
+    switchLedgerView: false,
+  },
 };
 
 export const GRANULAR_MODULE_DEFINITIONS: Array<{
@@ -72,6 +96,18 @@ export const GRANULAR_MODULE_DEFINITIONS: Array<{
       { key: "applyDiscount", label: "Aplicar descuentos" },
       { key: "voidSale", label: "Anular ventas" },
       { key: "viewCost", label: "Ver costo en POS" },
+    ],
+  },
+  {
+    moduleKey: "arcaFiscal",
+    title: "Facturación AFIP / ARCA (F9)",
+    actions: [
+      { key: "view", label: "Ver comprobantes fiscales" },
+      { key: "issue", label: "Emitir Facturas ARCA (F9)" },
+      { key: "creditNote", label: "Emitir Notas de Crédito" },
+      { key: "cashShift", label: "Operar Caja Fiscal" },
+      { key: "configure", label: "Configurar certificados ARCA" },
+      { key: "switchLedgerView", label: "Usar atajos Alt+B / N / T" },
     ],
   },
   {
@@ -106,9 +142,15 @@ export interface SaasTenant {
   limite_productos: number;
   limite_ventas_mes: number;
   limite_empleados: number;
+  limite_escaneos_mes: number;
+  compartirEnGlobal?: boolean;
+  maxArticulosImportacion?: number;
+  maxEscriturasDia?: number;
   disablePdfArticleImport?: boolean;
   disablePhotoPurchaseImport?: boolean;
   disableGlobalCatalog?: boolean;
+  disableAuditPanel?: boolean;
+  lockAuditPanel?: boolean;
   notes: string;
   createdAt: string;
   updatedAt: string;
@@ -118,6 +160,28 @@ export interface SaasGlobalConfig {
   disablePdfArticleImportGlobal: boolean;
   disablePhotoPurchaseImportGlobal: boolean;
   disableGlobalCatalogGlobal?: boolean;
+  disableAuditPanelGlobal?: boolean;
+  lockAuditPanelGlobal?: boolean;
+  bankTransferHolder?: string;
+  bankTransferCuit?: string;
+  bankTransferBank?: string;
+  bankTransferCbu?: string;
+  bankTransferAlias?: string;
+  bankTransferWhatsapp?: string;
+  bankTransferInstructions?: string;
+  updatedAt: string;
+}
+
+export interface TenantAiUsage {
+  id: string; // `${ownerId}_${YYYYMM}`
+  ownerId: string;
+  monthKey: string; // "YYYY-MM"
+  usedScans: number;
+  labelScans: number;
+  listPagesScanned: number;
+  invoicePagesScanned: number;
+  lastScanAt: string;
+  createdAt: string;
   updatedAt: string;
 }
 
@@ -144,6 +208,8 @@ export interface PlanRequest {
   contactEmail: string;
   whatsapp: string;
   paymentGateway: PaymentGatewayChoice;
+  transferReference?: string;
+  transferSenderName?: string;
   applicantUid: string;
   status: PlanRequestStatus;
   notes: string;
@@ -160,10 +226,9 @@ export interface SaasPlanDefinition {
   limite_productos: number;
   limite_ventas_mes: number;
   limite_empleados: number;
+  limite_escaneos_mes: number;
   modules: SaasModuleFlags;
   highlights: string[];
-  mercadoPagoUrl?: string;
-  stripeCheckoutUrl?: string;
 }
 
 export const SAAS_PLANS: SaasPlanDefinition[] = [
@@ -175,6 +240,7 @@ export const SAAS_PLANS: SaasPlanDefinition[] = [
     limite_productos: 150,
     limite_ventas_mes: 300,
     limite_empleados: 1,
+    limite_escaneos_mes: 150,
     modules: {
       posSales: true,
       publicCatalog: true,
@@ -186,13 +252,15 @@ export const SAAS_PLANS: SaasPlanDefinition[] = [
       purchases: true,
       employees: true,
       quotes: true,
+      arcaFiscal: false,
+      auditTrail: true,
     },
     highlights: [
       "Hasta 150 productos en inventario",
       "Hasta 300 ventas mensuales en Caja POS",
+      "Hasta 150 escaneos IA mensuales (etiquetas, listas y facturas)",
       "1 cuenta de empleado incluida",
-      "Catálogo Online Público con enlace corto",
-      "Funcionamiento Offline-First en navegador o PWA",
+      "Catálogo Online Público y funcionamiento Offline-First",
     ],
   },
   {
@@ -204,6 +272,7 @@ export const SAAS_PLANS: SaasPlanDefinition[] = [
     limite_productos: 1000,
     limite_ventas_mes: 2000,
     limite_empleados: 3,
+    limite_escaneos_mes: 600,
     modules: {
       posSales: true,
       publicCatalog: true,
@@ -215,13 +284,15 @@ export const SAAS_PLANS: SaasPlanDefinition[] = [
       purchases: true,
       employees: true,
       quotes: true,
+      arcaFiscal: true,
+      auditTrail: true,
     },
     highlights: [
       "Hasta 1.000 productos con variantes y listas de precio",
       "Hasta 2.000 ventas mensuales en Caja POS",
+      "Hasta 600 escaneos IA mensuales compartidos con tu equipo",
       "Hasta 3 cuentas de empleados con permisos restringidos",
-      "Recepción de Pedidos Web en tiempo real + Zonas de Envío",
-      "Impresión térmica ESC/POS 80mm / 58mm y envío por WhatsApp",
+      "Pedidos Web en tiempo real, Zonas de Envío e Impresión 80mm",
     ],
   },
   {
@@ -232,6 +303,7 @@ export const SAAS_PLANS: SaasPlanDefinition[] = [
     limite_productos: 10000,
     limite_ventas_mes: 15000,
     limite_empleados: 15,
+    limite_escaneos_mes: 2500,
     modules: {
       posSales: true,
       publicCatalog: true,
@@ -243,12 +315,14 @@ export const SAAS_PLANS: SaasPlanDefinition[] = [
       purchases: true,
       employees: true,
       quotes: true,
+      arcaFiscal: true,
+      auditTrail: true,
     },
     highlights: [
       "Hasta 10.000 productos con auditoría histórica de costos",
       "Hasta 15.000 ventas mensuales con múltiples medios de cobro",
-      "Hasta 15 cuentas de empleados vinculadas en tiempo real",
-      "Todos los módulos: POS, Catálogo, Pedidos Web y Reportes Avanzados",
+      "Hasta 2.500 escaneos IA mensuales para lotes y facturas",
+      "Hasta 15 cuentas de empleados + Reportes Avanzados + AFIP/ARCA",
       "Gestión completa de Proveedores, Compras, Clientes y Respaldos",
     ],
   },
@@ -269,10 +343,13 @@ export const DEFAULT_TRIAL_TENANT_CONFIG = {
     purchases: true,
     employees: true,
     quotes: true,
+    arcaFiscal: true,
+    auditTrail: true,
   },
   limite_productos: 150,
   limite_ventas_mes: 300,
   limite_empleados: 2,
+  limite_escaneos_mes: 25,
 };
 
 export const DEFAULT_PENDING_TENANT_CONFIG = {
@@ -289,10 +366,13 @@ export const DEFAULT_PENDING_TENANT_CONFIG = {
     customers: false,
     purchases: false,
     employees: false,
+    arcaFiscal: false,
+    auditTrail: false,
   },
   limite_productos: 0,
   limite_ventas_mes: 0,
   limite_empleados: 0,
+  limite_escaneos_mes: 0,
 };
 
 export type UserTenantRole = "owner" | "employee";
@@ -307,16 +387,13 @@ export interface ResolvedTenantSession {
   accessBlockedReason: "employee_paused" | null;
 }
 
-export function isSuperAdminEmail(email: string | null | undefined): boolean {
-  return (email || "").trim().toLowerCase() === SUPER_ADMIN_EMAIL;
-}
-
 export function getPlanPresetConfig(planId: SaasPlanId): {
   planId: SaasPlanId;
   modules: SaasModuleFlags;
   limite_productos: number;
   limite_ventas_mes: number;
   limite_empleados: number;
+  limite_escaneos_mes: number;
 } {
   if (planId === "trial") {
     return {
@@ -325,6 +402,7 @@ export function getPlanPresetConfig(planId: SaasPlanId): {
       limite_productos: DEFAULT_TRIAL_TENANT_CONFIG.limite_productos,
       limite_ventas_mes: DEFAULT_TRIAL_TENANT_CONFIG.limite_ventas_mes,
       limite_empleados: DEFAULT_TRIAL_TENANT_CONFIG.limite_empleados,
+      limite_escaneos_mes: DEFAULT_TRIAL_TENANT_CONFIG.limite_escaneos_mes,
     };
   }
   const found = SAAS_PLANS.find((p) => p.id === planId) ?? SAAS_PLANS[1];
@@ -334,15 +412,62 @@ export function getPlanPresetConfig(planId: SaasPlanId): {
     limite_productos: found.limite_productos,
     limite_ventas_mes: found.limite_ventas_mes,
     limite_empleados: found.limite_empleados,
+    limite_escaneos_mes: found.limite_escaneos_mes,
   };
 }
 
 export function getTodayLocalIsoDate(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  const d = String(now.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Argentina/Buenos_Aires",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
+  } catch {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+}
+
+export function getCurrentArgentinaMonthKey(date: Date = new Date()): string {
+  try {
+    const formatted = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Argentina/Buenos_Aires",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(date);
+    return formatted.slice(0, 7);
+  } catch {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, "0");
+    return `${y}-${m}`;
+  }
+}
+
+export function getTenantAiUsageDocId(ownerUid: string, monthKey: string): string {
+  const safeUid = (ownerUid || "user").replace(/[^a-zA-Z0-9_-]/g, "");
+  const compactMonth = monthKey.replace(/[^0-9]/g, "");
+  return `${safeUid}_${compactMonth}`;
+}
+
+export function computeExtendedExpirationIso(
+  currentExpiresAt: string | undefined,
+  daysToAdd = 30
+): string {
+  const todayIso = getTodayLocalIsoDate();
+  const baseIso =
+    currentExpiresAt && /^\d{4}-\d{2}-\d{2}$/.test(currentExpiresAt) && currentExpiresAt > todayIso
+      ? currentExpiresAt
+      : todayIso;
+  const [y, m, d] = baseIso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + daysToAdd);
+  return dt.toISOString().slice(0, 10);
 }
 
 export function isTenantExpired(tenant: SaasTenant | null | undefined): boolean {
@@ -380,7 +505,7 @@ export function checkTenantAccess(
       allowed: false,
       reason: "pending",
       message:
-        "Tu cuenta fue registrada correctamente y aguarda aprobación del administrador o activación de un plan para comenzar a operar.",
+        "Tu cuenta fue registrada correctamente y aguarda aprobación del administrador o acreditación de transferencia para comenzar a operar.",
     };
   }
   if (tenant.status === "suspended") {
@@ -388,14 +513,14 @@ export function checkTenantAccess(
       allowed: false,
       reason: "suspended",
       message:
-        "Esta cuenta se encuentra suspendida temporalmente. Comunicate con el administrador de la plataforma para reactivar tu suscripción.",
+        "Esta cuenta se encuentra suspendida temporalmente. Podés informar una transferencia o comunicarte con el administrador para reactivarla.",
     };
   }
   if (isTenantExpired(tenant)) {
     return {
       allowed: false,
       reason: "expired",
-      message: `La licencia del comercio venció el ${tenant.expiresAt}. Renová tu plan para continuar operando.`,
+      message: `La licencia del comercio venció el ${tenant.expiresAt}. Enviá el comprobante de transferencia para renovar tu plan.`,
     };
   }
   return { allowed: true, reason: null, message: "" };
@@ -411,7 +536,33 @@ export function isModuleEnabledForTenant(
   if (moduleKey === "quotes") {
     return tenant.modules.quotes ?? Boolean(tenant.modules.posSales && tenant.modules.inventory);
   }
+  if (moduleKey === "arcaFiscal") {
+    return tenant.modules.arcaFiscal ?? Boolean(tenant.modules.posSales && tenant.status === "active");
+  }
+  if (moduleKey === "auditTrail") {
+    return tenant.modules.auditTrail ?? true;
+  }
   return Boolean(tenant.modules[moduleKey]);
+}
+
+export function isAuditPanelLockedForTenant(
+  tenant: SaasTenant | null | undefined,
+  globalConfig?: SaasGlobalConfig | null
+): boolean {
+  return Boolean(globalConfig?.lockAuditPanelGlobal || tenant?.lockAuditPanel);
+}
+
+export function isAuditPanelEnabledForTenant(
+  tenant: SaasTenant | null | undefined,
+  globalConfig?: SaasGlobalConfig | null,
+  isSuperAdmin = false
+): boolean {
+  if (isSuperAdmin) return true;
+  if (isAuditPanelLockedForTenant(tenant, globalConfig)) return true;
+  if (globalConfig?.disableAuditPanelGlobal) return false;
+  if (tenant?.disableAuditPanel) return false;
+  if (tenant && tenant.modules.auditTrail === false) return false;
+  return true;
 }
 
 export function countCurrentMonthCompletedSales(sales: PosSale[]): number {
@@ -535,6 +686,52 @@ export function validateCanAddEmployee(
   return { ok: true, message: "" };
 }
 
+export function validateCanUseAiScan(
+  tenant: SaasTenant | null | undefined,
+  usedScans: number,
+  unitsNeeded = 1,
+  isSuperAdmin = false
+): { ok: boolean; remaining: number; limit: number; message: string } {
+  if (isSuperAdmin) {
+    return { ok: true, remaining: 999999, limit: 999999, message: "" };
+  }
+  if (!tenant) {
+    return {
+      ok: false,
+      remaining: 0,
+      limit: 0,
+      message: "Tu comercio aguarda habilitación para usar el escáner con IA.",
+    };
+  }
+  const limit = Math.max(0, Number(tenant.limite_escaneos_mes) || 0);
+  const remaining = Math.max(0, limit - Math.max(0, usedScans));
+  if (tenant.status !== "active") {
+    return {
+      ok: false,
+      remaining: 0,
+      limit,
+      message: "Tu licencia no está activa. Solo el acceso activo habilita lecturas con IA.",
+    };
+  }
+  if (isTenantExpired(tenant)) {
+    return {
+      ok: false,
+      remaining: 0,
+      limit,
+      message: `Tu licencia venció el ${tenant.expiresAt}. Renová tu plan para continuar usando el escaneo IA.`,
+    };
+  }
+  if (usedScans + unitsNeeded > limit) {
+    return {
+      ok: false,
+      remaining,
+      limit,
+      message: `Alcanzaste tu cupo mensual de ${limit} escaneos IA (disponibles: ${remaining}). Podés seguir usando carga manual, código de barras o Excel/CSV, o pedir ampliación de cupo.`,
+    };
+  }
+  return { ok: true, remaining, limit, message: "" };
+}
+
 export function checkGranularPermission(
   session: ResolvedTenantSession | null,
   tenant: SaasTenant | null | undefined,
@@ -554,6 +751,10 @@ export function checkGranularPermission(
   const modPerms = empPerms?.[moduleKey];
   if (modPerms && typeof modPerms[actionKey] === "boolean") {
     return modPerms[actionKey];
+  }
+  const defaultEmpMod = (DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS as unknown as Record<string, Record<string, boolean>>)[moduleKey];
+  if (defaultEmpMod && typeof defaultEmpMod[actionKey] === "boolean") {
+    return defaultEmpMod[actionKey];
   }
   return true;
 }

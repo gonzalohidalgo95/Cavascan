@@ -14,7 +14,34 @@ import {
   readResponseBufferWithLimit,
   safePublicFetch,
   securityHeadersMiddleware,
+  type AuthenticatedRequest,
 } from "./server/security.ts";
+import {
+  cleanCuitDigits,
+  decryptVaultSecret,
+  emitDirectWsfeInvoice,
+  emitViaApiProvider,
+  encryptVaultSecret,
+  firestoreRestCommitDoc,
+  firestoreRestFindInvoiceByIdempotencyKey,
+  firestoreRestGetDoc,
+  generateRsaKeyAndCsr,
+  inspectX509Certificate,
+  jsToFirestoreValue,
+  testDirectWsfeConnection,
+  validateArgentineCuitServer,
+  type ArcaApiProviderId,
+  type ArcaCbteTipo,
+  type ArcaDocTipo,
+  type ArcaEmitterIvaCondition,
+  type ArcaEnvironment,
+  type ArcaReceiverIvaId,
+  type EncryptedEnvelope,
+} from "./server/arcaEngine.ts";
+import {
+  createDeviceAuditMiddleware,
+  registerDeviceAuditRoutes,
+} from "./server/deviceAuditMiddleware.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -562,6 +589,9 @@ async function scrapeLigier(query: string): Promise<ScrapeStoreResult> {
 }
 
 async function searchStoresViaGemini(query: string): Promise<ServerStoreMatch[]> {
+  if (Date.now() < googleGroundingCooldownUntil || Date.now() < geminiHardCooldownUntil) {
+    return [];
+  }
   try {
     const ai = getAiClient();
     const prompt = `Buscá "${query}" en vinotecas argentinas (espaciovino, bebiendoestrellas, enotek, ligier, vinosdelnorte). Devolvé solo JSON {"matches":[{"fuente":"","titulo":"","bodega":"","varietal":"","cosecha":"","precio":null,"imagenUrl":"","productoUrl":""}]}. Precio ARS entero o null. Omití texto extra.`;
@@ -571,7 +601,9 @@ async function searchStoresViaGemini(query: string): Promise<ServerStoreMatch[]>
     let lastResponse: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
 
     for (const model of groundingModels) {
+      if (Date.now() < googleGroundingCooldownUntil) break;
       try {
+        await waitForGeminiPacingSlot(350);
         const response = await ai.models.generateContent({
           model,
           contents: prompt,
@@ -591,7 +623,12 @@ async function searchStoresViaGemini(query: string): Promise<ServerStoreMatch[]>
         if (rawText) break;
       } catch (err) {
         const info = isQuotaOrModelError(err);
-        if (!info.isQuota && !info.isModelNotFound && !info.isTransient) {
+        if (info.isQuota) {
+          googleGroundingCooldownUntil = Date.now() + 5 * 60 * 1000;
+          noteGeminiQuotaError(info);
+          break;
+        }
+        if (!info.isModelNotFound && !info.isTransient) {
           throw err;
         }
       }
@@ -1092,12 +1129,31 @@ async function searchArgentineStores(
   };
 }
 
+let geminiPacingChain: Promise<void> = Promise.resolve();
+let lastGeminiDispatchAt = 0;
+let geminiBurstCooldownUntil = 0;
+let geminiHardCooldownUntil = 0;
+
+function waitForGeminiPacingSlot(minGapMs = 450): Promise<void> {
+  const scheduled = geminiPacingChain.then(async () => {
+    const now = Date.now();
+    const waitUntil = Math.max(lastGeminiDispatchAt + minGapMs, geminiBurstCooldownUntil);
+    if (waitUntil > now) {
+      await new Promise((r) => setTimeout(r, Math.min(8000, waitUntil - now)));
+    }
+    lastGeminiDispatchAt = Date.now();
+  });
+  geminiPacingChain = scheduled.catch(() => undefined);
+  return scheduled;
+}
+
 function isQuotaOrModelError(err: unknown): {
   isQuota: boolean;
   isRateLimitBurst: boolean;
   isAuthError: boolean;
   isModelNotFound: boolean;
   isTransient: boolean;
+  retryAfterSeconds: number;
   message: string;
 } {
   const name = err instanceof Error ? err.name : "";
@@ -1117,13 +1173,28 @@ function isQuotaOrModelError(err: unknown): {
       lower.includes("quota") ||
       lower.includes("too many requests") ||
       lower.includes("rate limit"));
+  const isDailyQuota =
+    lower.includes("per day") ||
+    lower.includes("daily") ||
+    lower.includes("rpd") ||
+    lower.includes("free_tier_requests") ||
+    lower.includes("quota exceeded for metric");
   const isRateLimitBurst =
     isQuota &&
+    !isDailyQuota &&
     (lower.includes("per minute") ||
       lower.includes("rpm") ||
       lower.includes("tpm") ||
       lower.includes("rate limit") ||
       lower.includes("too many requests"));
+  const retryMatch = msg.match(/retry\s*(?:in|after)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*s/i);
+  const parsedRetry = retryMatch ? Math.ceil(Number(retryMatch[1])) : 0;
+  const retryAfterSeconds =
+    Number.isFinite(parsedRetry) && parsedRetry > 0
+      ? Math.min(30, Math.max(3, parsedRetry))
+      : isRateLimitBurst
+        ? 4
+        : 10;
   const isModelNotFound = msg.includes("404") || msg.includes("NOT_FOUND");
   const isTransient =
     name === "TimeoutError" ||
@@ -1143,8 +1214,23 @@ function isQuotaOrModelError(err: unknown): {
     isAuthError,
     isModelNotFound,
     isTransient,
+    retryAfterSeconds,
     message: msg,
   };
+}
+
+function noteGeminiQuotaError(info: ReturnType<typeof isQuotaOrModelError>): void {
+  if (!info.isQuota) return;
+  const now = Date.now();
+  if (info.isRateLimitBurst) {
+    geminiBurstCooldownUntil = Math.max(
+      geminiBurstCooldownUntil,
+      now + Math.min(8000, info.retryAfterSeconds * 1000)
+    );
+  } else {
+    geminiBurstCooldownUntil = Math.max(geminiBurstCooldownUntil, now + 8000);
+    geminiHardCooldownUntil = Math.max(geminiHardCooldownUntil, now + 15000);
+  }
 }
 
 interface ImageSearchCandidate {
@@ -2157,6 +2243,7 @@ async function searchProductImageOptions(
 
 function safeParseImportedListJson(rawText: string): {
   items?: Array<Record<string, unknown>>;
+  truncated?: boolean;
 } {
   const cleaned = rawText
     .trim()
@@ -2164,15 +2251,16 @@ function safeParseImportedListJson(rawText: string): {
     .replace(/\s*```$/i, "")
     .trim();
 
-  if (!cleaned) return { items: [] };
+  if (!cleaned) return { items: [], truncated: false };
 
   try {
-    return JSON.parse(cleaned) as { items?: Array<Record<string, unknown>> };
+    const parsed = JSON.parse(cleaned) as { items?: Array<Record<string, unknown>> };
+    return { items: parsed.items || [], truncated: false };
   } catch {
     // Recover complete item objects if response was truncated on a very large PDF
     const itemsIdx = cleaned.indexOf('"items"');
     const arrStart = itemsIdx >= 0 ? cleaned.indexOf("[", itemsIdx) : cleaned.indexOf("[");
-    if (arrStart < 0) return { items: [] };
+    if (arrStart < 0) return { items: [], truncated: true };
 
     const recovered: Array<Record<string, unknown>> = [];
     let depth = 0;
@@ -2210,7 +2298,7 @@ function safeParseImportedListJson(rawText: string): {
         }
       }
     }
-    return { items: recovered };
+    return { items: recovered, truncated: true };
   }
 }
 
@@ -2234,8 +2322,23 @@ async function createAppServer() {
     bucketName: "api",
   });
 
+  const fsProjectIdEarly = firebaseAppletConfig.projectId;
+  const fsDatabaseIdEarly = firebaseAppletConfig.firestoreDatabaseId || "(default)";
+  app.use(
+    "/api",
+    createDeviceAuditMiddleware({
+      projectId: fsProjectIdEarly,
+      databaseId: fsDatabaseIdEarly,
+    })
+  );
+
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({ ok: true });
+  });
+
+  registerDeviceAuditRoutes(app, requireAuth, standardRateLimiter, {
+    projectId: fsProjectIdEarly,
+    databaseId: fsDatabaseIdEarly,
   });
 
   // 6-hour in-memory cache for repeated store & image queries (saves tokens and latency)
@@ -2276,6 +2379,347 @@ async function createAppServer() {
     cache.set(key, { expiresAt: Date.now() + RESPONSE_CACHE_TTL_MS, payload });
   }
 
+  const fsProjectId = firebaseAppletConfig.projectId;
+  const fsDatabaseId = firebaseAppletConfig.firestoreDatabaseId || "(default)";
+
+  function extractBearerToken(req: Request): string {
+    const authHeader = req.headers.authorization || "";
+    const m = authHeader.match(/^Bearer\s+(.+)$/i);
+    return m?.[1]?.trim() || "";
+  }
+
+  function getArgentinaDateAndMonthKey(): {
+    todayIso: string;
+    monthKey: string;
+    compactMonth: string;
+  } {
+    try {
+      const todayIso = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "America/Argentina/Buenos_Aires",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date());
+      const monthKey = todayIso.slice(0, 7);
+      return { todayIso, monthKey, compactMonth: monthKey.replace("-", "") };
+    } catch {
+      const now = new Date();
+      const y = now.getFullYear();
+      const m = String(now.getMonth() + 1).padStart(2, "0");
+      const d = String(now.getDate()).padStart(2, "0");
+      return { todayIso: `${y}-${m}-${d}`, monthKey: `${y}-${m}`, compactMonth: `${y}${m}` };
+    }
+  }
+
+  function getDefaultAiLimitForPlan(planId: unknown): number {
+    if (planId === "full") return 2500;
+    if (planId === "comercio") return 600;
+    if (planId === "inicial") return 150;
+    if (planId === "trial") return 25;
+    return 0;
+  }
+
+  interface AiAccessContext {
+    ownerUid: string;
+    bearerToken: string;
+    callerUid: string;
+    callerEmail: string;
+    isSuperAdmin: boolean;
+    monthKey: string;
+    usageDocId: string;
+    existingUsage: Record<string, unknown> | null;
+    currentUsed: number;
+    limit: number;
+    remaining: number;
+  }
+
+  function createHttpError(
+    statusCode: number,
+    message: string,
+    extra: Record<string, unknown> = {}
+  ): Error & { statusCode: number; extra: Record<string, unknown> } {
+    return Object.assign(new Error(message), { statusCode, extra });
+  }
+
+  async function resolveAiServerAccess(
+    req: Request,
+    options: {
+      endpointKind: "label" | "list" | "invoice" | "enrich" | "images";
+      unitsNeeded: number;
+      checkPdfFeature?: boolean;
+      checkPhotoPurchaseFeature?: boolean;
+      enforceQuota?: boolean;
+    }
+  ): Promise<AiAccessContext> {
+    const authUser = (req as AuthenticatedRequest).authUser;
+    const bearerToken = extractBearerToken(req);
+    if (!authUser || !bearerToken) {
+      throw createHttpError(401, "Sesión no autenticada.", { code: "UNAUTHENTICATED" });
+    }
+    const callerEmail = authUser.email.toLowerCase();
+    const isSuperAdmin = Boolean(authUser.isSuperAdmin);
+    const { todayIso, monthKey, compactMonth } = getArgentinaDateAndMonthKey();
+
+    let ownerUid = authUser.uid.replace(/[^a-zA-Z0-9_-]/g, "");
+    if (!isSuperAdmin) {
+      const empDoc = await firestoreRestGetDoc({
+        projectId: fsProjectId,
+        databaseId: fsDatabaseId,
+        bearerToken,
+        collectionPath: "employeeDirectory",
+        docId: callerEmail,
+      }).catch(() => ({ exists: false, data: null }));
+
+      if (empDoc.exists && empDoc.data && empDoc.data.cuenta_padre_id) {
+        if (empDoc.data.active !== true) {
+          throw createHttpError(
+            403,
+            "Tu cuenta de empleado está pausada por el titular del comercio.",
+            { code: "EMPLOYEE_PAUSED" }
+          );
+        }
+        ownerUid = String(empDoc.data.cuenta_padre_id).replace(/[^a-zA-Z0-9_-]/g, "");
+        if (options.endpointKind === "invoice") {
+          const purPerm = (empDoc.data.granularPermissions as Record<string, Record<string, unknown>> | undefined)?.purchases;
+          if (purPerm && purPerm.register === false) {
+            throw createHttpError(
+              403,
+              "Tu usuario no tiene permiso granular para escanear facturas de compra.",
+              { code: "PERMISSION_DENIED" }
+            );
+          }
+        }
+      }
+    }
+
+    if (!ownerUid) {
+      throw createHttpError(400, "Identificador de comercio inválido.", { code: "INVALID_TENANT" });
+    }
+
+    if (isSuperAdmin) {
+      return {
+        ownerUid,
+        bearerToken,
+        callerUid: authUser.uid,
+        callerEmail,
+        isSuperAdmin: true,
+        monthKey,
+        usageDocId: `${ownerUid}_${compactMonth}`,
+        existingUsage: null,
+        currentUsed: 0,
+        limit: 999999,
+        remaining: 999999,
+      };
+    }
+
+    const [tenantDoc, globalDoc] = await Promise.all([
+      firestoreRestGetDoc({
+        projectId: fsProjectId,
+        databaseId: fsDatabaseId,
+        bearerToken,
+        collectionPath: "saasTenants",
+        docId: ownerUid,
+      }),
+      options.checkPdfFeature || options.checkPhotoPurchaseFeature
+        ? firestoreRestGetDoc({
+            projectId: fsProjectId,
+            databaseId: fsDatabaseId,
+            bearerToken,
+            collectionPath: "saasPlatformConfig",
+            docId: "global",
+          }).catch(() => ({ exists: false, data: null }))
+        : Promise.resolve({ exists: false, data: null }),
+    ]);
+
+    if (!tenantDoc.exists || !tenantDoc.data) {
+      throw createHttpError(
+        403,
+        "Tu comercio aún no tiene una licencia habilitada para operar con IA.",
+        { code: "TENANT_INACTIVE" }
+      );
+    }
+
+    const tData = tenantDoc.data;
+    if (tData.status !== "active") {
+      throw createHttpError(
+        403,
+        tData.status === "pending"
+          ? "Tu cuenta está pendiente de aprobación del administrador."
+          : "Tu cuenta se encuentra suspendida temporalmente.",
+        { code: "TENANT_INACTIVE" }
+      );
+    }
+
+    const exp = String(tData.expiresAt || "").trim();
+    if (exp && /^\d{4}-\d{2}-\d{2}$/.test(exp) && exp < todayIso) {
+      throw createHttpError(
+        403,
+        `Tu licencia venció el ${exp}. Informá tu transferencia para renovar el servicio.`,
+        { code: "TENANT_EXPIRED", expiresAt: exp }
+      );
+    }
+
+    const mods = (tData.modules as Record<string, unknown> | undefined) || {};
+    if ((options.endpointKind === "label" || options.endpointKind === "list") && mods.inventory === false) {
+      throw createHttpError(
+        403,
+        "El módulo Inventario está desactivado para tu comercio.",
+        { code: "MODULE_DISABLED" }
+      );
+    }
+    if (options.endpointKind === "invoice" && mods.purchases === false) {
+      throw createHttpError(
+        403,
+        "El módulo Compras está desactivado para tu comercio.",
+        { code: "MODULE_DISABLED" }
+      );
+    }
+
+    const gData = (globalDoc.data as Record<string, unknown> | null) || null;
+    if (
+      options.checkPdfFeature &&
+      (gData?.disablePdfArticleImportGlobal === true || tData.disablePdfArticleImport === true)
+    ) {
+      throw createHttpError(
+        403,
+        "La importación de listas PDF/Imagen con IA está deshabilitada para tu comercio. Podés usar Excel/CSV.",
+        { code: "FEATURE_DISABLED" }
+      );
+    }
+    if (
+      options.checkPhotoPurchaseFeature &&
+      (gData?.disablePhotoPurchaseImportGlobal === true || tData.disablePhotoPurchaseImport === true)
+    ) {
+      throw createHttpError(
+        403,
+        "La lectura automática de facturas con IA está deshabilitada para tu comercio. Podés cargar la compra manualmente.",
+        { code: "FEATURE_DISABLED" }
+      );
+    }
+
+    const usageDocId = `${ownerUid}_${compactMonth}`;
+    const rawLimit = tData.limite_escaneos_mes;
+    const limit =
+      typeof rawLimit === "number" && Number.isFinite(rawLimit)
+        ? Math.max(0, Math.round(rawLimit))
+        : getDefaultAiLimitForPlan(tData.planId);
+
+    const usageDoc = await firestoreRestGetDoc({
+      projectId: fsProjectId,
+      databaseId: fsDatabaseId,
+      bearerToken,
+      collectionPath: "tenantAiUsage",
+      docId: usageDocId,
+    }).catch(() => ({ exists: false, data: null }));
+
+    const currentUsed =
+      usageDoc.exists && usageDoc.data
+        ? Math.max(0, Math.round(Number(usageDoc.data.usedScans) || 0))
+        : 0;
+    const remaining = Math.max(0, limit - currentUsed);
+
+    if (options.enforceQuota && currentUsed + options.unitsNeeded > limit) {
+      throw createHttpError(
+        429,
+        `Alcanzaste el cupo mensual de ${limit} escaneos IA de tu plan (usados: ${currentUsed}/${limit}). Usá carga manual, código de barras o Excel/CSV, o solicitá ampliación de cupo.`,
+        {
+          code: "QUOTA_EXCEEDED_MONTHLY",
+          usedScans: currentUsed,
+          limit,
+          remaining,
+          monthKey,
+        }
+      );
+    }
+
+    return {
+      ownerUid,
+      bearerToken,
+      callerUid: authUser.uid,
+      callerEmail,
+      isSuperAdmin: false,
+      monthKey,
+      usageDocId,
+      existingUsage: usageDoc.exists ? usageDoc.data : null,
+      currentUsed,
+      limit,
+      remaining,
+    };
+  }
+
+  async function recordTenantAiUsage(
+    ctx: AiAccessContext,
+    delta: { labelScans?: number; listPagesScanned?: number; invoicePagesScanned?: number }
+  ): Promise<{ usedScans: number; limit: number; remaining: number; monthKey: string }> {
+    const addLabel = Math.max(0, Math.round(delta.labelScans || 0));
+    const addList = Math.max(0, Math.round(delta.listPagesScanned || 0));
+    const addInvoice = Math.max(0, Math.round(delta.invoicePagesScanned || 0));
+    const totalDelta = addLabel + addList + addInvoice;
+
+    if (ctx.isSuperAdmin || totalDelta <= 0) {
+      return {
+        usedScans: ctx.currentUsed,
+        limit: ctx.limit,
+        remaining: ctx.remaining,
+        monthKey: ctx.monthKey,
+      };
+    }
+
+    const ex = ctx.existingUsage;
+    const nextUsed = Math.max(0, Math.round(Number(ex?.usedScans) || 0) + totalDelta);
+    const nextLabel = Math.max(0, Math.round(Number(ex?.labelScans) || 0) + addLabel);
+    const nextList = Math.max(0, Math.round(Number(ex?.listPagesScanned) || 0) + addList);
+    const nextInvoice = Math.max(0, Math.round(Number(ex?.invoicePagesScanned) || 0) + addInvoice);
+    const nowIso = new Date().toISOString();
+
+    const preserveCreatedAtIso =
+      ex && typeof ex.createdAt === "string" && ex.createdAt.trim()
+        ? ex.createdAt.trim()
+        : undefined;
+
+    try {
+      await firestoreRestCommitDoc({
+        projectId: fsProjectId,
+        databaseId: fsDatabaseId,
+        bearerToken: ctx.bearerToken,
+        collectionPath: "tenantAiUsage",
+        docId: ctx.usageDocId,
+        fields: {
+          id: jsToFirestoreValue(ctx.usageDocId),
+          ownerId: jsToFirestoreValue(ctx.ownerUid),
+          monthKey: jsToFirestoreValue(ctx.monthKey),
+          usedScans: jsToFirestoreValue(nextUsed),
+          labelScans: jsToFirestoreValue(nextLabel),
+          listPagesScanned: jsToFirestoreValue(nextList),
+          invoicePagesScanned: jsToFirestoreValue(nextInvoice),
+          lastScanAt: jsToFirestoreValue(nowIso),
+        },
+        preserveCreatedAtIso,
+      });
+    } catch (err) {
+      console.warn("Could not persist tenantAiUsage counter:", err instanceof Error ? err.message : err);
+    }
+
+    return {
+      usedScans: nextUsed,
+      limit: ctx.limit,
+      remaining: Math.max(0, ctx.limit - nextUsed),
+      monthKey: ctx.monthKey,
+    };
+  }
+
+  function handleAiAccessError(res: Response, error: unknown): boolean {
+    const errObj = error as { statusCode?: number; extra?: Record<string, unknown>; message?: string };
+    if (errObj && typeof errObj.statusCode === "number" && errObj.statusCode >= 400 && errObj.statusCode < 500) {
+      res.status(errObj.statusCode).json({
+        error: errObj.message || "Acceso denegado.",
+        ...(errObj.extra || {}),
+      });
+      return true;
+    }
+    return false;
+  }
+
   app.post("/api/wine/scan", requireAuth, aiRateLimiter, async (req: Request, res: Response) => {
     try {
       const { imageBase64, mimeType } = req.body as {
@@ -2293,6 +2737,11 @@ async function createAppServer() {
         res.status(413).json({ error: "La imagen excede el tamaño máximo permitido (12 MB)." });
         return;
       }
+      const aiCtx = await resolveAiServerAccess(req, {
+        endpointKind: "label",
+        unitsNeeded: 1,
+        enforceQuota: true,
+      });
       const ai = getAiClient();
 
       const promptParts = [
@@ -2337,6 +2786,16 @@ Campos:
         required: ["isWineLabel"],
       };
 
+      if (Date.now() < geminiHardCooldownUntil) {
+        const waitSec = Math.max(4, Math.ceil((geminiHardCooldownUntil - Date.now()) / 1000));
+        res.setHeader("Retry-After", String(waitSec));
+        res.status(429).json({
+          error:
+            "Se alcanzó temporalmente la cuota disponible de Gemini. Esperá unos segundos y reintentá, o habilitá facturación en tu clave de Gemini en Settings > Secrets.",
+        });
+        return;
+      }
+
       const candidateModels = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"] as const;
       let parsed: Record<string, unknown> = {};
       let lastErr: unknown = null;
@@ -2345,6 +2804,7 @@ Campos:
         const model = candidateModels[i];
         const isPrimaryLite = model === "gemini-3.1-flash-lite";
         try {
+          await waitForGeminiPacingSlot(450);
           const response = await ai.models.generateContent({
             model,
             contents: { parts: promptParts },
@@ -2383,7 +2843,21 @@ Campos:
         } catch (err) {
           lastErr = err;
           const info = isQuotaOrModelError(err);
-          if (!info.isQuota && !info.isModelNotFound && !info.isTransient) {
+          if (info.isQuota) {
+            noteGeminiQuotaError(info);
+            // Do not cascade into a second model when hard/daily quota is exhausted
+            if (!info.isRateLimitBurst) {
+              break;
+            }
+            if (i < candidateModels.length - 1) {
+              await new Promise((r) =>
+                setTimeout(r, Math.min(4500, Math.max(1800, info.retryAfterSeconds * 1000)))
+              );
+              continue;
+            }
+            break;
+          }
+          if (!info.isModelNotFound && !info.isTransient) {
             throw err;
           }
         }
@@ -2399,11 +2873,11 @@ Campos:
           return;
         }
         if (info.isQuota) {
-          res.setHeader("Retry-After", "4");
+          res.setHeader("Retry-After", String(info.retryAfterSeconds));
           res.status(429).json({
             error: info.isRateLimitBurst
               ? "Se alcanzó momentáneamente el límite por minuto de Gemini. Intentá nuevamente en unos segundos."
-              : "La clave de Gemini alcanzó su cuota disponible. Podés cargar vinos manualmente, usar Tiendas Web o verificar la cuota en Settings > Secrets.",
+              : "La clave de Gemini alcanzó su cuota disponible. Podés cargar artículos manualmente o activar facturación en Settings > Secrets.",
           });
           return;
         }
@@ -2417,12 +2891,15 @@ Campos:
       const fallbackNombre = [bodegaStr, varietalStr].filter(Boolean).join(" ").trim();
       let resolvedNombre = String(parsed.nombre || "").trim() || fallbackNombre;
 
+      const quota = await recordTenantAiUsage(aiCtx, { labelScans: 1 });
+
       if (!parsed.isWineLabel || !resolvedNombre) {
         res.json({
           isWineLabel: false,
           reason:
             String(parsed.reason || "").trim() ||
             "No se pudo leer la etiqueta automáticamente. Podés cargarla manualmente conservando esta foto.",
+          quota,
         });
         return;
       }
@@ -2471,8 +2948,10 @@ Campos:
       res.json({
         isWineLabel: true,
         wine,
+        quota,
       });
     } catch (error: unknown) {
+      if (handleAiAccessError(res, error)) return;
       console.error("Scan error:", error);
       const info = isQuotaOrModelError(error);
       if (info.isAuthError) {
@@ -2543,8 +3022,16 @@ Campos:
         return;
       }
 
-      const useAiFallback =
+      const enrichCtx = await resolveAiServerAccess(req, {
+        endpointKind: "enrich",
+        unitsNeeded: 0,
+        enforceQuota: false,
+      });
+      const requestedAiFallback =
         typeof allowAiFallback === "boolean" ? allowAiFallback : !fast;
+      const useAiFallback =
+        requestedAiFallback &&
+        (enrichCtx.isSuperAdmin || enrichCtx.currentUsed < enrichCtx.limit);
 
       const cacheKey = normalizeAsciiLower(
         JSON.stringify({
@@ -2592,6 +3079,7 @@ Campos:
 
       res.json(payload);
     } catch (error: unknown) {
+      if (handleAiAccessError(res, error)) return;
       console.error("Enrich error:", error);
       const message =
         error instanceof Error ? error.message : "Error al consultar vinotecas.";
@@ -2601,7 +3089,9 @@ Campos:
 
   app.post("/api/wine/import-list", requireAuth, aiRateLimiter, async (req: Request, res: Response) => {
     try {
-      const { fileBase64, mimeType, fileName, pageNumber, totalPages, ocrTextHint } = req.body as {
+      const { mode, rows, fileBase64, mimeType, fileName, pageNumber, totalPages, ocrTextHint } = req.body as {
+        mode?: string;
+        rows?: Array<{ i?: number; nombre?: string }>;
         fileBase64?: string;
         mimeType?: string;
         fileName?: string;
@@ -2609,6 +3099,118 @@ Campos:
         totalPages?: number;
         ocrTextHint?: string;
       };
+
+      if (mode === "classify_rows") {
+        if (!Array.isArray(rows) || rows.length === 0 || rows.length > 40) {
+          res.status(400).json({
+            error: "Se requieren entre 1 y 40 filas por lote para clasificar con IA.",
+          });
+          return;
+        }
+        const safeRows = rows.map((r, idx) => ({
+          i: typeof r?.i === "number" && Number.isFinite(r.i) ? Math.round(r.i) : idx,
+          nombre: String(r?.nombre || "").trim().slice(0, 180),
+        }));
+
+        const aiCtx = await resolveAiServerAccess(req, {
+          endpointKind: "list",
+          unitsNeeded: 1,
+          checkPdfFeature: false,
+          enforceQuota: true,
+        });
+        const ai = getAiClient();
+
+        const classifySchema = {
+          type: Type.OBJECT,
+          properties: {
+            items: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  i: { type: Type.INTEGER },
+                  marca: { type: Type.STRING },
+                  categoria: { type: Type.STRING },
+                  varietal: { type: Type.STRING },
+                },
+                required: ["i", "marca", "categoria"],
+              },
+            },
+          },
+          required: ["items"],
+        };
+
+        const classifyPrompt = `Clasificá este lote compacto de productos de vinoteca/almacén en JSON exacto.
+Categorías permitidas: Tinto, Blanco, Rosado, Espumante, Dulce, Vermut, Cerveza, Gin, Whisky, Vodka, Ron, Licor, Aperitivo, Tequila, Gaseosa, Agua, Almacén, Tabaquería, Combo, Otro.
+Reglas:
+- Deduce la MARCA o BODEGA real desde la descripción (ej: "DV Catena Malbec" -> marca "Catena Zapata"). Nunca uses rubros genéricos ("Vinos", "Ofertas") como marca.
+- Si corresponde a vino o cerveza, extraé varietal/estilo breve (Malbec, Cabernet Sauvignon, IPA, Lager, Extra Brut, etc.); sino "".
+- Mantené el índice "i" original de cada fila.
+
+Filas:
+${JSON.stringify(safeRows)}`;
+
+        let classifyText = "";
+        let lastClassifyErr: unknown = null;
+        for (const model of ["gemini-4-hydrogen", "gemini-3.5-flash-lite"] as const) {
+          try {
+            await waitForGeminiPacingSlot(350);
+            const response = await ai.models.generateContent({
+              model,
+              contents: classifyPrompt,
+              config: {
+                systemInstruction:
+                  "Sos un clasificador compacto de catálogo argentino de bebidas y alimentos. Devolvés únicamente JSON válido y conciso.",
+                responseMimeType: "application/json",
+                responseSchema: classifySchema,
+                maxOutputTokens: 4096,
+                abortSignal: AbortSignal.timeout(40000),
+                thinkingConfig: {
+                  thinkingLevel:
+                    model === "gemini-3.5-flash-lite" ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+                },
+              },
+            });
+            classifyText = (response.text ?? "{}").trim();
+            lastClassifyErr = null;
+            break;
+          } catch (err) {
+            lastClassifyErr = err;
+            const info = isQuotaOrModelError(err);
+            if (!info.isModelNotFound && !info.isTransient) {
+              break;
+            }
+          }
+        }
+
+        if (lastClassifyErr) {
+          throw lastClassifyErr;
+        }
+
+        const parsedCompact = safeParseImportedListJson(classifyText) as {
+          items?: Array<{ i?: number; marca?: string; categoria?: string; varietal?: string }>;
+        };
+        const outItems = (parsedCompact.items || []).map((it, idx) => {
+          const safeIdx = typeof it.i === "number" && Number.isFinite(it.i) ? Math.round(it.i) : idx;
+          const rowRef = safeRows.find((r) => r.i === safeIdx)?.nombre || "";
+          const marca = String(it.marca || "").replace(/[<>]/g, "").trim().slice(0, 150);
+          const varietal = String(it.varietal || "").replace(/[<>]/g, "").trim().slice(0, 120);
+          const categoria = normalizeBeverageCategory(
+            String(it.categoria || "").trim(),
+            `${rowRef} ${varietal} ${marca}`
+          );
+          return {
+            i: safeIdx,
+            marca,
+            categoria,
+            varietal,
+          };
+        });
+
+        const quota = await recordTenantAiUsage(aiCtx, { listPagesScanned: 1 });
+        res.json({ items: outItems, quota });
+        return;
+      }
 
       if (!fileBase64 || typeof fileBase64 !== "string" || !mimeType || typeof mimeType !== "string") {
         res.status(400).json({
@@ -2639,6 +3241,12 @@ Campos:
         });
         return;
       }
+      const aiCtx = await resolveAiServerAccess(req, {
+        endpointKind: "list",
+        unitsNeeded: 1,
+        checkPdfFeature: isPdf || isImage,
+        enforceQuota: true,
+      });
       const ai = getAiClient();
 
       const parseArgentineNumberLoose = (val: unknown): number | null => {
@@ -2791,14 +3399,14 @@ REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
           : ""
       }${
         ocrTextHint && ocrTextHint.trim()
-          ? `\n\nTEXTO OCR AUXILIAR DE ESTA PÁGINA (usalo como apoyo exacto para EANs, códigos y nombres):\n${ocrTextHint.slice(0, 6000)}`
+          ? `\n\nTEXTO OCR AUXILIAR DE ESTA PÁGINA (usalo como apoyo exacto para EANs, códigos y nombres):\n${ocrTextHint.slice(0, 12000)}`
           : ""
       }`;
 
       const promptParts = isTextTable
         ? [
             {
-              text: `${promptInstructions}\n\nCONTENIDO TABULAR DE LA LISTA:\n${fileBase64.slice(0, 32000)}`,
+              text: `${promptInstructions}\n\nCONTENIDO TABULAR DE LA LISTA:\n${fileBase64.slice(0, 65000)}`,
             },
           ]
         : [
@@ -2827,6 +3435,7 @@ REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
         costoCaja: { type: Type.NUMBER, nullable: true },
         unidadesPorCaja: { type: Type.INTEGER, nullable: true },
         precio: { type: Type.NUMBER, nullable: true },
+        precioMayorista: { type: Type.NUMBER, nullable: true },
         precioSugeridoBodega: { type: Type.NUMBER, nullable: true },
         discountPct: { type: Type.NUMBER, nullable: true },
         priceBasis: { type: Type.STRING },
@@ -2854,60 +3463,82 @@ REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
         required: ["items"],
       };
 
+      if (Date.now() < geminiHardCooldownUntil) {
+        const waitSec = Math.max(5, Math.ceil((geminiHardCooldownUntil - Date.now()) / 1000));
+        res.setHeader("Retry-After", String(waitSec));
+        res.status(429).json({
+          error:
+            "Se alcanzó temporalmente la cuota disponible de Gemini. Esperá unos segundos y presioná 'Reintentar', o activá facturación en Settings > Secrets.",
+        });
+        return;
+      }
+
       const candidateModels = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"] as const;
       let responseText = "";
       let lastErr: unknown = null;
 
-      // Try models with backoff between attempts, and up to 2 passes if 429 occurs
-      const maxPasses = 2;
-      outerLoop: for (let pass = 0; pass < maxPasses; pass++) {
-        for (const model of candidateModels) {
-          const tStart = Date.now();
-          try {
-            const isLite = model === "gemini-3.1-flash-lite";
-            const response = await ai.models.generateContent({
-              model,
-              contents: { parts: promptParts },
-              config: {
-                systemInstruction:
-                  "Sos un extractor experto de listas y catálogos argentinos de vinos, bebidas, alimentos y estuches en JSON exacto. Distinguí con precisión EAN vs código interno, Costo vs Sugerido, C/IVA vs SIN IVA, precios tachados vs precio con descuento, y SIN STOCK/Consultar.",
-                responseMimeType: "application/json",
-                responseSchema,
-                abortSignal: AbortSignal.timeout(52000),
-                thinkingConfig: {
-                  thinkingLevel: isLite
-                    ? ThinkingLevel.MINIMAL
-                    : ThinkingLevel.LOW,
-                },
+      // Single pass across candidate models with pacing + mediaResolution control to prevent multiplying 429 quota bursts
+      for (let i = 0; i < candidateModels.length; i++) {
+        const model = candidateModels[i];
+        const tStart = Date.now();
+        try {
+          const isLite = model === "gemini-3.1-flash-lite";
+          await waitForGeminiPacingSlot(600);
+          const response = await ai.models.generateContent({
+            model,
+            contents: { parts: promptParts },
+            config: {
+              systemInstruction:
+                "Sos un extractor experto de listas y catálogos argentinos de vinos, bebidas, alimentos y estuches en JSON exacto. Distinguí con precisión EAN vs código interno, Costo vs Sugerido, Mayorista vs Minorista, C/IVA vs SIN IVA, precios tachados vs precio con descuento, y SIN STOCK/Consultar.",
+              responseMimeType: "application/json",
+              responseSchema,
+              maxOutputTokens: 16384,
+              ...(isImage
+                ? {
+                    mediaResolution: isLite
+                      ? MediaResolution.MEDIA_RESOLUTION_MEDIUM
+                      : MediaResolution.MEDIA_RESOLUTION_HIGH,
+                  }
+                : {}),
+              abortSignal: AbortSignal.timeout(55000),
+              thinkingConfig: {
+                thinkingLevel: isLite
+                  ? ThinkingLevel.MINIMAL
+                  : ThinkingLevel.LOW,
               },
-            });
-            responseText = (response.text ?? "{}").trim();
-            console.log(
-              `[import-list] ${model} (${normalizedMime}${pageHint}) succeeded in ${Date.now() - tStart}ms`
-            );
-            lastErr = null;
-            break outerLoop;
-          } catch (err) {
-            console.warn(
-              `[import-list] ${model} (${normalizedMime}) failed in ${Date.now() - tStart}ms:`,
-              err instanceof Error ? err.message : String(err)
-            );
-            lastErr = err;
-            const info = isQuotaOrModelError(err);
-            if (!info.isQuota && !info.isModelNotFound && !info.isTransient) {
-              throw err;
+            },
+          });
+          responseText = (response.text ?? "{}").trim();
+          console.log(
+            `[import-list] ${model} (${normalizedMime}${pageHint}) succeeded in ${Date.now() - tStart}ms`
+          );
+          lastErr = null;
+          break;
+        } catch (err) {
+          console.warn(
+            `[import-list] ${model} (${normalizedMime}) failed in ${Date.now() - tStart}ms:`,
+            err instanceof Error ? err.message : String(err)
+          );
+          lastErr = err;
+          const info = isQuotaOrModelError(err);
+          if (info.isQuota) {
+            noteGeminiQuotaError(info);
+            if (!info.isRateLimitBurst) {
+              break;
             }
-            if (info.isQuota || info.isTransient) {
-              // Pause before trying next candidate model to avoid instantly hitting quota again
-              await new Promise((r) => setTimeout(r, 1200 + Math.random() * 800));
+            if (i < candidateModels.length - 1) {
+              await new Promise((r) =>
+                setTimeout(r, Math.min(5000, Math.max(2000, info.retryAfterSeconds * 1000)))
+              );
+              continue;
             }
+            break;
           }
-        }
-        if (pass < maxPasses - 1 && lastErr) {
-          const info = isQuotaOrModelError(lastErr);
-          if (info.isQuota || info.isTransient) {
-            // Wait 2.2s before second round
-            await new Promise((r) => setTimeout(r, 2200));
+          if (!info.isModelNotFound && !info.isTransient) {
+            throw err;
+          }
+          if (i < candidateModels.length - 1) {
+            await new Promise((r) => setTimeout(r, 1200 + Math.random() * 600));
           }
         }
       }
@@ -2922,11 +3553,11 @@ REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
           return;
         }
         if (info.isQuota) {
-          res.setHeader("Retry-After", "4");
+          res.setHeader("Retry-After", String(info.retryAfterSeconds));
           res.status(429).json({
             error: info.isRateLimitBurst
               ? "Se alcanzó momentáneamente el límite por minuto de Gemini. Esperá unos segundos y presioná 'Reintentar'."
-              : "La clave de Gemini alcanzó su cuota disponible en este proyecto. Verificala en Settings > Secrets o importá planillas Excel/CSV/PDF digitales.",
+              : "La clave de Gemini alcanzó su cuota disponible en este proyecto. Verificala o activá facturación en Settings > Secrets, o importá planillas Excel/CSV/PDF digitales.",
           });
           return;
         }
@@ -2934,6 +3565,7 @@ REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
       }
 
       const parsed = safeParseImportedListJson(responseText) as {
+        truncated?: boolean;
         items?: Array<{
           nombre?: string;
           bodega?: string;
@@ -2948,6 +3580,7 @@ REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
           costoCaja?: number | string | null;
           unidadesPorCaja?: number | string | null;
           precio?: number | string | null;
+          precioMayorista?: number | string | null;
           precioSugeridoBodega?: number | string | null;
           discountPct?: number | string | null;
           priceBasis?: string;
@@ -2992,6 +3625,9 @@ REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
 
           const parsedPrecio = parseArgentineNumberLoose(raw.precio);
           const rawPrecio = parsedPrecio !== null ? Math.round(parsedPrecio) : null;
+          const parsedPrecioMayorista = parseArgentineNumberLoose(raw.precioMayorista);
+          const rawPrecioMayorista =
+            parsedPrecioMayorista !== null ? Math.round(parsedPrecioMayorista) : null;
 
           let rawCosto = parseArgentineNumberLoose(raw.costo);
           let rawCostoCaja = parseArgentineNumberLoose(raw.costoCaja);
@@ -3108,6 +3744,7 @@ REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
             costoCaja: rawCostoCaja,
             ...(unidadesPorCaja ? { unidadesPorCaja } : {}),
             precio: rawPrecio,
+            ...(rawPrecioMayorista !== null ? { precioMayorista: rawPrecioMayorista } : {}),
             precioSugeridoBodega: rawSugerido,
             ...(codigoBarra ? { codigoBarra } : {}),
             ...(codigoProveedor ? { codigoProveedor } : {}),
@@ -3121,11 +3758,16 @@ REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
         })
         .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
+      const quota = await recordTenantAiUsage(aiCtx, { listPagesScanned: 1 });
+
       res.json({
         totalFound: items.length,
         items,
+        quota,
+        truncated: Boolean(parsed.truncated),
       });
     } catch (error: unknown) {
+      if (handleAiAccessError(res, error)) return;
       console.error("List import error:", error);
       const info = isQuotaOrModelError(error);
       if (info.isAuthError) {
@@ -3225,6 +3867,13 @@ REGLAS CRÍTICAS (PARA LISTAS ARGENTINAS DE BODEGAS Y DISTRIBUIDORAS):
         });
         return;
       }
+
+      const aiCtx = await resolveAiServerAccess(req, {
+        endpointKind: "invoice",
+        unitsNeeded: normalizedPages.length,
+        checkPhotoPurchaseFeature: true,
+        enforceQuota: true,
+      });
 
       const parseInvoiceNumber = (val: unknown): number | null => {
         if (typeof val === "number") {
@@ -3489,14 +4138,26 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
         required: ["supplier", "receipt", "items", "taxes", "summary"],
       };
 
+      if (Date.now() < geminiHardCooldownUntil) {
+        const waitSec = Math.max(5, Math.ceil((geminiHardCooldownUntil - Date.now()) / 1000));
+        res.setHeader("Retry-After", String(waitSec));
+        res.status(429).json({
+          error:
+            "Se alcanzó temporalmente la cuota disponible de Gemini. Esperá unos segundos y reintentá, o activá facturación en Settings > Secrets.",
+        });
+        return;
+      }
+
       const ai = getAiClient();
       const candidateModels = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"] as const;
       let responseText = "";
       let lastErr: unknown = null;
 
-      for (const model of candidateModels) {
+      for (let i = 0; i < candidateModels.length; i++) {
+        const model = candidateModels[i];
         const isHydrogen = model === "gemini-4-hydrogen";
         try {
+          await waitForGeminiPacingSlot(550);
           const response = await ai.models.generateContent({
             model,
             contents: { parts },
@@ -3520,10 +4181,23 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
         } catch (err) {
           lastErr = err;
           const info = isQuotaOrModelError(err);
-          if (!info.isQuota && !info.isModelNotFound && !info.isTransient) {
+          if (info.isQuota) {
+            noteGeminiQuotaError(info);
+            if (!info.isRateLimitBurst) {
+              break;
+            }
+            if (i < candidateModels.length - 1) {
+              await new Promise((r) =>
+                setTimeout(r, Math.min(5000, Math.max(2000, info.retryAfterSeconds * 1000)))
+              );
+              continue;
+            }
+            break;
+          }
+          if (!info.isModelNotFound && !info.isTransient) {
             throw err;
           }
-          if (info.isQuota || info.isTransient) {
+          if (i < candidateModels.length - 1) {
             await new Promise((r) => setTimeout(r, 1500));
           }
         }
@@ -3539,11 +4213,11 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
           return;
         }
         if (info.isQuota) {
-          res.setHeader("Retry-After", "4");
+          res.setHeader("Retry-After", String(info.retryAfterSeconds));
           res.status(429).json({
             error: info.isRateLimitBurst
               ? "Se alcanzó momentáneamente el límite por minuto de Gemini. Intentá nuevamente en unos segundos."
-              : "La clave de Gemini alcanzó su cuota disponible en este proyecto. Verificala en Settings > Secrets.",
+              : "La clave de Gemini alcanzó su cuota disponible en este proyecto. Verificala o activá facturación en Settings > Secrets.",
           });
           return;
         }
@@ -3756,6 +4430,10 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
         warnings.push("No se detectaron renglones de productos claros; podés revisarlos o tomar otra foto con mejor luz.");
       }
 
+      const quota = await recordTenantAiUsage(aiCtx, {
+        invoicePagesScanned: normalizedPages.length,
+      });
+
       res.json({
         supplier: {
           name: String(rawSup.name || "").trim().slice(0, 140),
@@ -3782,8 +4460,10 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
           printedTotal,
         },
         warnings,
+        quota,
       });
     } catch (error: unknown) {
+      if (handleAiAccessError(res, error)) return;
       console.error("Invoice scan error:", error);
       const info = isQuotaOrModelError(error);
       if (info.isAuthError) {
@@ -3819,6 +4499,11 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
 
   app.post("/api/wine/images", requireAuth, standardRateLimiter, async (req: Request, res: Response) => {
     try {
+      await resolveAiServerAccess(req, {
+        endpointKind: "images",
+        unitsNeeded: 0,
+        enforceQuota: false,
+      });
       const {
         query = "",
         nombre = "",
@@ -3895,6 +4580,7 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
 
       res.json(payload);
     } catch (error: unknown) {
+      if (handleAiAccessError(res, error)) return;
       console.error("Image search error:", error);
       const message =
         error instanceof Error ? error.message : "Error al buscar imágenes.";
@@ -4331,6 +5017,675 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
       res.status(500).json({
         error: "Ocurrió un error al generar el enlace corto.",
       });
+    }
+  });
+
+  // ---------- AFIP / ARCA Independent Fiscal Invoicing Routes ----------
+  // Reuses fsProjectId, fsDatabaseId, and extractBearerToken defined above.
+
+  async function resolveArcaServerContext(
+    req: Request,
+    requestedOwnerUid: string,
+    action: "configure" | "issue" | "creditNote"
+  ): Promise<{ ownerUid: string; bearerToken: string; callerUid: string; callerEmail: string; isSuperAdmin: boolean }> {
+    const authUser = (req as AuthenticatedRequest).authUser;
+    const bearerToken = extractBearerToken(req);
+    if (!authUser || !bearerToken) {
+      throw Object.assign(new Error("Sesión no autenticada."), { statusCode: 401 });
+    }
+    const cleanOwnerUid = String(requestedOwnerUid || authUser.uid)
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, "");
+    if (!cleanOwnerUid) {
+      throw Object.assign(new Error("Identificador de comercio inválido."), { statusCode: 400 });
+    }
+    const isSuperAdmin = Boolean(authUser.isSuperAdmin);
+
+    if (!isSuperAdmin && authUser.uid !== cleanOwnerUid) {
+      const empEmail = authUser.email.toLowerCase();
+      const empDoc = await firestoreRestGetDoc({
+        projectId: fsProjectId,
+        databaseId: fsDatabaseId,
+        bearerToken,
+        collectionPath: "employeeDirectory",
+        docId: empEmail,
+      });
+      const emp = empDoc.data;
+      if (!empDoc.exists || !emp || emp.active !== true || emp.cuenta_padre_id !== cleanOwnerUid) {
+        throw Object.assign(new Error("No tenés autorización para operar en este comercio."), { statusCode: 403 });
+      }
+      const gp = (emp.granularPermissions as Record<string, Record<string, unknown>> | undefined)?.arcaFiscal;
+      const defaultAllowed = action === "issue";
+      const actionAllowed = typeof gp?.[action] === "boolean" ? Boolean(gp[action]) : defaultAllowed;
+      if (!actionAllowed) {
+        throw Object.assign(new Error("Tu usuario no tiene permiso granular para esta acción fiscal."), { statusCode: 403 });
+      }
+    }
+
+    const tenantDoc = await firestoreRestGetDoc({
+      projectId: fsProjectId,
+      databaseId: fsDatabaseId,
+      bearerToken,
+      collectionPath: "saasTenants",
+      docId: cleanOwnerUid,
+    });
+    const { todayIso } = getArgentinaDateAndMonthKey();
+    if (!isSuperAdmin) {
+      if (!tenantDoc.exists || !tenantDoc.data) {
+        throw Object.assign(new Error("Tu cuenta SaaS no está registrada como activa."), { statusCode: 403 });
+      }
+      if (tenantDoc.data.status !== "active") {
+        throw Object.assign(new Error("Tu cuenta SaaS debe estar activa para operar facturación ARCA."), { statusCode: 403 });
+      }
+      const exp = String(tenantDoc.data.expiresAt || "").trim();
+      if (exp && /^\d{4}-\d{2}-\d{2}$/.test(exp) && exp < todayIso) {
+        throw Object.assign(new Error(`Tu licencia SaaS venció el ${exp}. Renová tu plan para facturar.`), { statusCode: 403 });
+      }
+      const mods = tenantDoc.data.modules as Record<string, unknown> | undefined;
+      if (mods && mods.arcaFiscal === false) {
+        throw Object.assign(new Error("El módulo Facturación ARCA no está habilitado en tu plan."), { statusCode: 403 });
+      }
+    }
+
+    return {
+      ownerUid: cleanOwnerUid,
+      bearerToken,
+      callerUid: authUser.uid,
+      callerEmail: authUser.email,
+      isSuperAdmin,
+    };
+  }
+
+  function buildArcaSecretFields(params: {
+    ownerUid: string;
+    environment: ArcaEnvironment;
+    existing: Record<string, unknown> | null;
+    encryptedKey?: EncryptedEnvelope;
+    encryptedApiToken?: EncryptedEnvelope;
+    certificatePem?: string;
+    certSubject?: string;
+    certSerial?: string;
+    certValidTo?: string;
+    apiProviderId?: ArcaApiProviderId;
+    apiProviderEndpoint?: string;
+  }) {
+    const merged: Record<string, unknown> = {
+      ...(params.existing || {}),
+      ownerId: params.ownerUid,
+      environment: params.environment,
+    };
+    if (params.encryptedKey) merged.encryptedKey = params.encryptedKey;
+    if (params.encryptedApiToken) merged.encryptedApiToken = params.encryptedApiToken;
+    if (params.certificatePem !== undefined) merged.certificatePem = params.certificatePem;
+    if (params.certSubject !== undefined) merged.certSubject = params.certSubject;
+    if (params.certSerial !== undefined) merged.certSerial = params.certSerial;
+    if (params.certValidTo !== undefined) merged.certValidTo = params.certValidTo;
+    if (params.apiProviderId !== undefined) merged.apiProviderId = params.apiProviderId;
+    if (params.apiProviderEndpoint !== undefined) merged.apiProviderEndpoint = params.apiProviderEndpoint;
+    delete merged.createdAt;
+    delete merged.updatedAt;
+
+    const fields: Record<string, ReturnType<typeof jsToFirestoreValue>> = {};
+    for (const [k, v] of Object.entries(merged)) {
+      if (v !== undefined) {
+        fields[k] = jsToFirestoreValue(v);
+      }
+    }
+    return fields;
+  }
+
+  app.post("/api/arca/generate-csr", requireAuth, standardRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        ownerUid?: string;
+        cuit?: string;
+        razonSocial?: string;
+        cnAlias?: string;
+        environment?: ArcaEnvironment;
+      };
+      const ctx = await resolveArcaServerContext(req, body.ownerUid || "", "configure");
+      if (!ctx.isSuperAdmin && ctx.callerUid !== ctx.ownerUid) {
+        res.status(403).json({ error: "Solo el titular puede generar claves fiscales ARCA." });
+        return;
+      }
+
+      const environment: ArcaEnvironment =
+        body.environment === "produccion" ? "produccion" : "homologacion";
+      const { privateKeyPem, csrPem } = await generateRsaKeyAndCsr({
+        cuit: String(body.cuit || ""),
+        razonSocial: String(body.razonSocial || ""),
+        cnAlias: String(body.cnAlias || "CavaScanPOS"),
+      });
+
+      const encryptedKey = await encryptVaultSecret(privateKeyPem);
+      const existingSecret = await firestoreRestGetDoc({
+        projectId: fsProjectId,
+        databaseId: fsDatabaseId,
+        bearerToken: ctx.bearerToken,
+        collectionPath: "arcaSecrets",
+        docId: ctx.ownerUid,
+      });
+
+      const fields = buildArcaSecretFields({
+        ownerUid: ctx.ownerUid,
+        environment,
+        existing: existingSecret.data,
+        encryptedKey,
+      });
+
+      await firestoreRestCommitDoc({
+        projectId: fsProjectId,
+        databaseId: fsDatabaseId,
+        bearerToken: ctx.bearerToken,
+        collectionPath: "arcaSecrets",
+        docId: ctx.ownerUid,
+        fields,
+        preserveCreatedAtIso:
+          typeof existingSecret.data?.createdAt === "string"
+            ? existingSecret.data.createdAt
+            : undefined,
+      });
+
+      res.json({
+        ok: true,
+        csrPem,
+        hasPrivateKey: true,
+        environment,
+      });
+    } catch (error: unknown) {
+      const status =
+        error && typeof error === "object" && "statusCode" in error && typeof error.statusCode === "number"
+          ? error.statusCode
+          : 400;
+      const msg = error instanceof Error ? error.message : "No se pudo generar la solicitud CSR.";
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post("/api/arca/credentials/direct", requireAuth, standardRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        ownerUid?: string;
+        environment?: ArcaEnvironment;
+        cuit?: string;
+        certificatePem?: string;
+        privateKeyPem?: string;
+      };
+      const ctx = await resolveArcaServerContext(req, body.ownerUid || "", "configure");
+      if (!ctx.isSuperAdmin && ctx.callerUid !== ctx.ownerUid) {
+        res.status(403).json({ error: "Solo el titular puede cargar credenciales ARCA." });
+        return;
+      }
+
+      const certPem = String(body.certificatePem || "").trim();
+      const manualKeyPem = String(body.privateKeyPem || "").trim();
+      if (!certPem && !manualKeyPem) {
+        res.status(400).json({ error: "Subí al menos el archivo .crt de ARCA o una clave privada .key." });
+        return;
+      }
+
+      const environment: ArcaEnvironment =
+        body.environment === "produccion" ? "produccion" : "homologacion";
+      const existingSecret = await firestoreRestGetDoc({
+        projectId: fsProjectId,
+        databaseId: fsDatabaseId,
+        bearerToken: ctx.bearerToken,
+        collectionPath: "arcaSecrets",
+        docId: ctx.ownerUid,
+      });
+
+      let encryptedKey = existingSecret.data?.encryptedKey as EncryptedEnvelope | undefined;
+      let keyToVerify = manualKeyPem;
+      if (manualKeyPem) {
+        if (!manualKeyPem.includes("PRIVATE KEY")) {
+          res.status(400).json({ error: "El archivo .key no parece una clave privada PEM válida." });
+          return;
+        }
+        encryptedKey = await encryptVaultSecret(manualKeyPem);
+      } else if (encryptedKey?.ciphertext) {
+        keyToVerify = await decryptVaultSecret(encryptedKey);
+      }
+
+      let certMeta: {
+        subject: string;
+        serialNumber: string;
+        validToIso: string;
+        cuitMatched: boolean;
+      } | null = null;
+
+      if (certPem) {
+        certMeta = inspectX509Certificate({
+          certificatePem: certPem,
+          privateKeyPem: keyToVerify || undefined,
+          expectedCuit: String(body.cuit || ""),
+        });
+      }
+
+      const fields = buildArcaSecretFields({
+        ownerUid: ctx.ownerUid,
+        environment,
+        existing: existingSecret.data,
+        ...(encryptedKey ? { encryptedKey } : {}),
+        ...(certPem ? { certificatePem: certPem } : {}),
+        ...(certMeta
+          ? {
+              certSubject: certMeta.subject,
+              certSerial: certMeta.serialNumber,
+              certValidTo: certMeta.validToIso,
+            }
+          : {}),
+      });
+
+      await firestoreRestCommitDoc({
+        projectId: fsProjectId,
+        databaseId: fsDatabaseId,
+        bearerToken: ctx.bearerToken,
+        collectionPath: "arcaSecrets",
+        docId: ctx.ownerUid,
+        fields,
+        preserveCreatedAtIso:
+          typeof existingSecret.data?.createdAt === "string"
+            ? existingSecret.data.createdAt
+            : undefined,
+      });
+
+      res.json({
+        ok: true,
+        hasPrivateKey: Boolean(encryptedKey?.ciphertext),
+        hasCertificate: Boolean(certPem || existingSecret.data?.certificatePem),
+        certSubject: certMeta?.subject ?? String(existingSecret.data?.certSubject || ""),
+        certSerial: certMeta?.serialNumber ?? String(existingSecret.data?.certSerial || ""),
+        certValidTo: certMeta?.validToIso ?? String(existingSecret.data?.certValidTo || ""),
+        cuitMatched: certMeta ? certMeta.cuitMatched : true,
+      });
+    } catch (error: unknown) {
+      const status =
+        error && typeof error === "object" && "statusCode" in error && typeof error.statusCode === "number"
+          ? error.statusCode
+          : 400;
+      const msg = error instanceof Error ? error.message : "No se pudieron guardar las credenciales ARCA.";
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post("/api/arca/credentials/api-provider", requireAuth, standardRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        ownerUid?: string;
+        environment?: ArcaEnvironment;
+        providerId?: ArcaApiProviderId;
+        endpoint?: string;
+        apiToken?: string;
+      };
+      const ctx = await resolveArcaServerContext(req, body.ownerUid || "", "configure");
+      if (!ctx.isSuperAdmin && ctx.callerUid !== ctx.ownerUid) {
+        res.status(403).json({ error: "Solo el titular puede configurar credenciales de proveedor API." });
+        return;
+      }
+
+      const providerId: ArcaApiProviderId =
+        body.providerId === "tusfacturas" || body.providerId === "custom_rest"
+          ? body.providerId
+          : "afipsdk";
+      const cleanToken = String(body.apiToken || "").trim();
+      const cleanEndpoint = String(body.endpoint || "").trim().slice(0, 300);
+
+      if (!cleanToken) {
+        res.status(400).json({ error: "Ingresá el API Token o clave de acceso del proveedor." });
+        return;
+      }
+      if (providerId === "custom_rest") {
+        if (!cleanEndpoint) {
+          res.status(400).json({ error: "Ingresá la URL HTTPS del endpoint personalizado." });
+          return;
+        }
+        await assertSafePublicUrl(cleanEndpoint);
+      }
+
+      const environment: ArcaEnvironment =
+        body.environment === "produccion" ? "produccion" : "homologacion";
+      const encryptedApiToken = await encryptVaultSecret(cleanToken);
+      const existingSecret = await firestoreRestGetDoc({
+        projectId: fsProjectId,
+        databaseId: fsDatabaseId,
+        bearerToken: ctx.bearerToken,
+        collectionPath: "arcaSecrets",
+        docId: ctx.ownerUid,
+      });
+
+      const fields = buildArcaSecretFields({
+        ownerUid: ctx.ownerUid,
+        environment,
+        existing: existingSecret.data,
+        encryptedApiToken,
+        apiProviderId: providerId,
+        apiProviderEndpoint: cleanEndpoint,
+      });
+
+      await firestoreRestCommitDoc({
+        projectId: fsProjectId,
+        databaseId: fsDatabaseId,
+        bearerToken: ctx.bearerToken,
+        collectionPath: "arcaSecrets",
+        docId: ctx.ownerUid,
+        fields,
+        preserveCreatedAtIso:
+          typeof existingSecret.data?.createdAt === "string"
+            ? existingSecret.data.createdAt
+            : undefined,
+      });
+
+      res.json({ ok: true, hasApiToken: true, providerId });
+    } catch (error: unknown) {
+      const status =
+        error && typeof error === "object" && "statusCode" in error && typeof error.statusCode === "number"
+          ? error.statusCode
+          : 400;
+      const msg = error instanceof Error ? error.message : "No se pudo guardar el token del proveedor API.";
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post("/api/arca/test-connection", requireAuth, standardRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { ownerUid?: string };
+      const ctx = await resolveArcaServerContext(req, body.ownerUid || "", "configure");
+
+      const [cfgDoc, secDoc] = await Promise.all([
+        firestoreRestGetDoc({
+          projectId: fsProjectId,
+          databaseId: fsDatabaseId,
+          bearerToken: ctx.bearerToken,
+          collectionPath: "arcaConfigs",
+          docId: ctx.ownerUid,
+        }),
+        firestoreRestGetDoc({
+          projectId: fsProjectId,
+          databaseId: fsDatabaseId,
+          bearerToken: ctx.bearerToken,
+          collectionPath: "arcaSecrets",
+          docId: ctx.ownerUid,
+        }),
+      ]);
+
+      if (!cfgDoc.exists || !cfgDoc.data) {
+        res.status(400).json({ error: "Primero guardá los datos fiscales del Paso 1 (CUIT y Punto de Venta)." });
+        return;
+      }
+
+      const cfg = cfgDoc.data;
+      const connectionMode = cfg.connectionMode === "api_provider" ? "api_provider" : "direct_cert";
+      const environment: ArcaEnvironment = cfg.environment === "produccion" ? "produccion" : "homologacion";
+      const cuit = cleanCuitDigits(String(cfg.cuit || ""));
+
+      if (!validateArgentineCuitServer(cuit)) {
+        res.status(400).json({ error: "El CUIT guardado no es válido." });
+        return;
+      }
+
+      if (connectionMode === "api_provider") {
+        const encTok = secDoc.data?.encryptedApiToken as EncryptedEnvelope | undefined;
+        if (!encTok?.ciphertext) {
+          res.status(400).json({ error: "Falta cargar y guardar el API Token del proveedor externo." });
+          return;
+        }
+        await decryptVaultSecret(encTok);
+        const endpoint =
+          cfg.apiProviderId === "tusfacturas"
+            ? "https://www.tusfacturas.app"
+            : cfg.apiProviderId === "custom_rest"
+              ? String(cfg.apiProviderEndpoint || "")
+              : "https://app.afipsdk.com";
+        if (endpoint) {
+          await assertSafePublicUrl(endpoint);
+        }
+        res.json({
+          ok: true,
+          message: `Token encriptado verificado y listo para proveedor ${String(cfg.apiProviderId || "afipsdk")} (${environment}).`,
+          lastCbteAuthorized: null,
+          pointsOfSale: [Number(cfg.pointOfSale || 1)],
+        });
+        return;
+      }
+
+      const certPem = String(secDoc.data?.certificatePem || "").trim();
+      const encKey = secDoc.data?.encryptedKey as EncryptedEnvelope | undefined;
+      if (!certPem || !encKey?.ciphertext) {
+        res.status(400).json({
+          error: "Faltan la clave privada (.key) o el certificado (.crt) de ARCA. Completá los Pasos 2 y 3.",
+        });
+        return;
+      }
+
+      const privateKeyPem = await decryptVaultSecret(encKey);
+      const result = await testDirectWsfeConnection({
+        ownerUid: ctx.ownerUid,
+        environment,
+        cuit,
+        pointOfSale: Number(cfg.pointOfSale || 1),
+        emitterCondition: (cfg.ivaCondition as ArcaEmitterIvaCondition) || "monotributo",
+        certificatePem: certPem,
+        privateKeyPem,
+      });
+      res.json(result);
+    } catch (error: unknown) {
+      const status =
+        error && typeof error === "object" && "statusCode" in error && typeof error.statusCode === "number"
+          ? error.statusCode
+          : 502;
+      const msg = error instanceof Error ? error.message : "No se pudo verificar la conexión con ARCA.";
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post("/api/arca/emit", requireAuth, standardRateLimiter, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        ownerUid?: string;
+        idempotencyKey?: string;
+        customerName?: string;
+        docTipo?: ArcaDocTipo;
+        docNro?: string;
+        condicionIvaReceptorId?: ArcaReceiverIvaId;
+        items?: Array<{
+          wineId?: string;
+          nombre?: string;
+          qty?: number;
+          unitPrice?: number;
+          lineTotal?: number;
+          vatRate?: number;
+        }>;
+        adjustmentAmount?: number;
+        total?: number;
+        isCreditNote?: boolean;
+        associatedInvoice?: {
+          id?: string;
+          cbteTipo?: ArcaCbteTipo;
+          pointOfSale?: number;
+          cbteNumero?: number;
+          cbteFch?: string;
+          cbteFormatted?: string;
+        };
+      };
+
+      const isCreditNote = Boolean(body.isCreditNote);
+      const ctx = await resolveArcaServerContext(
+        req,
+        body.ownerUid || "",
+        isCreditNote ? "creditNote" : "issue"
+      );
+
+      const idempotencyKey = String(body.idempotencyKey || "").trim().slice(0, 128);
+      if (!idempotencyKey) {
+        res.status(400).json({ error: "Falta clave de idempotencia fiscal." });
+        return;
+      }
+
+      // Check idempotency before requesting CAE from ARCA so double-clicks never double-invoice
+      const existingInv = await firestoreRestFindInvoiceByIdempotencyKey({
+        projectId: fsProjectId,
+        databaseId: fsDatabaseId,
+        bearerToken: ctx.bearerToken,
+        ownerUid: ctx.ownerUid,
+        idempotencyKey,
+      });
+      if (existingInv && existingInv.cae) {
+        res.json({
+          ok: true,
+          duplicate: true,
+          existingInvoice: existingInv,
+        });
+        return;
+      }
+
+      const [cfgDoc, secDoc] = await Promise.all([
+        firestoreRestGetDoc({
+          projectId: fsProjectId,
+          databaseId: fsDatabaseId,
+          bearerToken: ctx.bearerToken,
+          collectionPath: "arcaConfigs",
+          docId: ctx.ownerUid,
+        }),
+        firestoreRestGetDoc({
+          projectId: fsProjectId,
+          databaseId: fsDatabaseId,
+          bearerToken: ctx.bearerToken,
+          collectionPath: "arcaSecrets",
+          docId: ctx.ownerUid,
+        }),
+      ]);
+
+      if (!cfgDoc.exists || !cfgDoc.data) {
+        res.status(400).json({
+          error: "Configurá primero tus datos fiscales en la pestaña Facturación ARCA antes de emitir.",
+        });
+        return;
+      }
+
+      const cfg = cfgDoc.data;
+      const cuit = cleanCuitDigits(String(cfg.cuit || ""));
+      const environment: ArcaEnvironment = cfg.environment === "produccion" ? "produccion" : "homologacion";
+      const connectionMode = cfg.connectionMode === "api_provider" ? "api_provider" : "direct_cert";
+      const emitterCondition: ArcaEmitterIvaCondition =
+        cfg.ivaCondition === "responsable_inscripto" || cfg.ivaCondition === "exento"
+          ? cfg.ivaCondition
+          : "monotributo";
+      const pointOfSale = Math.max(1, Math.round(Number(cfg.pointOfSale || 1)));
+      const concepto = cfg.concepto === 2 || cfg.concepto === 3 ? cfg.concepto : 1;
+
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+      if (rawItems.length === 0) {
+        res.status(400).json({ error: "No hay ítems para facturar." });
+        return;
+      }
+
+      const docTipo: ArcaDocTipo = body.docTipo === 80 || body.docTipo === 96 ? body.docTipo : 99;
+      const condIva: ArcaReceiverIvaId =
+        body.condicionIvaReceptorId === 1 ||
+        body.condicionIvaReceptorId === 4 ||
+        body.condicionIvaReceptorId === 6
+          ? body.condicionIvaReceptorId
+          : 5;
+
+      const emitInput = {
+        ownerUid: ctx.ownerUid,
+        idempotencyKey,
+        customerName: String(body.customerName || "Consumidor Final").slice(0, 150),
+        docTipo,
+        docNro: String(body.docNro || "0"),
+        condicionIvaReceptorId: condIva,
+        items: rawItems.map((it) => ({
+          wineId: String(it.wineId || ""),
+          nombre: String(it.nombre || "Producto").slice(0, 200),
+          qty: Math.max(1, Math.round(Number(it.qty) || 1)),
+          unitPrice: Math.max(0, Number(it.unitPrice) || 0),
+          lineTotal: Math.max(0, Number(it.lineTotal) || 0),
+          vatRate: Number.isFinite(Number(it.vatRate)) ? Number(it.vatRate) : 21,
+        })),
+        adjustmentAmount: Number(body.adjustmentAmount) || 0,
+        total: Math.max(0, Number(body.total) || 0),
+        isCreditNote,
+        associatedInvoice: body.associatedInvoice?.cbteNumero
+          ? {
+              id: String(body.associatedInvoice.id || ""),
+              cbteTipo: (body.associatedInvoice.cbteTipo || 11) as ArcaCbteTipo,
+              pointOfSale: Number(body.associatedInvoice.pointOfSale || pointOfSale),
+              cbteNumero: Number(body.associatedInvoice.cbteNumero),
+              cbteFch: String(body.associatedInvoice.cbteFch || ""),
+              cbteFormatted: String(body.associatedInvoice.cbteFormatted || ""),
+            }
+          : undefined,
+      };
+
+      if (connectionMode === "api_provider") {
+        const encTok = secDoc.data?.encryptedApiToken as EncryptedEnvelope | undefined;
+        if (!encTok?.ciphertext) {
+          res.status(400).json({ error: "Falta configurar el API Token del proveedor en Conexión ARCA." });
+          return;
+        }
+        const apiToken = await decryptVaultSecret(encTok);
+        const authorized = await emitViaApiProvider({
+          providerId: (cfg.apiProviderId as ArcaApiProviderId) || "afipsdk",
+          endpoint: String(cfg.apiProviderEndpoint || ""),
+          apiToken,
+          environment,
+          cuit,
+          pointOfSale,
+          emitterCondition,
+          concepto,
+          input: emitInput,
+        });
+        res.json({ ok: true, duplicate: false, authorized });
+        return;
+      }
+
+      const certPem = String(secDoc.data?.certificatePem || "").trim();
+      const encKey = secDoc.data?.encryptedKey as EncryptedEnvelope | undefined;
+      if (!certPem || !encKey?.ciphertext) {
+        res.status(400).json({
+          error: "Faltan el certificado (.crt) o la clave privada (.key) en Conexión ARCA.",
+        });
+        return;
+      }
+
+      const privateKeyPem = await decryptVaultSecret(encKey);
+      const authorized = await emitDirectWsfeInvoice({
+        ownerUid: ctx.ownerUid,
+        environment,
+        cuit,
+        pointOfSale,
+        emitterCondition,
+        concepto,
+        certificatePem: certPem,
+        privateKeyPem,
+        input: emitInput,
+      });
+
+      res.json({ ok: true, duplicate: false, authorized });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : "No se pudo emitir el comprobante en ARCA.";
+      let status =
+        error && typeof error === "object" && "statusCode" in error && typeof error.statusCode === "number"
+          ? error.statusCode
+          : 502;
+      if (status === 502) {
+        const lower = msg.toLowerCase();
+        const isDeterministicValidationOrRejection =
+          lower.includes("no es válido") ||
+          lower.includes("debe tener") ||
+          lower.includes("debés asociar") ||
+          lower.includes("arca rechazó el comprobante") ||
+          lower.includes("arca devolvió error") ||
+          lower.includes("arca wsaa rechazó la autenticación") ||
+          lower.includes("no corresponde a la clave privada") ||
+          lower.includes("faltan el certificado") ||
+          lower.includes("falta configurar") ||
+          lower.includes("certificado venció");
+        if (isDeterministicValidationOrRejection) {
+          status = 422;
+        }
+      }
+      res.status(status).json({ error: msg });
     }
   });
 

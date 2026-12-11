@@ -1,11 +1,10 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   appendWinePriceHistoryIfChanged,
   getCategoryFieldProfile,
-  inferBeverageCategory,
-  type ExtractedImageBox,
   type ExtractedListItem,
   type ImageSearchApiResponse,
+  type ListImportDiagnostics,
   type ListImportItem,
   type WineItem,
 } from "../types/wine";
@@ -17,10 +16,34 @@ import {
 } from "../lib/enrichCache";
 import { normalizeBarcode } from "../lib/barcodeUtils";
 import {
-  findGlobalMatchForCandidate,
   findStrictInventoryDuplicate,
   normalizeGlobalText,
+  normalizeVolumeKey,
 } from "../lib/globalCatalog";
+import { autocompleteFromGlobalCatalog } from "../lib/globalCatalogV2";
+import { classifyEanOrSku, sanitizeDisplayText } from "../lib/catalogIdentity";
+import {
+  parseSpreadsheetWithSheetJS,
+  type ProviderColumnMapping,
+} from "../lib/importer/columnMapper";
+import {
+  parsePdfPriceListLines,
+  runLocalBrowserOcr,
+  stripRepeatedPdfHeaders,
+} from "../lib/importer/pdfPriceListParser";
+import {
+  classifyImportRowDiff,
+  computeImportQualityScore,
+} from "../lib/importer/cleaningAndClassifier";
+import { resolvePendingRowsWithAiFallback } from "../lib/importer/aiFallback";
+import {
+  buildDeterministicImportArticleId,
+  clearPausedImportCheckpoint,
+  executeSerialTenantImportBatches,
+  loadPausedImportCheckpoint,
+  type ImportBatchEntryInput,
+  type PausedImportCheckpointState,
+} from "../lib/importer/batchWriter";
 
 export type ListImportDuplicateMode = "update_existing" | "create_new";
 export type ListImportPriceMode = "as_extracted" | "cost_plus_margin" | "as_retail";
@@ -34,6 +57,7 @@ export function computeEffectiveImportPrices(
   costo: number | null;
   costoCaja: number | null;
   retailPrice: number | null;
+  wholesalePrice: number | null;
   suggestedPrice: number | null;
   isSuggestedOnly: boolean;
   isCalculatedFromCost: boolean;
@@ -43,6 +67,7 @@ export function computeEffectiveImportPrices(
       costo: null,
       costoCaja: null,
       retailPrice: null,
+      wholesalePrice: null,
       suggestedPrice: null,
       isSuggestedOnly: false,
       isCalculatedFromCost: false,
@@ -52,6 +77,11 @@ export function computeEffectiveImportPrices(
   const rawSuggested =
     ext.precioSugeridoBodega != null && Number.isFinite(ext.precioSugeridoBodega)
       ? Math.round(ext.precioSugeridoBodega)
+      : null;
+
+  const rawWholesale =
+    ext.precioMayorista != null && Number.isFinite(ext.precioMayorista)
+      ? Math.round(ext.precioMayorista)
       : null;
 
   const rawBoxCost =
@@ -66,6 +96,7 @@ export function computeEffectiveImportPrices(
         costo: ext.costo ?? null,
         costoCaja: rawBoxCost,
         retailPrice: Math.round(ext.precio),
+        wholesalePrice: rawWholesale,
         suggestedPrice: rawSuggested,
         isSuggestedOnly: false,
         isCalculatedFromCost: false,
@@ -76,6 +107,7 @@ export function computeEffectiveImportPrices(
       costo: null,
       costoCaja: null,
       retailPrice: unitAsRetail !== null ? Math.round(unitAsRetail) : null,
+      wholesalePrice: rawWholesale,
       suggestedPrice: rawSuggested,
       isSuggestedOnly: false,
       isCalculatedFromCost: false,
@@ -99,6 +131,7 @@ export function computeEffectiveImportPrices(
           ? Math.round(baseCost * ext.unidadesPorCaja * 100) / 100
           : null),
       retailPrice: computedRetail,
+      wholesalePrice: rawWholesale,
       suggestedPrice: rawSuggested,
       isSuggestedOnly: false,
       isCalculatedFromCost: baseCost !== null,
@@ -115,22 +148,52 @@ export function computeEffectiveImportPrices(
     costo: ext.costo ?? null,
     costoCaja: rawBoxCost,
     retailPrice,
+    wholesalePrice: rawWholesale,
     suggestedPrice: rawSuggested,
     isSuggestedOnly: ext.precio === null && rawSuggested !== null,
     isCalculatedFromCost: false,
   };
 }
 
+export interface BulkImportCommitProgress {
+  completed: number;
+  total: number;
+  batchIndex: number;
+  totalBatches: number;
+  label?: string;
+}
+
+export interface BulkImportCommitResult {
+  createdIds: string[];
+  updatedIds: string[];
+  skippedQuotaIds: Array<{ id: string; nombre: string; reason: string }>;
+  failedIds: Array<{ id: string; nombre: string; reason: string }>;
+}
+
 interface UseListImportOptions {
   existingWines: WineItem[];
-  onImportWine: (wine: WineItem) => void;
+  onImportWine: (wine: WineItem) => void | boolean | { ok: boolean; message?: string };
   onUpdateExistingWine?: (wine: WineItem) => void;
+  onBulkImportWines?: (
+    input: {
+      creates: WineItem[];
+      updates: WineItem[];
+    },
+    onProgress?: (progress: BulkImportCommitProgress) => void
+  ) => Promise<BulkImportCommitResult>;
   onContributeGlobalCatalog?: (wines: WineItem[]) => void;
+  tenantUid?: string | null;
+  maxArticulosImportacion?: number;
+  maxEscriturasDia?: number;
+  escriturasHoyCantidad?: number;
+  aiQuotaRemaining?: number;
+  isSuperAdmin?: boolean;
 }
 
 export interface ListImportStartOptions {
   searchMissingImages: boolean;
   enrichMissingPrices: boolean;
+  useLocalGlobalMatch?: boolean;
   importWithPrices?: boolean;
 }
 
@@ -147,7 +210,7 @@ function prepareImageDataUrlForListOcr(dataUrl: string): Promise<string> {
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
-      const maxDim = 1600;
+      const maxDim = 1360;
       const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
       const w = Math.max(1, Math.round(img.width * scale));
       const h = Math.max(1, Math.round(img.height * scale));
@@ -162,138 +225,11 @@ function prepareImageDataUrlForListOcr(dataUrl: string): Promise<string> {
       ctx.fillStyle = "#FFFFFF";
       ctx.fillRect(0, 0, w, h);
       ctx.drawImage(img, 0, 0, w, h);
-      resolve(canvas.toDataURL("image/jpeg", 0.82));
+      resolve(canvas.toDataURL("image/jpeg", 0.78));
     };
     img.onerror = () => resolve(dataUrl);
     img.src = dataUrl;
   });
-}
-
-function extractMimeFromDataUrl(dataUrl: string, fallback: string): string {
-  const match = dataUrl.match(/^data:([^;]+);base64,/i);
-  const raw = (match?.[1] || fallback).toLowerCase().trim();
-  return raw === "image/jpg" ? "image/jpeg" : raw;
-}
-
-function cropBoxFromImage(
-  sourceDataUrl: string,
-  box: ExtractedImageBox
-): Promise<string> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      const pad = 2;
-      const sx = Math.max(0, Math.floor(((box.xmin - pad) / 1000) * img.width));
-      const sy = Math.max(0, Math.floor(((box.ymin - pad) / 1000) * img.height));
-      const ex = Math.min(img.width, Math.ceil(((box.xmax + pad) / 1000) * img.width));
-      const ey = Math.min(img.height, Math.ceil(((box.ymax + pad) / 1000) * img.height));
-      const sw = ex - sx;
-      const sh = ey - sy;
-      if (sw < 20 || sh < 20) {
-        resolve("");
-        return;
-      }
-      const maxOut = 720;
-      const outScale = Math.min(1, maxOut / Math.max(sw, sh));
-      const dw = Math.max(1, Math.round(sw * outScale));
-      const dh = Math.max(1, Math.round(sh * outScale));
-      const canvas = document.createElement("canvas");
-      canvas.width = dw;
-      canvas.height = dh;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        resolve("");
-        return;
-      }
-      ctx.fillStyle = "#FFFFFF";
-      ctx.fillRect(0, 0, dw, dh);
-      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh);
-      resolve(canvas.toDataURL("image/jpeg", 0.88));
-    };
-    img.onerror = () => resolve("");
-    img.src = sourceDataUrl;
-  });
-}
-
-async function callImportListWithRetry(
-  bodyPayload: Record<string, unknown>,
-  signal: AbortSignal,
-  onStatusUpdate?: (status: string) => void,
-  maxRetries = 2
-): Promise<{
-  ok: boolean;
-  status: number;
-  payload: {
-    totalFound?: number;
-    items?: ExtractedListItem[];
-    error?: string;
-  };
-}> {
-  let lastStatus = 0;
-  let lastPayload: { totalFound?: number; items?: ExtractedListItem[]; error?: string } = {};
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      const res = await authFetch("/api/wine/import-list", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal,
-        body: JSON.stringify(bodyPayload),
-      });
-
-      lastStatus = res.status;
-      const rawBody = await res.text();
-      try {
-        lastPayload = rawBody ? (JSON.parse(rawBody) as typeof lastPayload) : {};
-      } catch {
-        lastPayload = {};
-      }
-
-      if (res.ok) {
-        return { ok: true, status: res.status, payload: lastPayload };
-      }
-
-      // If it's 429 (rate limit / quota) or 503 (transient overload), retry with backoff
-      if ((res.status === 429 || res.status === 503) && attempt < maxRetries) {
-        const retryHeader = res.headers.get("Retry-After");
-        const parsedSec = retryHeader ? parseInt(retryHeader, 10) : NaN;
-        const waitSec = Number.isFinite(parsedSec) && parsedSec > 0 && parsedSec <= 10
-          ? parsedSec
-          : 2.5 + attempt * 1.5;
-
-        if (onStatusUpdate) {
-          onStatusUpdate(
-            `Límite momentáneo alcanzado. Reintentando lectura en ${Math.round(waitSec)}s (intento ${attempt + 1}/${maxRetries})...`
-          );
-        }
-        await new Promise((r) => setTimeout(r, waitSec * 1000));
-        continue;
-      }
-
-      return { ok: false, status: res.status, payload: lastPayload };
-    } catch (err) {
-      if (attempt < maxRetries && !(err instanceof DOMException && err.name === "AbortError")) {
-        const waitSec = 2 + attempt * 1.5;
-        if (onStatusUpdate) {
-          onStatusUpdate(`Aguardando conexión para reintentar (${waitSec}s)...`);
-        }
-        await new Promise((r) => setTimeout(r, waitSec * 1000));
-        continue;
-      }
-      return {
-        ok: false,
-        status: 0,
-        payload: {
-          error:
-            err instanceof Error
-              ? err.message
-              : "Error de conexión al procesar el archivo.",
-        },
-      };
-    }
-  }
-
-  return { ok: false, status: lastStatus, payload: lastPayload };
 }
 
 export interface PdfInspectionInfo {
@@ -327,8 +263,10 @@ async function inspectPdfMetadata(file: File): Promise<PdfInspectionInfo | null>
       if (totalPages <= 0) return null;
       let totalSampleChars = 0;
       let sampleCount = 0;
-      for (const p of [1, Math.min(2, totalPages)]) {
-        if (p < 1 || p > totalPages) continue;
+      const samplePages = Array.from(
+        new Set([1, Math.min(2, totalPages), Math.min(3, totalPages)])
+      ).filter((p) => p >= 1 && p <= totalPages);
+      for (const p of samplePages) {
         const page = await pdfDoc.getPage(p);
         const tc = await page.getTextContent();
         const txt = tc.items
@@ -341,8 +279,8 @@ async function inspectPdfMetadata(file: File): Promise<PdfInspectionInfo | null>
         page.cleanup();
       }
       const avgChars = sampleCount > 0 ? totalSampleChars / sampleCount : 0;
-      // Heuristic: pure tabular wholesale text lists (like Mistral / Bouchee) have > 1400 chars/page
-      const looksTextOnly = avgChars >= 1400;
+      // Tabular/ERP exported PDFs typically carry >= 750 selectable text chars per page
+      const looksTextOnly = avgChars >= 750;
       return { file, totalPages, looksTextOnly };
     } finally {
       await pdfDoc.cleanup().catch(() => {});
@@ -395,26 +333,48 @@ async function renderPdfPagesToJpegs(
         );
         const page = await pdfDoc.getPage(pageNum);
         const tc = await page.getTextContent();
-        // Reconstruct lines roughly by Y coordinate for cleaner tabular hints
-        let lastY: number | null = null;
-        const textLines: string[] = [];
-        let currentLine: string[] = [];
+        // Reconstruct tabular rows cleanly by Y row bucket (top-to-bottom) and X (left-to-right)
+        const positionedTokens: Array<{ str: string; x: number; y: number }> = [];
         for (const item of tc.items as Array<{ str?: string; transform?: number[] }>) {
-          const str = typeof item.str === "string" ? item.str : "";
+          const str = typeof item.str === "string" ? item.str.trim() : "";
           if (!str) continue;
-          const y = Array.isArray(item.transform) ? Math.round(item.transform[5]) : null;
-          if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
-            if (currentLine.length > 0) textLines.push(currentLine.join(" ").trim());
-            currentLine = [str];
-          } else {
-            currentLine.push(str);
-          }
-          if (y !== null) lastY = y;
+          const x = Array.isArray(item.transform) ? Number(item.transform[4]) || 0 : 0;
+          const y = Array.isArray(item.transform) ? Number(item.transform[5]) || 0 : 0;
+          positionedTokens.push({ str, x, y });
         }
-        if (currentLine.length > 0) textLines.push(currentLine.join(" ").trim());
-        const ocrText = textLines.filter(Boolean).join("\n").slice(0, 14000);
+        positionedTokens.sort((a, b) => {
+          if (Math.abs(a.y - b.y) > 4) return b.y - a.y;
+          return a.x - b.x;
+        });
+        const textLines: string[] = [];
+        let lastRowY: number | null = null;
+        let currentRowTokens: Array<{ str: string; x: number }> = [];
+        const flushRow = () => {
+          if (currentRowTokens.length === 0) return;
+          currentRowTokens.sort((a, b) => a.x - b.x);
+          const line = currentRowTokens
+            .map((t) => t.str)
+            .join(" ")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (line) textLines.push(line);
+          currentRowTokens = [];
+        };
+        for (const tok of positionedTokens) {
+          if (lastRowY !== null && Math.abs(tok.y - lastRowY) > 4) {
+            flushRow();
+            lastRowY = tok.y;
+          } else if (lastRowY === null) {
+            lastRowY = tok.y;
+          }
+          currentRowTokens.push({ str: tok.str, x: tok.x });
+        }
+        flushRow();
 
-        if (range.textOnly && ocrText.length >= 250) {
+        // Preserve full reconstructed page text (never slice at 14k)
+        const ocrText = textLines.join("\n");
+
+        if (range.textOnly && ocrText.length >= 160) {
           rendered.push({ pageNumber: pageNum, dataUrl: "", ocrText });
           page.cleanup();
           continue;
@@ -422,7 +382,7 @@ async function renderPdfPagesToJpegs(
 
         const baseViewport = page.getViewport({ scale: 1 });
         const maxBase = Math.max(baseViewport.width, baseViewport.height, 1);
-        const scale = Math.min(2.6, Math.max(1.3, 1800 / maxBase));
+        const scale = Math.min(2.2, Math.max(1.2, 1400 / maxBase));
         const viewport = page.getViewport({ scale });
 
         const canvas = document.createElement("canvas");
@@ -441,7 +401,7 @@ async function renderPdfPagesToJpegs(
           viewport,
           background: "#FFFFFF",
         }).promise;
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.87);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.78);
         rendered.push({ pageNumber: pageNum, dataUrl, ocrText });
         page.cleanup();
         canvas.width = 0;
@@ -477,526 +437,64 @@ function dedupeWordsClient(text: string): string {
   return kept.join(" ");
 }
 
-function parseFlexibleArsNumber(raw: unknown): number | null {
-  if (typeof raw === "number") {
-    return Number.isFinite(raw) && raw > 0 ? Math.round(raw * 100) / 100 : null;
-  }
-  const str = String(raw ?? "")
-    .replace(/ars|\$/gi, "")
-    .replace(/\s+/g, "")
-    .trim();
-  if (!str) return null;
-
-  let normalized = str;
-  if (/^\d{1,3}(\.\d{3})+(,\d{1,2})?$/.test(str)) {
-    normalized = str.replace(/\./g, "").replace(",", ".");
-  } else if (/^\d{1,3}(,\d{3})+(\.\d{1,2})?$/.test(str)) {
-    normalized = str.replace(/,/g, "");
-  } else if (str.includes(",") && !str.includes(".")) {
-    normalized = str.replace(",", ".");
-  }
-
-  const parsed = Number(normalized);
-  if (!Number.isFinite(parsed) || parsed <= 0) return null;
-  return Math.round(parsed * 100) / 100;
+function createEmptyListImportDiagnostics(): ListImportDiagnostics {
+  return {
+    sourceKind: null,
+    totalPages: 0,
+    pagesProcessed: 0,
+    localParsedPages: 0,
+    localOcrPages: 0,
+    aiCallsCount: 0,
+    aiCacheHits: 0,
+    truncatedResponsesCount: 0,
+    rawExtractedCount: 0,
+    duplicateInInventoryCount: 0,
+    duplicateInBatchCount: 0,
+    skippedSheetOrHeaderRows: 0,
+    cleanedDiscardedCount: 0,
+    newCount: 0,
+    modifiedCount: 0,
+    unchangedCount: 0,
+    qualityScore: 100,
+    mappingFailed: false,
+    providerMappingKey: "",
+    lastSaveReport: null,
+  };
 }
 
-type SpreadsheetColKey =
-  | "nombre"
-  | "bodega"
-  | "varietal"
-  | "tipo"
-  | "cosecha"
-  | "region"
-  | "volumen"
-  | "codigoBarra"
-  | "costo"
-  | "costoCaja"
-  | "precio"
-  | "precioSugeridoBodega"
-  | "cantidad"
-  | "unidadesPorCaja"
-  | "notas";
-
-function classifySpreadsheetHeader(rawHeader: unknown): SpreadsheetColKey | null {
-  const h = normalizeGlobalText(String(rawHeader ?? "")).replace(/\s+/g, "");
-  if (!h) return null;
-
-  if (
-    h.includes("sugerido") ||
-    h.includes("pvp") ||
-    h.includes("preciobodega") ||
-    h === "lista"
-  ) {
-    return "precioSugeridoBodega";
-  }
-  if (
-    h.includes("costocaja") ||
-    h.includes("preciocaja") ||
-    h.includes("valorcaja") ||
-    h === "caja" ||
-    h.includes("bulto")
-  ) {
-    return "costoCaja";
-  }
-  if (h.includes("costo") || h.includes("compra") || h === "neto") {
-    return "costo";
-  }
-  if (
-    h.includes("precio") ||
-    h.includes("venta") ||
-    h.includes("minorista") ||
-    h === "valor" ||
-    h === "importe"
-  ) {
-    return "precio";
-  }
-  if (
-    h.includes("codigobarra") ||
-    h.includes("codbarra") ||
-    h.includes("barcode") ||
-    h.includes("ean") ||
-    h.includes("upc") ||
-    h === "codigo" ||
-    h === "sku" ||
-    h === "plu"
-  ) {
-    return "codigoBarra";
-  }
-  if (h.includes("unidadesporcaja") || h.includes("uxb") || h.includes("porcaja")) {
-    return "unidadesPorCaja";
-  }
-  if (
-    h.includes("cantidad") ||
-    h.includes("stock") ||
-    h.includes("existencia") ||
-    h === "cant" ||
-    h === "unidades"
-  ) {
-    return "cantidad";
-  }
-  if (
-    h === "nombre" ||
-    h === "producto" ||
-    h === "articulo" ||
-    h === "etiqueta" ||
-    h === "vino" ||
-    h === "descripcion" ||
-    h === "detalle" ||
-    h === "item" ||
-    h === "title"
-  ) {
-    return "nombre";
-  }
-  if (
-    h.includes("bodega") ||
-    h.includes("marca") ||
-    h.includes("productor") ||
-    h.includes("fabricante") ||
-    h === "winery" ||
-    h === "brand"
-  ) {
-    return "bodega";
-  }
-  if (h.includes("varietal") || h.includes("cepa") || h.includes("estilo") || h === "uva") {
-    return "varietal";
-  }
-  if (
-    h === "tipo" ||
-    h.includes("categoria") ||
-    h.includes("rubro") ||
-    h.includes("familia") ||
-    h === "clase"
-  ) {
-    return "tipo";
-  }
-  if (h.includes("cosecha") || h === "ano" || h === "anio" || h === "vintage") {
-    return "cosecha";
-  }
-  if (h.includes("region") || h.includes("origen") || h.includes("zona")) {
-    return "region";
-  }
-  if (
-    h.includes("volumen") ||
-    h.includes("presentacion") ||
-    h.includes("contenido") ||
-    h.includes("medida") ||
-    h === "tamano" ||
-    h === "ml" ||
-    h === "cc"
-  ) {
-    return "volumen";
-  }
-  if (h.includes("nota") || h.includes("observ") || h === "obs") {
-    return "notas";
-  }
-  return null;
-}
-
-function normalizeExcelCellValue(val: unknown): string | number {
-  if (val === null || val === undefined) return "";
-  if (typeof val === "number" || typeof val === "string") return val;
-  if (typeof val === "boolean") return val ? "true" : "false";
-  if (val instanceof Date) return val.toISOString().slice(0, 10);
-  if (typeof val === "object") {
-    const obj = val as Record<string, unknown>;
-    if (Array.isArray(obj.richText)) {
-      return obj.richText
-        .map((r) =>
-          r && typeof r === "object" && typeof (r as { text?: unknown }).text === "string"
-            ? (r as { text: string }).text
-            : ""
-        )
-        .join("");
-    }
-    if ("result" in obj && obj.result !== undefined) {
-      return normalizeExcelCellValue(obj.result);
-    }
-    if (typeof obj.text === "string") return obj.text;
-    if (typeof obj.hyperlink === "string") return obj.hyperlink;
-  }
-  return String(val);
-}
-
-function parseCsvRowsBounded(text: string, maxRows = 2500): unknown[][] {
-  const clean = text.replace(/^\uFEFF/, "");
-  const firstLine = clean.split(/\r?\n/, 1)[0] || "";
-  const semiCount = (firstLine.match(/;/g) || []).length;
-  const commaCount = (firstLine.match(/,/g) || []).length;
-  const tabCount = (firstLine.match(/\t/g) || []).length;
-  const delimiter =
-    tabCount > commaCount && tabCount > semiCount
-      ? "\t"
-      : semiCount > commaCount
-        ? ";"
-        : ",";
-
-  const rows: unknown[][] = [];
-  let row: string[] = [];
-  let cell = "";
-  let inQuotes = false;
-
-  for (let i = 0; i < clean.length; i++) {
-    const ch = clean[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (clean[i + 1] === '"') {
-          cell += '"';
-          i += 1;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        cell += ch;
-      }
-      continue;
-    }
-
-    if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === delimiter) {
-      row.push(cell.trim());
-      cell = "";
-    } else if (ch === "\r" || ch === "\n") {
-      if (ch === "\r" && clean[i + 1] === "\n") i += 1;
-      row.push(cell.trim());
-      if (row.some((v) => v !== "")) rows.push(row);
-      row = [];
-      cell = "";
-      if (rows.length >= maxRows) break;
-    } else {
-      cell += ch;
-    }
-  }
-
-  if (rows.length < maxRows && (cell !== "" || row.length > 0)) {
-    row.push(cell.trim());
-    if (row.some((v) => v !== "")) rows.push(row);
-  }
-  return rows;
-}
-
-async function parseSpreadsheetFile(file: File): Promise<ExtractedListItem[]> {
-  if (file.size > 12 * 1024 * 1024) {
-    throw new Error("La planilla supera los 12 MB permitidos. Dividila en archivos más chicos.");
-  }
-
-  const lowerName = file.name.toLowerCase();
-  if (lowerName.endsWith(".xls") && !lowerName.endsWith(".xlsx")) {
-    throw new Error(
-      "El formato antiguo .xls no está soportado por seguridad. Guardá el archivo como .xlsx o .csv desde Excel y volvé a subirlo."
-    );
-  }
-
-  let rawRows: unknown[][] = [];
-  const isCsv = lowerName.endsWith(".csv") || file.type === "text/csv";
-  if (isCsv) {
-    const text = await file.text();
-    rawRows = parseCsvRowsBounded(text, 2500);
-  } else {
-    const buf = await file.arrayBuffer();
-    const ExcelJS = (await import("exceljs")).default;
-    const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.load(buf);
-
-    for (const worksheet of workbook.worksheets) {
-      if (!worksheet || worksheet.rowCount === 0) continue;
-      const collected: unknown[][] = [];
-      worksheet.eachRow({ includeEmpty: false }, (excelRow) => {
-        if (collected.length >= 2500) return;
-        const arr: unknown[] = [];
-        const rawVals = excelRow.values;
-        if (Array.isArray(rawVals)) {
-          for (let i = 1; i < Math.min(rawVals.length, 64); i++) {
-            arr.push(normalizeExcelCellValue(rawVals[i]));
-          }
-        }
-        if (arr.some((v) => String(v ?? "").trim() !== "")) {
-          collected.push(arr);
-        }
-      });
-      if (collected.length > 0) {
-        rawRows = collected;
-        break;
-      }
-    }
-  }
-
-  if (rawRows.length === 0) return [];
-
-  let headerRowIdx = -1;
-  let bestScore = 0;
-  let colMap = new Map<SpreadsheetColKey, number>();
-
-  const scanLimit = Math.min(12, rawRows.length);
-  for (let r = 0; r < scanLimit; r++) {
-    const row = rawRows[r] || [];
-    const candidateMap = new Map<SpreadsheetColKey, number>();
-    let score = 0;
-    for (let c = 0; c < row.length; c++) {
-      const key = classifySpreadsheetHeader(row[c]);
-      if (key && !candidateMap.has(key)) {
-        candidateMap.set(key, c);
-        score += key === "nombre" ? 3 : 2;
-      }
-    }
-    if (score > bestScore && candidateMap.size >= 2) {
-      bestScore = score;
-      headerRowIdx = r;
-      colMap = candidateMap;
-    }
-  }
-
-  const startRow = headerRowIdx >= 0 ? headerRowIdx + 1 : 0;
-  const out: ExtractedListItem[] = [];
-
-  for (let r = startRow; r < rawRows.length && out.length < 500; r++) {
-    const row = rawRows[r] || [];
-    const nonEmptyCells = row.filter((v) => String(v ?? "").trim() !== "");
-    if (nonEmptyCells.length === 0) continue;
-
-    const cellStr = (key: SpreadsheetColKey): string => {
-      const idx = colMap.get(key);
-      if (idx === undefined) return "";
-      return String(row[idx] ?? "").trim();
-    };
-
-    let nombre = cellStr("nombre");
-    let bodega = cellStr("bodega");
-    const varietal = cellStr("varietal");
-    const rawTipo = cellStr("tipo");
-    const cosecha = cellStr("cosecha");
-    const region = cellStr("region");
-    const volumen = cellStr("volumen") || "750 ml";
-    const codigoBarra = normalizeBarcode(cellStr("codigoBarra")).slice(0, 64);
-    const notas = cellStr("notas").slice(0, 200);
-
-    let precio =
-      colMap.has("precio") ? parseFlexibleArsNumber(row[colMap.get("precio")!]) : null;
-    let costo =
-      colMap.has("costo") ? parseFlexibleArsNumber(row[colMap.get("costo")!]) : null;
-    let costoCaja =
-      colMap.has("costoCaja") ? parseFlexibleArsNumber(row[colMap.get("costoCaja")!]) : null;
-    const precioSugeridoBodega =
-      colMap.has("precioSugeridoBodega")
-        ? parseFlexibleArsNumber(row[colMap.get("precioSugeridoBodega")!])
-        : null;
-
-    if (headerRowIdx < 0) {
-      const firstText = row.find((v) => {
-        const s = String(v ?? "").trim();
-        return s.length >= 2 && !/^\d+([.,]\d+)?$/.test(s);
-      });
-      if (!nombre && firstText) nombre = String(firstText).trim();
-      if (precio === null) {
-        const firstPrice = row
-          .slice(1)
-          .map((v) => parseFlexibleArsNumber(v))
-          .find((n) => n !== null && n >= 50);
-        if (firstPrice !== undefined) precio = firstPrice;
-      }
-    }
-
-    if (!nombre || /^total|subtotal|iva|descuento/i.test(nombre)) continue;
-
-    const rawCantidad =
-      colMap.has("cantidad") ? parseFlexibleArsNumber(row[colMap.get("cantidad")!]) : null;
-    const cantidad =
-      rawCantidad !== null && rawCantidad >= 1 ? Math.min(10_000, Math.round(rawCantidad)) : 1;
-
-    const rawUxb =
-      colMap.has("unidadesPorCaja")
-        ? parseFlexibleArsNumber(row[colMap.get("unidadesPorCaja")!])
-        : null;
-    const unidadesPorCaja =
-      rawUxb !== null && rawUxb >= 1 ? Math.min(1000, Math.round(rawUxb)) : undefined;
-
-    if (costo === null && costoCaja !== null && unidadesPorCaja && unidadesPorCaja >= 1) {
-      costo = Math.round((costoCaja / unidadesPorCaja) * 100) / 100;
-    } else if (costo !== null && costoCaja === null && unidadesPorCaja && unidadesPorCaja >= 1) {
-      costoCaja = Math.round(costo * unidadesPorCaja * 100) / 100;
-    }
-
-    if (!bodega && colMap.has("bodega") === false && nombre.includes(" - ")) {
-      const parts = nombre.split(" - ");
-      if (parts.length === 2 && parts[0].length <= 50) {
-        bodega = parts[0].trim();
-        nombre = parts[1].trim();
-      }
-    }
-
-    const tipo = inferBeverageCategory(rawTipo, `${nombre} ${varietal} ${bodega} ${notas}`);
-
-    out.push({
-      nombre: nombre.slice(0, 200),
-      bodega: bodega.slice(0, 150),
-      varietal: varietal.slice(0, 120),
-      tipo,
-      cosecha: cosecha.slice(0, 32),
-      region: region.slice(0, 150),
-      volumen: volumen.slice(0, 40) || "750 ml",
-      costo,
-      costoCaja,
-      precio: precio !== null ? Math.round(precio) : null,
-      precioSugeridoBodega:
-        precioSugeridoBodega !== null ? Math.round(precioSugeridoBodega) : null,
-      ...(codigoBarra ? { codigoBarra } : {}),
-      ...(unidadesPorCaja ? { unidadesPorCaja } : {}),
-      cantidad,
-      notas,
-    });
-  }
-
-  return out;
-}
-
-/**
- * Deterministic local parser for digital/tabular PDF text pages (exported from Excel/ERP).
- * Extracts lines that clearly carry a product name and at least one ARS price (e.g. "$ 4.800" or "$ 12.500,50")
- * so clean digital distributor lists do not waste Gemini quota before AI is even needed.
- */
-function parseDigitalPdfTextItems(ocrText: string): ExtractedListItem[] {
-  const lines = (ocrText || "")
-    .split(/\r?\n/)
-    .map((l) => l.replace(/\s+/g, " ").trim())
-    .filter((l) => l.length >= 6);
-
-  if (lines.length < 3) return [];
-
-  const priceTokenRegex = /(?:\$\s*)?\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?(?!\d)|(?:\$\s*)\d{3,7}(?:[.,]\d{1,2})?/g;
-  const out: ExtractedListItem[] = [];
-
-  for (const rawLine of lines) {
-    if (
-      /^(página|page|lista de precios|fecha|cuit|tel|whatsapp|subtotal|total|iva|condiciones|observaciones|bonificacion)/i.test(
-        rawLine
-      )
-    ) {
-      continue;
-    }
-
-    const priceMatches: Array<{ raw: string; index: number; value: number }> = [];
-    let m: RegExpExecArray | null;
-    priceTokenRegex.lastIndex = 0;
-    while ((m = priceTokenRegex.exec(rawLine)) !== null) {
-      const val = parseFlexibleArsNumber(m[0]);
-      if (val !== null && val >= 50 && val <= 50_000_000) {
-        priceMatches.push({ raw: m[0], index: m.index, value: val });
-      }
-    }
-
-    if (priceMatches.length === 0) continue;
-
-    // Extract candidate name before the first price token
-    const firstPriceIdx = priceMatches[0].index;
-    let descPart = rawLine.slice(0, firstPriceIdx).trim();
-    if (descPart.length < 4) continue;
-
-    // Detect optional leading EAN (8-14 digits) or short supplier code
-    let codigoBarra = "";
-    let codigoProveedor = "";
-    const leadingCodeMatch = descPart.match(/^(\d{3,14})\s+(.+)$/);
-    if (leadingCodeMatch) {
-      const code = leadingCodeMatch[1];
-      if (code.length >= 8 && code.length <= 14) {
-        codigoBarra = code;
-      } else {
-        codigoProveedor = code;
-      }
-      descPart = leadingCodeMatch[2].trim();
-    }
-
-    // Detect pack pattern like "6x750" or "x6" or "750ml"
-    let unidadesPorCaja: number | undefined;
-    let volumen = "750 ml";
-    const packMatch = descPart.match(/\b(\d{1,2})\s*[xX×]\s*(\d{2,4})\s*(?:ml|cc|g|gr)?\b/i);
-    if (packMatch) {
-      const u = Number(packMatch[1]);
-      const v = Number(packMatch[2]);
-      if (u >= 2 && u <= 100) unidadesPorCaja = u;
-      if (v >= 50 && v <= 5000) volumen = `${v} ml`;
-    } else {
-      const volMatch = descPart.match(/\b(\d{2,4})\s*(?:ml|cc)\b/i);
-      if (volMatch) volumen = `${volMatch[1]} ml`;
-    }
-
-    const cleanNombre = descPart
-      .replace(/\s*[-–|]+\s*$/, "")
-      .trim()
-      .slice(0, 180);
-    if (cleanNombre.length < 3 || /^\d+$/.test(cleanNombre)) continue;
-
-    const mainPrice = priceMatches[priceMatches.length - 1].value;
-    const altCost = priceMatches.length >= 2 ? priceMatches[0].value : null;
-
-    out.push({
-      nombre: cleanNombre,
-      bodega: "",
-      varietal: "",
-      tipo: inferBeverageCategory(cleanNombre),
-      cosecha: "",
-      region: "",
-      volumen,
-      ...(codigoBarra ? { codigoBarra } : {}),
-      ...(codigoProveedor ? { codigoProveedor } : {}),
-      ...(unidadesPorCaja ? { unidadesPorCaja } : {}),
-      costo: altCost !== null && altCost < mainPrice ? Math.round(altCost * 100) / 100 : null,
-      costoCaja: null,
-      precio: Math.round(mainPrice),
-      precioSugeridoBodega: null,
-      cantidad: 1,
-      notas: "",
-    });
-  }
-
-  return out.length >= 3 ? out : [];
+function buildFastBatchDedupeSignature(input: {
+  nombre?: string;
+  bodega?: string;
+  varietal?: string;
+  tipo?: string;
+  volumen?: string;
+  codigoBarra?: string;
+  codigoProveedor?: string;
+}): string {
+  const normTipo = normalizeGlobalText(input.tipo);
+  const isWineType =
+    !normTipo ||
+    ["tinto", "blanco", "rosado", "espumante", "dulce", "vermut"].includes(normTipo);
+  const volKey = normalizeVolumeKey(input.volumen, isWineType ? "750ml" : "unidad");
+  const prov = (input.codigoProveedor || "").trim().toLowerCase();
+  const cleanName = normalizeGlobalText(input.nombre);
+  const cleanBodega = normalizeGlobalText(input.bodega);
+  const cleanVar = normalizeGlobalText(input.varietal);
+  return `${cleanName}|${cleanBodega}|${cleanVar}|${volKey}|${prov}`;
 }
 
 export function useListImport({
   existingWines,
   onImportWine,
   onUpdateExistingWine,
+  onBulkImportWines,
   onContributeGlobalCatalog,
+  tenantUid = null,
+  maxArticulosImportacion,
+  maxEscriturasDia,
+  escriturasHoyCantidad,
+  aiQuotaRemaining,
+  isSuperAdmin = false,
 }: UseListImportOptions) {
   const [phase, setPhase] = useState<
     "idle" | "configure_pdf" | "extracting" | "review" | "importing" | "completed" | "error"
@@ -1017,6 +515,10 @@ export function useListImport({
     useTextFast: boolean;
   } | null>(null);
   const [extractProgress, setExtractProgress] = useState<string | null>(null);
+  const [bulkProgress, setBulkProgress] = useState<BulkImportCommitProgress | null>(null);
+  const [diagnostics, setDiagnostics] = useState<ListImportDiagnostics>(
+    createEmptyListImportDiagnostics
+  );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [partialWarning, setPartialWarning] = useState<string | null>(null);
   const [canRetry, setCanRetry] = useState<boolean>(false);
@@ -1025,51 +527,101 @@ export function useListImport({
   const [priceImportMode, setPriceImportMode] =
     useState<ListImportPriceMode>("as_extracted");
   const [retailMarginPct, setRetailMarginPct] = useState<number>(50);
-  const [searchMissingImages, setSearchMissingImages] = useState<boolean>(true);
-  const [enrichMissingPrices, setEnrichMissingPrices] = useState<boolean>(true);
+  const [searchMissingImages, setSearchMissingImages] = useState<boolean>(false);
+  const [enrichMissingPrices, setEnrichMissingPrices] = useState<boolean>(false);
+  const [useLocalGlobalMatch, setUseLocalGlobalMatch] = useState<boolean>(false);
   const [replaceExistingImages, setReplaceExistingImages] = useState<boolean>(false);
   const [duplicateMode, setDuplicateMode] =
     useState<ListImportDuplicateMode>("update_existing");
+  const [aiFallbackRunning, setAiFallbackRunning] = useState<boolean>(false);
+  const [pausedCheckpoint, setPausedCheckpoint] =
+    useState<PausedImportCheckpointState | null>(null);
 
+  useEffect(() => {
+    if (!tenantUid) {
+      setPausedCheckpoint(null);
+      return;
+    }
+    setPausedCheckpoint(loadPausedImportCheckpoint(tenantUid));
+  }, [tenantUid]);
+
+  const columnMappingRef = useRef<ProviderColumnMapping | undefined>(undefined);
   const runTokenRef = useRef(0);
-  const lastAttemptRef = useRef<{ file: File; pdfRange?: PdfBatchProcessRange } | null>(null);
+  const lastAttemptRef = useRef<{
+    file: File;
+    pdfRange?: PdfBatchProcessRange;
+    overrideUseGlobal?: boolean;
+  } | null>(null);
   const existingWinesRef = useRef(existingWines);
   existingWinesRef.current = existingWines;
 
-  // Keep inventory duplicate flags live during review so reloading or re-importing never slips past
+  // Keep inventory duplicate flags, huellas, and diffStatus live during review
   const resolvedItems = useMemo(() => {
     if (phase !== "review" || items.length === 0) return items;
     return items.map((item) => {
-      if (item.isDuplicateInBatch) return item;
-      const liveDup = findStrictInventoryDuplicate(
-        {
-          nombre: item.extracted.nombre,
-          bodega: item.extracted.bodega,
-          varietal: item.extracted.varietal,
-          tipo: item.extracted.tipo,
-          volumen: item.extracted.volumen,
-          codigoBarra: item.extracted.codigoBarra,
-        },
-        existingWines
-      );
-      if (liveDup) {
-        if (
-          item.isDuplicateInInventory &&
-          item.duplicateWineId === liveDup.id &&
-          item.duplicateWineName === liveDup.nombre
-        ) {
-          return item;
-        }
-        return {
-          ...item,
-          isDuplicateInInventory: true,
-          duplicateWineId: liveDup.id,
-          duplicateWineName: liveDup.nombre,
-        };
+      if (item.diffStatus === "descartado") {
+        return item.selected ? { ...item, selected: false } : item;
       }
-      return item;
+      if (item.isDuplicateInBatch) {
+        return item.selected ? { ...item, selected: false } : item;
+      }
+
+      const effective = computeEffectiveImportPrices(
+        item.extracted,
+        importWithPrices,
+        priceImportMode,
+        retailMarginPct
+      );
+      const diff = classifyImportRowDiff({
+        extracted: item.extracted,
+        existingWines,
+        discardedReason: item.discardReason,
+        effectiveRetailPrice: effective.retailPrice,
+        effectiveCost: effective.costo,
+        effectiveWholesale: effective.wholesalePrice,
+        effectiveSuggested: effective.suggestedPrice,
+      });
+
+      const matchedWine =
+        diff.matchedWine ??
+        findStrictInventoryDuplicate(
+          {
+            nombre: item.extracted.nombre,
+            bodega: item.extracted.bodega,
+            varietal: item.extracted.varietal,
+            tipo: item.extracted.tipo,
+            volumen: item.extracted.volumen,
+            codigoBarra: item.extracted.codigoBarra,
+            codigoProveedor: item.extracted.codigoProveedor,
+          },
+          existingWines
+        );
+
+      const finalDiffStatus =
+        matchedWine && diff.diffStatus === "nuevo" ? "modificado" : diff.diffStatus;
+
+      return {
+        ...item,
+        diffStatus: finalDiffStatus,
+        huella: diff.huella,
+        needsAiResolution: diff.needsAiResolution,
+        isDuplicateInInventory: Boolean(matchedWine),
+        duplicateWineId: matchedWine?.id,
+        duplicateWineName: matchedWine?.nombre,
+        selected:
+          finalDiffStatus === "sin_cambios" && item.selected
+            ? false
+            : item.selected,
+      };
     });
-  }, [existingWines, items, phase]);
+  }, [
+    existingWines,
+    importWithPrices,
+    items,
+    phase,
+    priceImportMode,
+    retailMarginPct,
+  ]);
 
   const updateItem = useCallback(
     (id: string, patch: Partial<ListImportItem>) => {
@@ -1080,17 +632,65 @@ export function useListImport({
     []
   );
 
+  const updateExtractedItem = useCallback(
+    (id: string, patch: Partial<ExtractedListItem>) => {
+      setItems((prev) =>
+        prev.map((item) => {
+          if (item.id !== id) return item;
+          const nextExtracted: ExtractedListItem = {
+            ...item.extracted,
+            ...patch,
+          };
+          if (patch.nombre !== undefined) {
+            nextExtracted.nombre = sanitizeDisplayText(patch.nombre, 200);
+          }
+          if (patch.bodega !== undefined) {
+            nextExtracted.bodega = sanitizeDisplayText(patch.bodega, 150);
+          }
+          if (patch.codigoBarra !== undefined || patch.codigoProveedor !== undefined) {
+            const rawCode =
+              patch.codigoBarra !== undefined
+                ? patch.codigoBarra
+                : patch.codigoProveedor;
+            const check = classifyEanOrSku(rawCode);
+            if (check.kind === "ean") {
+              nextExtracted.codigoBarra = check.ean;
+              if (patch.codigoProveedor === undefined) {
+                nextExtracted.codigoProveedor = undefined;
+              }
+            } else if (check.kind === "sku") {
+              nextExtracted.codigoBarra = undefined;
+              nextExtracted.codigoProveedor = check.sku;
+            } else {
+              nextExtracted.codigoBarra = undefined;
+              nextExtracted.codigoProveedor = undefined;
+            }
+          }
+          return {
+            ...item,
+            extracted: nextExtracted,
+          };
+        })
+      );
+    },
+    []
+  );
+
   const resetImport = useCallback(() => {
     runTokenRef.current += 1;
     lastAttemptRef.current = null;
+    columnMappingRef.current = undefined;
     setPhase("idle");
     setFileName("");
     setPendingPdfConfig(null);
     setLastPdfSession(null);
     setExtractProgress(null);
+    setBulkProgress(null);
+    setDiagnostics(createEmptyListImportDiagnostics());
     setErrorMessage(null);
     setPartialWarning(null);
     setCanRetry(false);
+    setAiFallbackRunning(false);
     setItems([]);
     setDuplicateMode("update_existing");
     setReplaceExistingImages(false);
@@ -1098,37 +698,35 @@ export function useListImport({
 
   const cancelImport = useCallback(() => {
     runTokenRef.current += 1;
+    setBulkProgress(null);
+    setAiFallbackRunning(false);
     setPhase((prev) => (prev === "extracting" || prev === "importing" ? "completed" : prev));
   }, []);
 
   const toggleItemSelected = useCallback((id: string) => {
     setItems((prev) =>
-      prev.map((item) =>
-        item.id === id ? { ...item, selected: !item.selected } : item
-      )
+      prev.map((item) => {
+        if (item.id !== id) return item;
+        if (item.diffStatus === "descartado" || item.isDuplicateInBatch) {
+          return { ...item, selected: false };
+        }
+        return { ...item, selected: !item.selected };
+      })
     );
   }, []);
 
   const selectAllNonDuplicates = useCallback(() => {
-    const liveWines = existingWinesRef.current;
     setItems((prev) =>
       prev.map((item) => {
-        const dup =
+        if (
+          item.diffStatus === "descartado" ||
+          item.diffStatus === "sin_cambios" ||
           item.isDuplicateInBatch ||
-          Boolean(
-            findStrictInventoryDuplicate(
-              {
-                nombre: item.extracted.nombre,
-                bodega: item.extracted.bodega,
-                varietal: item.extracted.varietal,
-                tipo: item.extracted.tipo,
-                volumen: item.extracted.volumen,
-                codigoBarra: item.extracted.codigoBarra,
-              },
-              liveWines
-            )
-          );
-        return { ...item, selected: !dup };
+          item.isDuplicateInInventory
+        ) {
+          return { ...item, selected: false };
+        }
+        return { ...item, selected: true };
       })
     );
   }, []);
@@ -1139,7 +737,10 @@ export function useListImport({
     setItems((prev) =>
       prev.map((item) => ({
         ...item,
-        selected: !item.isDuplicateInBatch,
+        selected:
+          !item.isDuplicateInBatch &&
+          item.diffStatus !== "descartado" &&
+          item.diffStatus !== "sin_cambios",
       }))
     );
   }, []);
@@ -1148,7 +749,10 @@ export function useListImport({
     setItems((prev) =>
       prev.map((item) => ({
         ...item,
-        selected: !item.isDuplicateInBatch,
+        selected:
+          !item.isDuplicateInBatch &&
+          item.diffStatus !== "descartado" &&
+          item.diffStatus !== "sin_cambios",
       }))
     );
   }, []);
@@ -1160,10 +764,12 @@ export function useListImport({
   const executeFileExtraction = useCallback(
     async (
       file: File,
-      pdfRange?: PdfBatchProcessRange
+      pdfRange?: PdfBatchProcessRange,
+      overrideUseGlobal?: boolean
     ) => {
       const lowerName = file.name.toLowerCase();
       const isPdf = file.type === "application/pdf" || lowerName.endsWith(".pdf");
+      const isCsv = lowerName.endsWith(".csv") || file.type === "text/csv";
       const isSpreadsheet =
         /\.(xlsx|xls|csv)$/i.test(lowerName) ||
         file.type.includes("spreadsheetml") ||
@@ -1173,9 +779,12 @@ export function useListImport({
       const token = ++runTokenRef.current;
       const appendExisting = Boolean(pdfRange?.appendToExisting);
       const prevItemsSnapshot = appendExisting ? items : [];
-      lastAttemptRef.current = { file, pdfRange };
+      const shouldUseGlobal = overrideUseGlobal ?? useLocalGlobalMatch;
+
+      lastAttemptRef.current = { file, pdfRange, overrideUseGlobal };
       setFileName(file.name);
       setExtractProgress(null);
+      setBulkProgress(null);
       setErrorMessage(null);
       setPartialWarning(null);
       setCanRetry(false);
@@ -1184,30 +793,72 @@ export function useListImport({
       }
       setPhase("extracting");
 
+      const runDiag: ListImportDiagnostics = appendExisting
+        ? { ...diagnostics, lastSaveReport: null }
+        : {
+            ...createEmptyListImportDiagnostics(),
+            sourceKind: isPdf
+              ? "pdf"
+              : isCsv
+                ? "csv"
+                : isSpreadsheet
+                  ? "excel"
+                  : "image",
+          };
+
       try {
         let extractedWithCrops: Array<{
           extracted: ExtractedListItem;
           croppedImageDataUrl: string;
         }> = [];
+        let discardedRowsForReview: Array<{ nombre: string; reason: string }> = [];
 
         if (isSpreadsheet) {
-          setExtractProgress("Leyendo planilla...");
-          const parsedRows = await parseSpreadsheetFile(file);
+          setExtractProgress("Leyendo planilla Excel / CSV localmente (SheetJS)...");
+          if (file.size > 16 * 1024 * 1024) {
+            throw new Error(
+              "La planilla supera los 16 MB permitidos. Dividila en archivos más chicos."
+            );
+          }
+          const buffer = await file.arrayBuffer();
+          const parsedResult = await parseSpreadsheetWithSheetJS({
+            fileBuffer: buffer,
+            fileName: file.name,
+            tenantUid: tenantUid ?? undefined,
+          });
           if (runTokenRef.current !== token) return;
-          if (parsedRows.length === 0) {
+
+          columnMappingRef.current = parsedResult.columnMapping;
+          runDiag.skippedSheetOrHeaderRows += parsedResult.skippedHeaderRows;
+          runDiag.duplicateInBatchCount += parsedResult.duplicateInBatchCount;
+          runDiag.cleanedDiscardedCount =
+            (runDiag.cleanedDiscardedCount ?? 0) + parsedResult.discarded.length;
+          runDiag.qualityScore = parsedResult.qualityScore;
+          runDiag.mappingFailed = parsedResult.mappingFailed;
+          runDiag.providerMappingKey = parsedResult.providerKey;
+          runDiag.localParsedPages = 1;
+          discardedRowsForReview = parsedResult.discarded;
+
+          if (parsedResult.items.length === 0 && parsedResult.discarded.length === 0) {
             setPhase("error");
+            setDiagnostics(runDiag);
             setErrorMessage(
               "No se detectaron productos legibles en la planilla Excel/CSV. Verificá que haya una columna de Nombre/Producto."
             );
             return;
           }
-          extractedWithCrops = parsedRows.map((extracted) => ({
+          if (parsedResult.mappingFailed) {
+            setPartialWarning(
+              `Calidad de mapeo del ${parsedResult.qualityScore}% (< 80%). Revisá la vista previa o usá "Resolver pendientes con IA" si necesitás reclasificar.`
+            );
+          }
+          extractedWithCrops = parsedResult.items.map((extracted) => ({
             extracted,
             croppedImageDataUrl: "",
           }));
         } else if (isPdf) {
           const activeStart = Math.max(1, pdfRange?.startPage ?? 1);
-          const activeEnd = Math.max(activeStart, pdfRange?.endPage ?? 30);
+          const activeEnd = Math.max(activeStart, pdfRange?.endPage ?? 999);
           const useTextOnly = Boolean(pdfRange?.useTextFast);
 
           const renderedResult = await renderPdfPagesToJpegs(
@@ -1224,258 +875,131 @@ export function useListImport({
           );
           if (runTokenRef.current !== token) return;
 
-          if (renderedResult && renderedResult.pages.length > 0) {
-            const { totalPages, pages: renderedPages } = renderedResult;
-            const perPageResults: Array<
-              Array<{ extracted: ExtractedListItem; croppedImageDataUrl: string }>
-            > = Array.from({ length: renderedPages.length }, () => []);
-            let nextPageIdx = 0;
-            let completedPages = 0;
-            let lastApiError = "";
-            let anyPageSucceeded = false;
-
-            const actualEndPage =
-              renderedPages[renderedPages.length - 1]?.pageNumber ?? activeEnd;
-            setLastPdfSession({
-              file,
-              totalPages,
-              lastProcessedPage: actualEndPage,
-              useTextFast: useTextOnly,
-            });
-
-            setExtractProgress(
-              `Analizando página ${renderedPages[0].pageNumber} de ${actualEndPage} (productos, precios, EAN y fotos)...`
-            );
-
-            // Process sequentially (1 page at a time) to avoid bursting Gemini RPM/TPM limits,
-            // and parse clean digital tabular text locally first when available.
-            let geminiCallsDone = 0;
-            let failedPagesCount = 0;
-            for (let idx = 0; idx < renderedPages.length; idx++) {
-              if (runTokenRef.current !== token) return;
-              const page = renderedPages[idx];
-              const sendAsText = useTextOnly && !page.dataUrl && page.ocrText.length >= 200;
-
-              if (sendAsText) {
-                const localItems = parseDigitalPdfTextItems(page.ocrText);
-                if (localItems.length >= 3) {
-                  anyPageSucceeded = true;
-                  perPageResults[idx] = localItems.map((extracted) => ({
-                    extracted,
-                    croppedImageDataUrl: "",
-                  }));
-                  completedPages++;
-                  if (runTokenRef.current === token) {
-                    setExtractProgress(
-                      `Analizadas ${completedPages} de ${renderedPages.length} páginas (lectura local rápida)...`
-                    );
-                  }
-                  continue;
-                }
-              }
-
-              if (geminiCallsDone > 0) {
-                await new Promise((r) => setTimeout(r, 850));
-                if (runTokenRef.current !== token) return;
-              }
-              geminiCallsDone++;
-
-              try {
-                const outcome = await callImportListWithRetry(
-                  {
-                    fileBase64: sendAsText ? page.ocrText : page.dataUrl,
-                    mimeType: sendAsText ? "text/plain" : "image/jpeg",
-                    fileName: file.name,
-                    pageNumber: page.pageNumber,
-                    totalPages,
-                    ocrTextHint: !sendAsText ? page.ocrText : undefined,
-                  },
-                  AbortSignal.timeout(65000),
-                  (statusMsg) => {
-                    if (runTokenRef.current === token) {
-                      setExtractProgress(`Página ${page.pageNumber}: ${statusMsg}`);
-                    }
-                  },
-                  2
-                );
-
-                if (runTokenRef.current !== token) return;
-
-                if (!outcome.ok) {
-                  failedPagesCount++;
-                  lastApiError =
-                    outcome.payload.error ||
-                    `Error leyendo página ${page.pageNumber} (${outcome.status})`;
-                } else {
-                  anyPageSucceeded = true;
-                  const pageItems = outcome.payload.items || [];
-                  const croppedRows = await Promise.all(
-                    pageItems.map(async (extracted) => {
-                      let croppedImageDataUrl = "";
-                      if (extracted.imageBox && page.dataUrl) {
-                        croppedImageDataUrl = await cropBoxFromImage(
-                          page.dataUrl,
-                          extracted.imageBox
-                        );
-                      }
-                      return { extracted, croppedImageDataUrl };
-                    })
-                  );
-                  perPageResults[idx] = croppedRows;
-                }
-              } catch (pageErr) {
-                failedPagesCount++;
-                lastApiError =
-                  pageErr instanceof Error
-                    ? pageErr.message
-                    : `Error leyendo página ${page.pageNumber}`;
-              } finally {
-                completedPages++;
-                if (runTokenRef.current === token) {
-                  setExtractProgress(
-                    `Analizadas ${completedPages} de ${renderedPages.length} páginas del rango...`
-                  );
-                }
-              }
-            }
-
-            if (runTokenRef.current !== token) return;
-
-            extractedWithCrops = perPageResults.flat();
-
-            if (!anyPageSucceeded && lastApiError) {
-              setPhase("error");
-              setCanRetry(true);
-              setErrorMessage(lastApiError);
-              return;
-            }
-            if (failedPagesCount > 0 && lastApiError) {
-              setPartialWarning(
-                `Se extrajeron ${extractedWithCrops.length} productos, pero ${failedPagesCount} página(s) no pudieron leerse (${lastApiError}).`
-              );
-            }
-          }
-
-          // Fallback to direct PDF upload only if page rendering failed completely
-          if (extractedWithCrops.length === 0 && !renderedResult) {
-            setExtractProgress("Leyendo PDF completo...");
-            const rawDataUrl = await readFileAsDataUrl(file);
-            if (runTokenRef.current !== token) return;
-
-            const outcome = await callImportListWithRetry(
-              {
-                fileBase64: rawDataUrl,
-                mimeType: "application/pdf",
-                fileName: file.name,
-              },
-              AbortSignal.timeout(70000),
-              (statusMsg) => {
-                if (runTokenRef.current === token) setExtractProgress(statusMsg);
-              },
-              2
-            );
-
-            if (runTokenRef.current !== token) return;
-
-            if (!outcome.ok) {
-              setPhase("error");
-              setCanRetry(outcome.status === 429 || outcome.status === 503 || outcome.status === 0);
-              setErrorMessage(
-                outcome.payload.error ||
-                  (outcome.status === 413
-                    ? "El archivo es demasiado pesado para procesar. Probá con uno más liviano."
-                    : "No se pudo leer el archivo seleccionado.")
-              );
-              return;
-            }
-
-            const directItems = outcome.payload.items || [];
-            if (directItems.length === 0) {
-              setPhase("error");
-              setErrorMessage(
-                "No se detectaron productos ni precios legibles en este archivo."
-              );
-              return;
-            }
-            extractedWithCrops = directItems.map((extracted) => ({
-              extracted,
-              croppedImageDataUrl: "",
-            }));
-          }
-
-          if (extractedWithCrops.length === 0 && !appendExisting) {
+          if (!renderedResult || renderedResult.pages.length === 0) {
+            setDiagnostics(runDiag);
             setPhase("error");
             setErrorMessage(
-              "No se detectaron productos en las páginas seleccionadas. Probá eligiendo otro rango de páginas."
+              "No se pudieron leer páginas de este PDF localmente. Verificá que el archivo no esté dañado o protegido con contraseña."
             );
             return;
           }
+
+          const { totalPages, pages: renderedPages } = renderedResult;
+          runDiag.totalPages = totalPages;
+          const actualEndPage =
+            renderedPages[renderedPages.length - 1]?.pageNumber ?? activeEnd;
+          setLastPdfSession({
+            file,
+            totalPages,
+            lastProcessedPage: actualEndPage,
+            useTextFast: useTextOnly,
+          });
+
+          const rawPageTexts: string[] = [];
+          for (let idx = 0; idx < renderedPages.length; idx++) {
+            if (runTokenRef.current !== token) return;
+            const page = renderedPages[idx];
+            if (page.ocrText && page.ocrText.trim().length >= 120) {
+              rawPageTexts.push(page.ocrText);
+              runDiag.localParsedPages += 1;
+            } else if (page.dataUrl) {
+              setExtractProgress(
+                `OCR local en navegador (página ${page.pageNumber} de ${actualEndPage})...`
+              );
+              const ocrText = await runLocalBrowserOcr(page.dataUrl, (pct) => {
+                if (runTokenRef.current === token) {
+                  setExtractProgress(
+                    `OCR local pág. ${page.pageNumber}/${actualEndPage}: ${pct}%`
+                  );
+                }
+              });
+              if (runTokenRef.current !== token) return;
+              rawPageTexts.push(ocrText);
+              runDiag.localOcrPages = (runDiag.localOcrPages ?? 0) + 1;
+            } else {
+              rawPageTexts.push(page.ocrText || "");
+            }
+            runDiag.pagesProcessed += 1;
+          }
+
+          setExtractProgress("Limpiando encabezados repetidos y normalizando lista...");
+          const strippedPages = stripRepeatedPdfHeaders(rawPageTexts);
+          const parsedPdf = parsePdfPriceListLines(strippedPages.join("\n"));
+
+          runDiag.duplicateInBatchCount += parsedPdf.duplicateInBatchCount;
+          runDiag.cleanedDiscardedCount =
+            (runDiag.cleanedDiscardedCount ?? 0) + parsedPdf.discarded.length;
+          runDiag.qualityScore = parsedPdf.qualityScore;
+          runDiag.mappingFailed = parsedPdf.mappingFailed;
+          discardedRowsForReview = parsedPdf.discarded;
+
+          if (parsedPdf.items.length === 0 && parsedPdf.discarded.length === 0 && !appendExisting) {
+            setDiagnostics(runDiag);
+            setPhase("error");
+            setErrorMessage(
+              "No se detectaron filas de productos con precios en estas páginas. Probá con otro rango o convertí la lista a Excel/CSV."
+            );
+            return;
+          }
+
+          if (parsedPdf.mappingFailed) {
+            setPartialWarning(
+              `Calidad de lectura PDF del ${parsedPdf.qualityScore}% (< 80%). Revisá las filas o ejecutá "Resolver pendientes con IA" si necesitás clasificar rubros/marcas.`
+            );
+          }
+
+          extractedWithCrops = parsedPdf.items.map((extracted) => ({
+            extracted,
+            croppedImageDataUrl: "",
+          }));
         } else {
-          setExtractProgress("Analizando imagen...");
+          setExtractProgress("Preparando imagen para OCR local en navegador...");
           const rawDataUrl = await readFileAsDataUrl(file);
           if (runTokenRef.current !== token) return;
 
           const preparedDataUrl = await prepareImageDataUrlForListOcr(rawDataUrl);
           if (runTokenRef.current !== token) return;
 
-          const actualMimeType = extractMimeFromDataUrl(
-            preparedDataUrl,
-            file.type || "image/jpeg"
-          );
-
-          const outcome = await callImportListWithRetry(
-            {
-              fileBase64: preparedDataUrl,
-              mimeType: actualMimeType,
-              fileName: file.name,
-            },
-            AbortSignal.timeout(65000),
-            (statusMsg) => {
-              if (runTokenRef.current === token) setExtractProgress(statusMsg);
-            },
-            2
-          );
-
+          const ocrText = await runLocalBrowserOcr(preparedDataUrl, (pct) => {
+            if (runTokenRef.current === token) {
+              setExtractProgress(`OCR local (Tesseract): ${pct}% (sin gasto de cupo IA)...`);
+            }
+          });
           if (runTokenRef.current !== token) return;
 
-          if (!outcome.ok) {
+          runDiag.localOcrPages = (runDiag.localOcrPages ?? 0) + 1;
+          const parsedImage = parsePdfPriceListLines(ocrText);
+          runDiag.duplicateInBatchCount += parsedImage.duplicateInBatchCount;
+          runDiag.cleanedDiscardedCount =
+            (runDiag.cleanedDiscardedCount ?? 0) + parsedImage.discarded.length;
+          runDiag.qualityScore = parsedImage.qualityScore;
+          runDiag.mappingFailed = parsedImage.mappingFailed;
+          discardedRowsForReview = parsedImage.discarded;
+
+          if (parsedImage.items.length === 0 && parsedImage.discarded.length === 0) {
+            setDiagnostics(runDiag);
             setPhase("error");
-            setCanRetry(outcome.status === 429 || outcome.status === 503 || outcome.status === 0);
             setErrorMessage(
-              outcome.payload.error ||
-                (outcome.status === 413
-                  ? "El archivo es demasiado pesado para procesar. Probá con uno más liviano."
-                  : "No se pudo leer el archivo seleccionado.")
+              "No se detectaron productos legibles por OCR en la imagen. Probá con una captura más nítida o cargá un Excel/CSV."
             );
             return;
           }
 
-          const imgItems = outcome.payload.items || [];
-          if (imgItems.length === 0) {
-            setPhase("error");
-            setErrorMessage(
-              "No se detectaron productos legibles en esta imagen."
+          if (parsedImage.mappingFailed) {
+            setPartialWarning(
+              `Calidad OCR del ${parsedImage.qualityScore}% (< 80%). Podés editar filas manualmente o usar "Resolver pendientes con IA".`
             );
-            return;
           }
 
-          extractedWithCrops = await Promise.all(
-            imgItems.map(async (extracted) => {
-              let croppedImageDataUrl = "";
-              if (extracted.imageBox && preparedDataUrl) {
-                croppedImageDataUrl = await cropBoxFromImage(
-                  preparedDataUrl,
-                  extracted.imageBox
-                );
-              }
-              return { extracted, croppedImageDataUrl };
-            })
-          );
+          extractedWithCrops = parsedImage.items.map((extracted) => ({
+            extracted,
+            croppedImageDataUrl: "",
+          }));
         }
 
         const preparedItems: ListImportItem[] = extractedWithCrops.map(
           ({ extracted, croppedImageDataUrl }, idx) => ({
-            id: `imp-${token}-${idx}`,
+            id: `imp-${token}-${prevItemsSnapshot.length + idx}`,
             extracted,
             selected: true,
             isDuplicateInInventory: false,
@@ -1484,118 +1008,182 @@ export function useListImport({
           })
         );
 
-        // Quick bounded Global Catalog pre-match so known bottles without a file photo reuse Global photo/metadata
-        if (typeof navigator === "undefined" || navigator.onLine !== false) {
-          setExtractProgress("Verificando coincidencias en tu inventario y Base Global...");
-          const globalConcurrency = Math.min(6, preparedItems.length);
-          let nextGlobalIdx = 0;
-          const maxLookupCount = Math.min(preparedItems.length, 60);
-          await Promise.all(
-            Array.from({ length: globalConcurrency }, async () => {
-              while (
-                nextGlobalIdx < maxLookupCount &&
-                runTokenRef.current === token
-              ) {
-                const i = nextGlobalIdx++;
-                const row = preparedItems[i];
-                const match = await findGlobalMatchForCandidate({
-                  nombre: row.extracted.nombre,
-                  bodega: row.extracted.bodega,
-                  varietal: row.extracted.varietal,
-                  volumen: row.extracted.volumen,
-                  codigoBarra: row.extracted.codigoBarra,
-                });
-                if (match && runTokenRef.current === token) {
-                  const hasFilePhoto = Boolean(row.croppedImageDataUrl);
-                  preparedItems[i] = {
-                    ...row,
-                    globalMatchId: match.id,
-                    globalImageDataUrl: hasFilePhoto
-                      ? undefined
-                      : match.imageDataUrl || undefined,
-                    globalImageUrl: hasFilePhoto
-                      ? undefined
-                      : match.imageUrl || undefined,
-                    extracted: {
-                      ...row.extracted,
-                      bodega: row.extracted.bodega || match.bodega,
-                      varietal: row.extracted.varietal || match.varietal,
-                      region: row.extracted.region || match.region,
-                      cosecha: row.extracted.cosecha || match.cosecha,
-                      volumen: row.extracted.volumen || match.volumen || "750 ml",
-                      codigoBarra: row.extracted.codigoBarra || match.codigoBarra,
-                      precioSugeridoBodega:
-                        row.extracted.precioSugeridoBodega ??
-                        match.precioSugeridoBodega ??
-                        null,
-                    },
-                  };
-                }
-              }
-            })
-          );
+        // Optional local Global Catalog v2 pre-match (IndexedDB + MiniSearch, zero collection scan)
+        if (shouldUseGlobal) {
+          setExtractProgress("Consultando Base Global (copia local IndexedDB)...");
+          const maxLookupCount = Math.min(preparedItems.length, 300);
+          for (let i = 0; i < maxLookupCount && runTokenRef.current === token; i++) {
+            const row = preparedItems[i];
+            const lookup = await autocompleteFromGlobalCatalog({
+              eanOrSku: row.extracted.codigoBarra || row.extracted.codigoProveedor,
+              nombre: row.extracted.nombre,
+              marca: row.extracted.bodega,
+              volumen: row.extracted.volumen,
+            }).catch(() => ({ exactMatch: null, suggestions: [] }));
+
+            const match = lookup.exactMatch;
+            if (match && runTokenRef.current === token) {
+              const hasFilePhoto = Boolean(row.croppedImageDataUrl);
+              preparedItems[i] = {
+                ...row,
+                globalMatchId: match.articleId,
+                globalImageUrl: hasFilePhoto ? undefined : match.imagenPath || undefined,
+                extracted: {
+                  ...row.extracted,
+                  bodega: row.extracted.bodega || match.marca,
+                  varietal: row.extracted.varietal || match.varietal,
+                  region: row.extracted.region || match.region,
+                  tipo:
+                    row.extracted.tipo === "Otro" && match.categoria
+                      ? match.categoria
+                      : row.extracted.tipo,
+                  volumen: row.extracted.volumen || match.volumen || "750 ml",
+                  codigoBarra: row.extracted.codigoBarra || match.eanUnidad || undefined,
+                },
+              };
+            }
+          }
         }
 
         if (runTokenRef.current !== token) return;
 
-        const combinedList = appendExisting
-          ? [...prevItemsSnapshot, ...preparedItems]
+        const combinedActive = appendExisting
+          ? [
+              ...prevItemsSnapshot.filter((x) => x.diffStatus !== "descartado"),
+              ...preparedItems,
+            ]
           : preparedItems;
 
-        // Run strict inventory & intra-file duplicate check AFTER Global Catalog normalization
+        setExtractProgress(
+          `Calculando diferencias contra inventario (${combinedActive.length} filas)...`
+        );
+
         const currentWines = existingWinesRef.current;
         const syntheticBatchWines: WineItem[] = [];
-        for (let i = 0; i < combinedList.length; i++) {
-          const row = combinedList[i];
+        const batchBarcodeMap = new Map<string, WineItem>();
+        const batchSignatureMap = new Map<string, WineItem>();
+
+        const inventoryBarcodeMap = new Map<string, WineItem>();
+        for (const w of currentWines) {
+          const b1 = normalizeBarcode(w.codigoBarra || "").toLowerCase();
+          const b2 = normalizeBarcode(w.codigoBarraCaja || "").toLowerCase();
+          if (b1.length >= 4 && !inventoryBarcodeMap.has(b1)) inventoryBarcodeMap.set(b1, w);
+          if (b2.length >= 4 && !inventoryBarcodeMap.has(b2)) inventoryBarcodeMap.set(b2, w);
+        }
+
+        let invDupCount = 0;
+        let batchDupCount = 0;
+        let newCount = 0;
+        let modifiedCount = 0;
+        let unchangedCount = 0;
+
+        for (let i = 0; i < combinedActive.length; i++) {
+          if (i > 0 && i % 350 === 0) {
+            await new Promise((r) => setTimeout(r, 0));
+            if (runTokenRef.current !== token) return;
+          }
+          const row = combinedActive[i];
           const ext = row.extracted;
-          const invDup = findStrictInventoryDuplicate(
-            {
-              nombre: ext.nombre,
-              bodega: ext.bodega,
-              varietal: ext.varietal,
-              tipo: ext.tipo,
-              volumen: ext.volumen,
-              codigoBarra: ext.codigoBarra,
-            },
-            currentWines
+          const candBarcode = normalizeBarcode(ext.codigoBarra || "").toLowerCase();
+
+          const effective = computeEffectiveImportPrices(
+            ext,
+            importWithPrices,
+            priceImportMode,
+            retailMarginPct
           );
-          const batchDup = !invDup
-            ? findStrictInventoryDuplicate(
-                {
-                  nombre: ext.nombre,
-                  bodega: ext.bodega,
-                  varietal: ext.varietal,
-                  tipo: ext.tipo,
-                  volumen: ext.volumen,
-                  codigoBarra: ext.codigoBarra,
-                },
-                syntheticBatchWines
-              )
-            : null;
+
+          const diff = classifyImportRowDiff({
+            extracted: ext,
+            existingWines: currentWines,
+            effectiveRetailPrice: effective.retailPrice,
+            effectiveCost: effective.costo,
+            effectiveWholesale: effective.wholesalePrice,
+            effectiveSuggested: effective.suggestedPrice,
+          });
+
+          const invDup =
+            diff.matchedWine ??
+            (candBarcode.length >= 4 ? inventoryBarcodeMap.get(candBarcode) : undefined) ??
+            findStrictInventoryDuplicate(
+              {
+                nombre: ext.nombre,
+                bodega: ext.bodega,
+                varietal: ext.varietal,
+                tipo: ext.tipo,
+                volumen: ext.volumen,
+                codigoBarra: ext.codigoBarra,
+                codigoProveedor: ext.codigoProveedor,
+              },
+              currentWines
+            );
+
+          let batchDup: WineItem | null = null;
+          if (!invDup) {
+            if (candBarcode.length >= 4 && batchBarcodeMap.has(candBarcode)) {
+              batchDup = batchBarcodeMap.get(candBarcode) ?? null;
+            } else {
+              const sig = buildFastBatchDedupeSignature(ext);
+              batchDup =
+                batchSignatureMap.get(sig) ??
+                (syntheticBatchWines.length <= 280
+                  ? findStrictInventoryDuplicate(
+                      {
+                        nombre: ext.nombre,
+                        bodega: ext.bodega,
+                        varietal: ext.varietal,
+                        tipo: ext.tipo,
+                        volumen: ext.volumen,
+                        codigoBarra: ext.codigoBarra,
+                        codigoProveedor: ext.codigoProveedor,
+                      },
+                      syntheticBatchWines
+                    )
+                  : null);
+            }
+          }
 
           if (invDup) {
-            combinedList[i] = {
+            invDupCount++;
+            const rowDiffStatus =
+              diff.diffStatus === "sin_cambios" ? "sin_cambios" : "modificado";
+            if (rowDiffStatus === "sin_cambios") unchangedCount++;
+            else modifiedCount++;
+
+            combinedActive[i] = {
               ...row,
               selected: false,
+              diffStatus: rowDiffStatus,
+              huella: diff.huella,
+              needsAiResolution: diff.needsAiResolution,
               isDuplicateInInventory: true,
               duplicateWineId: invDup.id,
               duplicateWineName: invDup.nombre,
             };
           } else if (batchDup) {
-            combinedList[i] = {
+            batchDupCount++;
+            combinedActive[i] = {
               ...row,
               selected: false,
+              diffStatus: "descartado",
+              discardReason: "Duplicado en el mismo archivo",
+              huella: diff.huella,
+              needsAiResolution: false,
               isDuplicateInInventory: true,
               isDuplicateInBatch: true,
               duplicateWineName: batchDup.nombre,
             };
           } else {
-            combinedList[i] = {
+            newCount++;
+            combinedActive[i] = {
               ...row,
               selected: true,
+              diffStatus: "nuevo",
+              huella: diff.huella,
+              needsAiResolution: diff.needsAiResolution,
               isDuplicateInInventory: false,
             };
-            syntheticBatchWines.push({
+            const syntheticWine: WineItem = {
               id: row.id,
               nombre: ext.nombre,
               bodega: ext.bodega,
@@ -1603,47 +1191,126 @@ export function useListImport({
               tipo: ext.tipo,
               cosecha: ext.cosecha,
               region: ext.region,
-              volumen: ext.volumen || "750 ml",
+              volumen: ext.volumen || getCategoryFieldProfile(ext.tipo).defaultVolume || "Unidad",
               precio: ext.precio,
               precioEtiqueta: ext.precio,
-              cantidad: ext.outOfStock ? 0 : ext.cantidad || 1,
+              cantidad: ext.outOfStock ? 0 : ext.cantidad ?? 1,
               outOfStock: Boolean(ext.outOfStock),
               fuentePrecio: "",
               productoUrl: "",
-              notas: "",
+              notas: ext.codigoProveedor ? `Cód. Prov: ${ext.codigoProveedor}` : "",
               scannedImageDataUrl: "",
               activeImage: "scanned",
               scannedAt: "",
               updatedAt: "",
               enriched: false,
               codigoBarra: ext.codigoBarra,
-            });
+            };
+            syntheticBatchWines.push(syntheticWine);
+            if (candBarcode.length >= 4 && !batchBarcodeMap.has(candBarcode)) {
+              batchBarcodeMap.set(candBarcode, syntheticWine);
+            }
+            const sig = buildFastBatchDedupeSignature(ext);
+            if (!batchSignatureMap.has(sig)) {
+              batchSignatureMap.set(sig, syntheticWine);
+            }
           }
         }
 
-        setItems(combinedList);
+        const existingDiscardedPrev = appendExisting
+          ? prevItemsSnapshot.filter((x) => x.diffStatus === "descartado")
+          : [];
+        const newDiscardedItems: ListImportItem[] = discardedRowsForReview
+          .slice(0, 300)
+          .map((d, dIdx) => ({
+            id: `imp-disc-${token}-${existingDiscardedPrev.length + dIdx}`,
+            extracted: {
+              nombre: d.nombre || "(fila descartada)",
+              bodega: "",
+              varietal: "",
+              tipo: "Otro",
+              cosecha: "",
+              region: "",
+              volumen: "Unidad",
+              precio: null,
+              cantidad: 0,
+              notas: d.reason,
+            },
+            selected: false,
+            diffStatus: "descartado",
+            discardReason: d.reason,
+            needsAiResolution: false,
+            status: "skipped",
+            statusDetail: d.reason,
+          }));
+
+        const finalCombinedList = [
+          ...combinedActive,
+          ...existingDiscardedPrev,
+          ...newDiscardedItems,
+        ];
+
+        const quality = computeImportQualityScore(
+          finalCombinedList.map((r) => ({
+            extracted: r.extracted,
+            discarded: r.diffStatus === "descartado",
+          }))
+        );
+
+        runDiag.rawExtractedCount = finalCombinedList.length;
+        runDiag.duplicateInInventoryCount = invDupCount;
+        runDiag.duplicateInBatchCount = batchDupCount;
+        runDiag.newCount = newCount;
+        runDiag.modifiedCount = modifiedCount;
+        runDiag.unchangedCount = unchangedCount;
+        runDiag.qualityScore = runDiag.qualityScore ?? quality.qualityScore;
+        runDiag.mappingFailed =
+          runDiag.mappingFailed !== undefined
+            ? runDiag.mappingFailed
+            : quality.mappingFailed;
+
+        setDiagnostics(runDiag);
+        setItems(finalCombinedList);
         setPhase("review");
       } catch (err) {
         if (runTokenRef.current === token) {
+          setDiagnostics(runDiag);
           setPhase("error");
           const isTimeout =
             err instanceof Error &&
             (err.name === "TimeoutError" || err.name === "AbortError");
           setErrorMessage(
             isTimeout
-              ? "El archivo tardó demasiado en procesarse. Probá con un rango de páginas más corto o una imagen más nítida."
-              : "No se pudo conectar para analizar el archivo."
+              ? "El archivo tardó demasiado en procesarse. Probá con un rango de páginas más corto o en modo Planilla/Texto."
+              : err instanceof Error
+                ? err.message
+                : "No se pudo analizar el archivo."
           );
         }
       }
     },
-    [items]
+    [
+      diagnostics,
+      importWithPrices,
+      items,
+      priceImportMode,
+      retailMarginPct,
+      tenantUid,
+      useLocalGlobalMatch,
+    ]
   );
 
   const processFile = useCallback(
     async (file: File, options: Partial<ListImportStartOptions> = {}) => {
-      setSearchMissingImages(options.searchMissingImages ?? true);
-      setEnrichMissingPrices(options.enrichMissingPrices ?? true);
+      const nextSearchImg = options.searchMissingImages ?? false;
+      const nextEnrichPrice = options.enrichMissingPrices ?? false;
+      const nextUseGlobal = options.useLocalGlobalMatch ?? useLocalGlobalMatch;
+
+      setSearchMissingImages(nextSearchImg);
+      setEnrichMissingPrices(nextEnrichPrice);
+      if (options.useLocalGlobalMatch !== undefined) {
+        setUseLocalGlobalMatch(options.useLocalGlobalMatch);
+      }
       if (options.importWithPrices !== undefined) {
         setImportWithPrices(options.importWithPrices);
       }
@@ -1662,7 +1329,7 @@ export function useListImport({
       if (!isPdf && !isImage && !isSpreadsheet) {
         setPhase("error");
         setErrorMessage(
-          "Formato no admitido. Elegí un archivo PDF, Excel (.xlsx/.xls/.csv) o una imagen (JPG, PNG, WEBP)."
+          "Formato no admitido. Elegí un archivo Excel (.xlsx/.xls/.csv), PDF o una imagen (JPG, PNG, WEBP)."
         );
         return;
       }
@@ -1670,7 +1337,7 @@ export function useListImport({
       if (file.size > 25 * 1024 * 1024) {
         setPhase("error");
         setErrorMessage(
-          "El archivo supera los 25 MB. Probá con un archivo más liviano."
+          "El archivo supera los 25 MB. Probá con un archivo más liviano o dividilo."
         );
         return;
       }
@@ -1685,7 +1352,7 @@ export function useListImport({
         const meta = await inspectPdfMetadata(file);
         if (meta && meta.totalPages > 15) {
           const defaultEnd = meta.looksTextOnly
-            ? Math.min(30, meta.totalPages)
+            ? meta.totalPages
             : Math.min(15, meta.totalPages);
           setPendingPdfConfig({
             file,
@@ -1699,17 +1366,21 @@ export function useListImport({
           setExtractProgress(null);
           return;
         }
-        await executeFileExtraction(file, {
-          startPage: 1,
-          endPage: meta?.totalPages ?? 15,
-          useTextFast: Boolean(meta?.looksTextOnly),
-        });
+        await executeFileExtraction(
+          file,
+          {
+            startPage: 1,
+            endPage: meta?.totalPages ?? 15,
+            useTextFast: Boolean(meta?.looksTextOnly),
+          },
+          nextUseGlobal
+        );
         return;
       }
 
-      await executeFileExtraction(file);
+      await executeFileExtraction(file, undefined, nextUseGlobal);
     },
-    [executeFileExtraction]
+    [executeFileExtraction, useLocalGlobalMatch]
   );
 
   const confirmPdfRangeExtraction = useCallback(
@@ -1732,7 +1403,7 @@ export function useListImport({
     if (!lastPdfSession) return;
     const { file, totalPages, lastProcessedPage, useTextFast } = lastPdfSession;
     if (lastProcessedPage >= totalPages) return;
-    const batchSize = useTextFast ? 25 : 15;
+    const batchSize = useTextFast ? 40 : 15;
     const nextStart = lastProcessedPage + 1;
     const nextEnd = Math.min(totalPages, nextStart + batchSize - 1);
     await executeFileExtraction(file, {
@@ -1743,9 +1414,146 @@ export function useListImport({
     });
   }, [executeFileExtraction, lastPdfSession]);
 
+  const runAiFallbackForUnresolved = useCallback(async () => {
+    if (aiFallbackRunning || resolvedItems.length === 0) return;
+    const activeRows = resolvedItems.filter((it) => it.diffStatus !== "descartado");
+    if (activeRows.length === 0) return;
+
+    setAiFallbackRunning(true);
+    setPartialWarning(null);
+    try {
+      const outcome = await resolvePendingRowsWithAiFallback({
+        rows: activeRows.map((it) => ({
+          id: it.id,
+          extracted: it.extracted,
+          needsAiResolution: it.needsAiResolution,
+        })),
+        mappingFailed: diagnostics.mappingFailed,
+        providerKey: diagnostics.providerMappingKey,
+        columnMapping: columnMappingRef.current,
+        tenantUid: tenantUid ?? undefined,
+        remainingMonthlyAiQuota: aiQuotaRemaining,
+        isSuperAdmin,
+        onProgress: (msg) => setExtractProgress(msg),
+      });
+
+      if (outcome.updatedById.size > 0) {
+        setItems((prev) =>
+          prev.map((row) => {
+            const patch = outcome.updatedById.get(row.id);
+            if (!patch) return row;
+            return {
+              ...row,
+              needsAiResolution: false,
+              extracted: {
+                ...row.extracted,
+                ...patch,
+              },
+            };
+          })
+        );
+      }
+
+      setDiagnostics((prev) => ({
+        ...prev,
+        aiCallsCount: prev.aiCallsCount + outcome.aiBatchesSent,
+        aiCacheHits: (prev.aiCacheHits ?? 0) + outcome.cacheHits,
+        mappingFailed: false,
+      }));
+
+      if (outcome.error) {
+        setPartialWarning(outcome.error);
+      }
+    } finally {
+      setAiFallbackRunning(false);
+      setExtractProgress(null);
+    }
+  }, [
+    aiFallbackRunning,
+    aiQuotaRemaining,
+    diagnostics.mappingFailed,
+    diagnostics.providerMappingKey,
+    isSuperAdmin,
+    resolvedItems,
+    tenantUid,
+  ]);
+
+  const dismissPausedCheckpoint = useCallback(() => {
+    clearPausedImportCheckpoint();
+    setPausedCheckpoint(null);
+  }, []);
+
+  const resumePausedImport = useCallback(async () => {
+    if (!pausedCheckpoint || !tenantUid) return;
+    setPhase("importing");
+    setPartialWarning(null);
+    try {
+      const batchRes = await executeSerialTenantImportBatches({
+        comercioId: tenantUid,
+        archivo: pausedCheckpoint.archivo,
+        entries: pausedCheckpoint.entries,
+        sinCambiosCount: pausedCheckpoint.sinCambios,
+        descartadosCount: pausedCheckpoint.descartados,
+        maxArticulosImportacion,
+        maxEscriturasDia,
+        escriturasHoyCantidad,
+        resumeFromBatchIndex: pausedCheckpoint.nextBatchIndex,
+        existingImportId: pausedCheckpoint.importId,
+        priorCreatedIds: pausedCheckpoint.createdIds,
+        priorUpdatedIds: pausedCheckpoint.updatedIds,
+        onProgress: (p) =>
+          setBulkProgress({
+            completed: p.completed,
+            total: p.total,
+            batchIndex: p.batchIndex,
+            totalBatches: p.totalBatches,
+            label: p.label,
+          }),
+      });
+
+      if (batchRes.pausedByQuota) {
+        setPausedCheckpoint(loadPausedImportCheckpoint(tenantUid));
+        setPartialWarning(
+          batchRes.errorMessage ||
+            `Importación pausada en lote ${batchRes.ultimoLote}. Podés reanudarla cuando recuperes cuota.`
+        );
+      } else {
+        setPausedCheckpoint(null);
+        setPartialWarning(null);
+      }
+
+      setDiagnostics((prev) => ({
+        ...prev,
+        importCheckpointId: batchRes.importId,
+      }));
+      setBulkProgress(null);
+      setPhase("completed");
+    } catch (err) {
+      setBulkProgress(null);
+      setPhase("error");
+      setErrorMessage(
+        err instanceof Error ? err.message : "No se pudo reanudar la importación pausada."
+      );
+    }
+  }, [
+    escriturasHoyCantidad,
+    maxArticulosImportacion,
+    maxEscriturasDia,
+    pausedCheckpoint,
+    tenantUid,
+  ]);
+
   const confirmImportSelected = useCallback(async () => {
     const token = ++runTokenRef.current;
-    const selectedEntries = resolvedItems.filter((item) => item.selected);
+    const selectedEntries = resolvedItems.filter(
+      (item) =>
+        item.selected &&
+        item.diffStatus !== "descartado" &&
+        !(
+          item.diffStatus === "sin_cambios" &&
+          duplicateMode === "update_existing"
+        )
+    );
     if (selectedEntries.length === 0) return;
 
     const withPrices = importWithPrices;
@@ -1756,6 +1564,7 @@ export function useListImport({
     const currentDuplicateMode = duplicateMode;
     const doReplaceExistingImages = replaceExistingImages;
 
+    setBulkProgress(null);
     setItems(
       resolvedItems.map((item) =>
         item.selected
@@ -1771,8 +1580,413 @@ export function useListImport({
     );
     setPhase("importing");
 
+    const canUseFastBulkPath = Boolean(onBulkImportWines) && !doImageSearch && !doPriceEnrich;
+
+    // FAST DIRECT BULK SAVE (for 1,000+ rows without per-item web bottlenecks)
+    if (canUseFastBulkPath && onBulkImportWines) {
+      const creates: WineItem[] = [];
+      const updates: WineItem[] = [];
+      const batchEntries: ImportBatchEntryInput[] = [];
+      const createEntryIds = new Map<string, string>();
+      const updateEntryIds = new Map<string, string>();
+      const skippedEntryIds = new Map<string, string>();
+      const batchSignatures = new Set<string>();
+      const batchBarcodes = new Set<string>();
+
+      const invBarcodeMap = new Map<string, WineItem>();
+      for (const w of existingWinesRef.current) {
+        const b1 = normalizeBarcode(w.codigoBarra || "").toLowerCase();
+        const b2 = normalizeBarcode(w.codigoBarraCaja || "").toLowerCase();
+        if (b1.length >= 4 && !invBarcodeMap.has(b1)) invBarcodeMap.set(b1, w);
+        if (b2.length >= 4 && !invBarcodeMap.has(b2)) invBarcodeMap.set(b2, w);
+      }
+
+      const baseTimestamp = Date.now();
+      for (let i = 0; i < selectedEntries.length; i++) {
+        if (i > 0 && i % 400 === 0) {
+          await new Promise((r) => setTimeout(r, 0));
+          if (runTokenRef.current !== token) return;
+        }
+        const entry = selectedEntries[i];
+        const ext = entry.extracted;
+        const candBarcode = normalizeBarcode(ext.codigoBarra || "").toLowerCase();
+        const sig = buildFastBatchDedupeSignature(ext);
+
+        if (
+          entry.isDuplicateInBatch ||
+          (candBarcode.length >= 4 && batchBarcodes.has(candBarcode)) ||
+          batchSignatures.has(sig)
+        ) {
+          skippedEntryIds.set(entry.id, "Omitido (repetido en el archivo)");
+          continue;
+        }
+
+        const existingInventoryMatch =
+          (entry.duplicateWineId
+            ? existingWinesRef.current.find((w) => w.id === entry.duplicateWineId)
+            : undefined) ??
+          (candBarcode.length >= 4 ? invBarcodeMap.get(candBarcode) : undefined) ??
+          findStrictInventoryDuplicate(
+            {
+              nombre: ext.nombre,
+              bodega: ext.bodega,
+              varietal: ext.varietal,
+              tipo: ext.tipo,
+              volumen: ext.volumen,
+              codigoBarra: ext.codigoBarra,
+              codigoProveedor: ext.codigoProveedor,
+            },
+            existingWinesRef.current
+          );
+
+        const effectivePrices = computeEffectiveImportPrices(
+          ext,
+          withPrices,
+          currentPriceMode,
+          currentMarginPct
+        );
+        const finalCosto = effectivePrices.costo;
+        const finalSugerido = effectivePrices.suggestedPrice;
+        const finalPrice = effectivePrices.retailPrice;
+        const finalWholesale = effectivePrices.wholesalePrice;
+        const finalPrecioEtiqueta = withPrices
+          ? (effectivePrices.retailPrice ?? ext.precio ?? null)
+          : null;
+        const finalFuentePrecio = withPrices
+          ? finalPrice !== null
+            ? effectivePrices.isSuggestedOnly
+              ? "Precio sugerido bodega"
+              : effectivePrices.isCalculatedFromCost
+                ? `Lista importada (+${currentMarginPct}%)`
+                : "Lista importada"
+            : finalCosto !== null
+              ? "Costo de lista"
+              : ""
+          : "";
+
+        const scannedImageDataUrl = entry.croppedImageDataUrl || "";
+        const storeImageDataUrl = scannedImageDataUrl
+          ? undefined
+          : entry.globalImageDataUrl || undefined;
+        const storeImageUrl = scannedImageDataUrl ? "" : entry.globalImageUrl || "";
+
+        if (existingInventoryMatch && currentDuplicateMode === "update_existing") {
+          const nowIso = new Date().toISOString();
+          const nextCosto = finalCosto !== null ? finalCosto : existingInventoryMatch.costo ?? null;
+          const nextSugerido =
+            finalSugerido !== null
+              ? finalSugerido
+              : existingInventoryMatch.precioSugeridoBodega ?? null;
+          const nextPrecio =
+            finalPrice !== null ? finalPrice : existingInventoryMatch.precio ?? null;
+          const nextMayorista =
+            finalWholesale !== null
+              ? finalWholesale
+              : existingInventoryMatch.precioMayorista ?? null;
+          const nextMarkupValue =
+            currentPriceMode === "cost_plus_margin" && nextCosto !== null
+              ? currentMarginPct
+              : nextCosto !== null && nextCosto > 0 && nextPrecio !== null && nextPrecio > 0
+                ? Math.round(((nextPrecio - nextCosto) / nextCosto) * 1000) / 10
+                : existingInventoryMatch.markupValue ?? 50;
+
+          const shouldUseFilePhoto =
+            Boolean(scannedImageDataUrl) &&
+            (doReplaceExistingImages || !existingInventoryMatch.scannedImageDataUrl);
+
+          const updatedExistingRaw: WineItem = {
+            ...existingInventoryMatch,
+            bodega: existingInventoryMatch.bodega || ext.bodega,
+            varietal: existingInventoryMatch.varietal || ext.varietal,
+            cosecha: existingInventoryMatch.cosecha || ext.cosecha,
+            region: existingInventoryMatch.region || ext.region,
+            costo: nextCosto,
+            precioSugeridoBodega: nextSugerido,
+            precio: nextPrecio,
+            precioMayorista: nextMayorista,
+            markupValue: nextMarkupValue,
+            unidadesPorCaja:
+              ext.unidadesPorCaja ?? existingInventoryMatch.unidadesPorCaja,
+            codigoBarra: existingInventoryMatch.codigoBarra || ext.codigoBarra,
+            fuentePrecio:
+              finalFuentePrecio || existingInventoryMatch.fuentePrecio,
+            scannedImageDataUrl: shouldUseFilePhoto
+              ? scannedImageDataUrl
+              : existingInventoryMatch.scannedImageDataUrl,
+            storeImageDataUrl:
+              existingInventoryMatch.storeImageDataUrl || storeImageDataUrl,
+            storeImageUrl:
+              existingInventoryMatch.storeImageUrl || storeImageUrl || undefined,
+            activeImage: shouldUseFilePhoto
+              ? "scanned"
+              : existingInventoryMatch.activeImage,
+            updatedAt: nowIso,
+          };
+
+          const updatedExisting = appendWinePriceHistoryIfChanged(
+            existingInventoryMatch,
+            updatedExistingRaw,
+            "Actualización por lista importada"
+          );
+          updates.push(updatedExisting);
+          batchEntries.push({
+            id: updatedExisting.id,
+            wine: updatedExisting,
+            isUpdate: true,
+            huella: entry.huella || updatedExisting.id,
+          });
+          updateEntryIds.set(updatedExisting.id, entry.id);
+          batchSignatures.add(sig);
+          if (candBarcode.length >= 4) batchBarcodes.add(candBarcode);
+          continue;
+        }
+
+        const computedMarkup =
+          currentPriceMode === "cost_plus_margin" && finalCosto !== null
+            ? currentMarginPct
+            : finalCosto !== null && finalCosto > 0 && finalPrice !== null && finalPrice > 0
+              ? Math.round(((finalPrice - finalCosto) / finalCosto) * 1000) / 10
+              : 50;
+
+        const nowIso = new Date().toISOString();
+        const wineId = buildDeterministicImportArticleId({
+          codigoBarra: ext.codigoBarra,
+          sku: ext.codigoProveedor,
+          nombre: ext.nombre,
+          bodega: ext.bodega,
+          volumen: ext.volumen,
+        });
+        const safeQty = ext.outOfStock
+          ? 0
+          : Math.max(0, Math.round(ext.cantidad ?? 1));
+        const combinedNotas = [
+          ext.notas,
+          ext.codigoProveedor ? `Cód. Prov: ${ext.codigoProveedor}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+          .slice(0, 220);
+
+        const defaultVol =
+          getCategoryFieldProfile(ext.tipo).defaultVolume || "Unidad";
+
+        const newWineRaw: WineItem = {
+          id: wineId,
+          nombre: ext.nombre,
+          bodega: ext.bodega,
+          varietal: ext.varietal,
+          tipo: ext.tipo,
+          cosecha: ext.cosecha,
+          region: ext.region,
+          volumen: ext.volumen || defaultVol,
+          costo: finalCosto,
+          markupMode: "percent",
+          markupValue: computedMarkup,
+          precio: finalPrice,
+          wholesaleMarkupMode: "percent",
+          wholesaleMarkupValue: 30,
+          precioMayorista: finalWholesale,
+          precioSugeridoBodega: finalSugerido,
+          precioEtiqueta: finalPrecioEtiqueta,
+          cantidad: safeQty,
+          outOfStock: Boolean(ext.outOfStock) || safeQty === 0,
+          fuentePrecio: finalFuentePrecio,
+          productoUrl: "",
+          notas: combinedNotas,
+          scannedImageDataUrl,
+          storeImageDataUrl,
+          storeImageUrl: storeImageUrl || undefined,
+          activeImage: scannedImageDataUrl ? "scanned" : "store",
+          scannedAt: nowIso,
+          updatedAt: nowIso,
+          enriched: Boolean(entry.globalMatchId),
+          ...(entry.globalMatchId ? { globalId: entry.globalMatchId } : {}),
+          ...(ext.codigoBarra ? { codigoBarra: ext.codigoBarra } : {}),
+          ...(ext.codigoProveedor ? { sku: ext.codigoProveedor } : {}),
+          ...(ext.unidadesPorCaja ? { unidadesPorCaja: ext.unidadesPorCaja } : {}),
+        };
+
+        const newWine = appendWinePriceHistoryIfChanged(
+          null,
+          newWineRaw,
+          "Importación masiva"
+        );
+        creates.push(newWine);
+        batchEntries.push({
+          id: wineId,
+          wine: newWine,
+          isUpdate: false,
+          huella: entry.huella || wineId,
+        });
+        createEntryIds.set(wineId, entry.id);
+        batchSignatures.add(sig);
+        if (candBarcode.length >= 4) batchBarcodes.add(candBarcode);
+      }
+
+      if (runTokenRef.current !== token) return;
+
+      const bulkResult = await onBulkImportWines(
+        { creates, updates },
+        (progress) => {
+          if (runTokenRef.current === token) {
+            setBulkProgress(progress);
+          }
+        }
+      );
+
+      let tenantCheckpointId: string | undefined;
+      if (
+        tenantUid &&
+        batchEntries.length > 0 &&
+        (typeof navigator === "undefined" || navigator.onLine !== false)
+      ) {
+        const unchangedSkipped = resolvedItems.filter(
+          (it) => it.diffStatus === "sin_cambios"
+        ).length;
+        const discardedSkipped = resolvedItems.filter(
+          (it) => it.diffStatus === "descartado"
+        ).length;
+        const tenantBatchRes = await executeSerialTenantImportBatches({
+          comercioId: tenantUid,
+          archivo: fileName || "importacion",
+          entries: batchEntries,
+          sinCambiosCount: unchangedSkipped,
+          descartadosCount: discardedSkipped,
+          maxArticulosImportacion,
+          maxEscriturasDia,
+          escriturasHoyCantidad,
+          onProgress: (p) => {
+            if (runTokenRef.current === token) {
+              setBulkProgress({
+                completed: p.completed,
+                total: p.total,
+                batchIndex: p.batchIndex,
+                totalBatches: p.totalBatches,
+                label: p.label,
+              });
+            }
+          },
+        }).catch(() => null);
+
+        if (tenantBatchRes) {
+          tenantCheckpointId = tenantBatchRes.importId;
+          if (tenantBatchRes.pausedByQuota) {
+            setPausedCheckpoint(loadPausedImportCheckpoint(tenantUid));
+            setPartialWarning(
+              tenantBatchRes.errorMessage ||
+                `Escritura pausada por cuota en lote ${tenantBatchRes.ultimoLote}. Podés reanudar sin duplicar.`
+            );
+          } else {
+            setPausedCheckpoint(null);
+          }
+        }
+      }
+
+      if (runTokenRef.current !== token) return;
+
+      const createdSet = new Set(bulkResult.createdIds);
+      const updatedSet = new Set(bulkResult.updatedIds);
+      const skippedQuotaMap = new Map(
+        bulkResult.skippedQuotaIds.map((x) => [x.id, x.reason])
+      );
+      const failedMap = new Map(
+        bulkResult.failedIds.map((x) => [x.id, x.reason])
+      );
+
+      const entryToWineId = new Map<string, string>();
+      for (const [wineId, entryId] of createEntryIds.entries()) {
+        entryToWineId.set(entryId, wineId);
+      }
+      for (const [wineId, entryId] of updateEntryIds.entries()) {
+        entryToWineId.set(entryId, wineId);
+      }
+
+      setItems((prev) =>
+        prev.map((item) => {
+          if (skippedEntryIds.has(item.id)) {
+            return {
+              ...item,
+              status: "skipped",
+              statusDetail: skippedEntryIds.get(item.id),
+            };
+          }
+          const mappedWineId = entryToWineId.get(item.id);
+          if (!mappedWineId) return item;
+          if (createdSet.has(mappedWineId)) {
+            return {
+              ...item,
+              status: "done",
+              wineId: mappedWineId,
+              statusDetail: "Cargado en inventario",
+            };
+          }
+          if (updatedSet.has(mappedWineId)) {
+            return {
+              ...item,
+              status: "done",
+              wineId: mappedWineId,
+              statusDetail: "Actualizado (sin duplicar)",
+            };
+          }
+          if (skippedQuotaMap.has(mappedWineId)) {
+            return {
+              ...item,
+              status: "skipped",
+              statusDetail: skippedQuotaMap.get(mappedWineId),
+            };
+          }
+          if (failedMap.has(mappedWineId)) {
+            return {
+              ...item,
+              status: "error",
+              statusDetail: failedMap.get(mappedWineId),
+            };
+          }
+          return item;
+        })
+      );
+
+      const skippedReasons: Array<{ nombre: string; motivo: string }> = [
+        ...bulkResult.skippedQuotaIds.map((x) => ({
+          nombre: x.nombre,
+          motivo: x.reason,
+        })),
+        ...bulkResult.failedIds.map((x) => ({
+          nombre: x.nombre,
+          motivo: x.reason,
+        })),
+      ];
+
+      setDiagnostics((prev) => ({
+        ...prev,
+        ...(tenantCheckpointId ? { importCheckpointId: tenantCheckpointId } : {}),
+        lastSaveReport: {
+          created: bulkResult.createdIds.length,
+          updated: bulkResult.updatedIds.length,
+          skippedQuota: bulkResult.skippedQuotaIds.length,
+          failed: bulkResult.failedIds.length,
+          skippedReasons,
+        },
+      }));
+
+      if (onContributeGlobalCatalog && shouldContributeToGlobalCatalog(creates, updates)) {
+        onContributeGlobalCatalog([...creates.slice(0, 120), ...updates.slice(0, 60)]);
+      }
+
+      setBulkProgress(null);
+      setPhase("completed");
+      return;
+    }
+
+    // Standard per-item path (only when web image search or vinoteca price enrichment is enabled)
     const importedWinesForGlobal: WineItem[] = [];
     const batchCreatedWines: WineItem[] = [];
+    let enrichQuotaExhausted = false;
+    let createdCount = 0;
+    let updatedCount = 0;
+    let skippedQuotaCount = 0;
+    let failedCount = 0;
+    const skippedReasons: Array<{ nombre: string; motivo: string }> = [];
 
     const processEntry = async (entry: ListImportItem) => {
       if (runTokenRef.current !== token) return;
@@ -1793,6 +2007,7 @@ export function useListImport({
       const finalCosto = effectivePrices.costo;
       const finalSugerido = effectivePrices.suggestedPrice;
       let finalPrice = effectivePrices.retailPrice;
+      const finalWholesale = effectivePrices.wholesalePrice;
       const finalPrecioEtiqueta = withPrices
         ? (effectivePrices.retailPrice ?? ext.precio ?? null)
         : null;
@@ -1815,7 +2030,6 @@ export function useListImport({
       let wasEnriched = Boolean(entry.globalMatchId);
 
       try {
-        // Guard against race or same-file duplicates created in this run
         const alreadyInBatch = findStrictInventoryDuplicate(
           {
             nombre: ext.nombre,
@@ -1824,6 +2038,7 @@ export function useListImport({
             tipo: ext.tipo,
             volumen: ext.volumen,
             codigoBarra: ext.codigoBarra,
+            codigoProveedor: ext.codigoProveedor,
           },
           batchCreatedWines
         );
@@ -1847,6 +2062,7 @@ export function useListImport({
               tipo: ext.tipo,
               volumen: ext.volumen,
               codigoBarra: ext.codigoBarra,
+              codigoProveedor: ext.codigoProveedor,
             },
             existingWinesRef.current
           );
@@ -1860,6 +2076,10 @@ export function useListImport({
               : existingInventoryMatch.precioSugeridoBodega ?? null;
           const nextPrecio =
             finalPrice !== null ? finalPrice : existingInventoryMatch.precio ?? null;
+          const nextMayorista =
+            finalWholesale !== null
+              ? finalWholesale
+              : existingInventoryMatch.precioMayorista ?? null;
           const nextMarkupValue =
             currentPriceMode === "cost_plus_margin" && nextCosto !== null
               ? currentMarginPct
@@ -1880,6 +2100,7 @@ export function useListImport({
             costo: nextCosto,
             precioSugeridoBodega: nextSugerido,
             precio: nextPrecio,
+            precioMayorista: nextMayorista,
             markupValue: nextMarkupValue,
             unidadesPorCaja:
               ext.unidadesPorCaja ?? existingInventoryMatch.unidadesPorCaja,
@@ -1907,6 +2128,7 @@ export function useListImport({
 
           if (onUpdateExistingWine) {
             onUpdateExistingWine(updatedExisting);
+            updatedCount++;
             importedWinesForGlobal.push(updatedExisting);
             updateItem(entry.id, {
               status: "done",
@@ -1930,7 +2152,7 @@ export function useListImport({
           if (cachedRemote) storeImageDataUrl = cachedRemote;
         }
 
-        if (!scannedImageDataUrl && !storeImageDataUrl && doImageSearch) {
+        if (!scannedImageDataUrl && !storeImageDataUrl && doImageSearch && !enrichQuotaExhausted) {
           updateItem(entry.id, {
             status: "searching_image",
             statusDetail: "Buscando imagen del producto...",
@@ -1955,7 +2177,9 @@ export function useListImport({
                 fast: true,
               }),
             });
-            if (imgRes.ok) {
+            if (imgRes.status === 429 || imgRes.status === 403) {
+              enrichQuotaExhausted = true;
+            } else if (imgRes.ok) {
               const imgData = (await imgRes.json()) as ImageSearchApiResponse;
               const candidates = (imgData.images || []).slice(0, 3);
               for (const cand of candidates) {
@@ -1979,7 +2203,7 @@ export function useListImport({
         if (runTokenRef.current !== token) return;
 
         const supportsStoreEnrich = getCategoryFieldProfile(ext.tipo).showStoreEnrich;
-        if (doPriceEnrich && finalPrice === null && supportsStoreEnrich) {
+        if (doPriceEnrich && finalPrice === null && supportsStoreEnrich && !enrichQuotaExhausted) {
           updateItem(entry.id, {
             status: "importing",
             statusDetail: "Buscando precio en vinotecas...",
@@ -2048,7 +2272,7 @@ export function useListImport({
         const wineId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const safeQty = ext.outOfStock
           ? 0
-          : Math.max(0, Math.round(ext.cantidad || 1));
+          : Math.max(0, Math.round(ext.cantidad ?? 1));
         const combinedNotas = [
           ext.notas,
           ext.codigoProveedor ? `Cód. Prov: ${ext.codigoProveedor}` : "",
@@ -2056,6 +2280,9 @@ export function useListImport({
           .filter(Boolean)
           .join(" · ")
           .slice(0, 220);
+
+        const defaultVol =
+          getCategoryFieldProfile(ext.tipo).defaultVolume || "Unidad";
 
         const newWineRaw: WineItem = {
           id: wineId,
@@ -2065,14 +2292,14 @@ export function useListImport({
           tipo: ext.tipo,
           cosecha: finalCosecha,
           region: finalRegion,
-          volumen: ext.volumen || "750 ml",
+          volumen: ext.volumen || defaultVol,
           costo: finalCosto,
           markupMode: "percent",
           markupValue: computedMarkup,
           precio: finalPrice,
           wholesaleMarkupMode: "percent",
           wholesaleMarkupValue: 30,
-          precioMayorista: null,
+          precioMayorista: finalWholesale,
           precioSugeridoBodega: finalSugerido,
           precioEtiqueta: finalPrecioEtiqueta,
           cantidad: safeQty,
@@ -2097,8 +2324,25 @@ export function useListImport({
           "Importación de lista"
         );
 
+        const importOutcome = onImportWine(newWine);
+        if (
+          importOutcome === false ||
+          (typeof importOutcome === "object" && importOutcome !== null && !importOutcome.ok)
+        ) {
+          const motivo =
+            typeof importOutcome === "object" && importOutcome?.message
+              ? importOutcome.message
+              : "Límite de productos del plan alcanzado";
+          skippedQuotaCount++;
+          skippedReasons.push({ nombre: ext.nombre, motivo });
+          updateItem(entry.id, {
+            status: "skipped",
+            statusDetail: motivo,
+          });
+          return;
+        }
+        createdCount++;
         batchCreatedWines.push(newWine);
-        onImportWine(newWine);
         importedWinesForGlobal.push(newWine);
 
         updateItem(entry.id, {
@@ -2115,6 +2359,11 @@ export function useListImport({
                 : "Cargado al inventario",
         });
       } catch {
+        failedCount++;
+        skippedReasons.push({
+          nombre: ext.nombre,
+          motivo: "Error al cargar este producto",
+        });
         updateItem(entry.id, {
           status: "error",
           statusDetail: "Error al cargar este producto",
@@ -2122,7 +2371,7 @@ export function useListImport({
       }
     };
 
-    const concurrency = Math.min(4, selectedEntries.length);
+    const concurrency = Math.min(2, selectedEntries.length);
     let nextIndex = 0;
     const workers = Array.from({ length: concurrency }, async () => {
       while (nextIndex < selectedEntries.length && runTokenRef.current === token) {
@@ -2137,12 +2386,27 @@ export function useListImport({
     }
 
     if (runTokenRef.current === token) {
+      setDiagnostics((prev) => ({
+        ...prev,
+        lastSaveReport: {
+          created: createdCount,
+          updated: updatedCount,
+          skippedQuota: skippedQuotaCount,
+          failed: failedCount,
+          skippedReasons,
+        },
+      }));
       setPhase("completed");
     }
   }, [
     duplicateMode,
     enrichMissingPrices,
+    escriturasHoyCantidad,
+    fileName,
     importWithPrices,
+    maxArticulosImportacion,
+    maxEscriturasDia,
+    onBulkImportWines,
     onContributeGlobalCatalog,
     onImportWine,
     onUpdateExistingWine,
@@ -2151,6 +2415,7 @@ export function useListImport({
     resolvedItems,
     retailMarginPct,
     searchMissingImages,
+    tenantUid,
     updateItem,
   ]);
 
@@ -2164,13 +2429,32 @@ export function useListImport({
     let duplicates = 0;
     let selectedDuplicates = 0;
     let croppedPhotos = 0;
+    let newDiffCount = 0;
+    let modifiedDiffCount = 0;
+    let unchangedDiffCount = 0;
+    let discardedDiffCount = 0;
+    let unresolvedAiCount = 0;
     for (const item of resolvedItems) {
       if (item.croppedImageDataUrl) croppedPhotos++;
       if (item.selected) selected++;
-      if (item.isDuplicateInInventory) {
+      if (item.isDuplicateInInventory && item.diffStatus !== "descartado") {
         duplicates++;
         if (item.selected) selectedDuplicates++;
       }
+      if (item.diffStatus === "nuevo") newDiffCount++;
+      else if (item.diffStatus === "modificado") modifiedDiffCount++;
+      else if (item.diffStatus === "sin_cambios") unchangedDiffCount++;
+      else if (item.diffStatus === "descartado") discardedDiffCount++;
+
+      if (
+        item.diffStatus !== "descartado" &&
+        (item.needsAiResolution ||
+          item.extracted.tipo === "Otro" ||
+          !item.extracted.bodega?.trim())
+      ) {
+        unresolvedAiCount++;
+      }
+
       if (item.status === "pending") pending++;
       else if (item.status === "searching_image" || item.status === "importing") processing++;
       else if (item.status === "done") done++;
@@ -2188,14 +2472,19 @@ export function useListImport({
       done,
       error,
       skipped,
-      isRunning: phase === "extracting" || phase === "importing",
+      newDiffCount,
+      modifiedDiffCount,
+      unchangedDiffCount,
+      discardedDiffCount,
+      unresolvedAiCount,
+      isRunning: phase === "extracting" || phase === "importing" || aiFallbackRunning,
     };
-  }, [phase, resolvedItems]);
+  }, [aiFallbackRunning, phase, resolvedItems]);
 
   const retryLastImport = useCallback(async () => {
     const last = lastAttemptRef.current;
     if (!last) return;
-    await executeFileExtraction(last.file, last.pdfRange);
+    await executeFileExtraction(last.file, last.pdfRange, last.overrideUseGlobal);
   }, [executeFileExtraction]);
 
   return {
@@ -2204,6 +2493,8 @@ export function useListImport({
     pendingPdfConfig,
     lastPdfSession,
     extractProgress,
+    bulkProgress,
+    diagnostics,
     errorMessage,
     partialWarning,
     canRetry,
@@ -2219,15 +2510,23 @@ export function useListImport({
     setSearchMissingImages,
     enrichMissingPrices,
     setEnrichMissingPrices,
+    useLocalGlobalMatch,
+    setUseLocalGlobalMatch,
     replaceExistingImages,
     setReplaceExistingImages,
     duplicateMode,
     setDuplicateMode,
+    aiFallbackRunning,
+    pausedCheckpoint,
     processFile,
     confirmPdfRangeExtraction,
     processNextPdfBatch,
     retryLastImport,
+    runAiFallbackForUnresolved,
+    resumePausedImport,
+    dismissPausedCheckpoint,
     confirmImportSelected,
+    updateExtractedItem,
     toggleItemSelected,
     selectAllNonDuplicates,
     selectDuplicatesForUpdate,
@@ -2236,4 +2535,11 @@ export function useListImport({
     cancelImport,
     resetImport,
   };
+}
+
+function shouldContributeToGlobalCatalog(
+  creates: WineItem[],
+  updates: WineItem[]
+): boolean {
+  return creates.length > 0 || updates.length > 0;
 }

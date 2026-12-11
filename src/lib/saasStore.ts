@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   query,
   serverTimestamp,
   setDoc,
@@ -13,6 +14,7 @@ import {
 import type { User } from "firebase/auth";
 import {
   db,
+  fetchIsSuperAdminClaim,
   handleFirestoreError,
   isFirestoreOfflineError,
   isFirestoreQuotaError,
@@ -26,8 +28,9 @@ import {
   DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS,
   DEFAULT_GRANULAR_PERMISSIONS,
   DEFAULT_PENDING_TENANT_CONFIG,
+  getCurrentArgentinaMonthKey,
   getPlanPresetConfig,
-  isSuperAdminEmail,
+  getTenantAiUsageDocId,
   SAAS_PLANS,
   type EmployeeLink,
   type GranularPermissionsMap,
@@ -40,6 +43,7 @@ import {
   type SaasPlanId,
   type SaasTenant,
   type SaasTenantStatus,
+  type TenantAiUsage,
 } from "../types/saas";
 
 function clampStr(val: unknown, maxLen: number): string {
@@ -185,6 +189,9 @@ function docToSaasTenant(id: string, data: Record<string, unknown>): SaasTenant 
     customers: typeof modRaw.customers === "boolean" ? modRaw.customers : defaultMod,
     purchases: typeof modRaw.purchases === "boolean" ? modRaw.purchases : defaultMod,
     employees: typeof modRaw.employees === "boolean" ? modRaw.employees : defaultMod,
+    quotes: typeof modRaw.quotes === "boolean" ? modRaw.quotes : defaultMod,
+    arcaFiscal: typeof modRaw.arcaFiscal === "boolean" ? modRaw.arcaFiscal : defaultMod,
+    auditTrail: typeof modRaw.auditTrail === "boolean" ? modRaw.auditTrail : defaultMod,
   };
 
   const gpRaw = (data.granularPermissions as Record<string, any> | undefined) ?? {};
@@ -225,6 +232,14 @@ function docToSaasTenant(id: string, data: Record<string, unknown>): SaasTenant 
       view: typeof gpRaw.advancedReports?.view === "boolean" ? gpRaw.advancedReports.view : DEFAULT_GRANULAR_PERMISSIONS.advancedReports.view,
       exportReport: typeof gpRaw.advancedReports?.exportReport === "boolean" ? gpRaw.advancedReports.exportReport : DEFAULT_GRANULAR_PERMISSIONS.advancedReports.exportReport,
     },
+    arcaFiscal: {
+      view: typeof gpRaw.arcaFiscal?.view === "boolean" ? gpRaw.arcaFiscal.view : DEFAULT_GRANULAR_PERMISSIONS.arcaFiscal!.view,
+      issue: typeof gpRaw.arcaFiscal?.issue === "boolean" ? gpRaw.arcaFiscal.issue : DEFAULT_GRANULAR_PERMISSIONS.arcaFiscal!.issue,
+      creditNote: typeof gpRaw.arcaFiscal?.creditNote === "boolean" ? gpRaw.arcaFiscal.creditNote : DEFAULT_GRANULAR_PERMISSIONS.arcaFiscal!.creditNote,
+      configure: typeof gpRaw.arcaFiscal?.configure === "boolean" ? gpRaw.arcaFiscal.configure : DEFAULT_GRANULAR_PERMISSIONS.arcaFiscal!.configure,
+      cashShift: typeof gpRaw.arcaFiscal?.cashShift === "boolean" ? gpRaw.arcaFiscal.cashShift : DEFAULT_GRANULAR_PERMISSIONS.arcaFiscal!.cashShift,
+      switchLedgerView: typeof gpRaw.arcaFiscal?.switchLedgerView === "boolean" ? gpRaw.arcaFiscal.switchLedgerView : DEFAULT_GRANULAR_PERMISSIONS.arcaFiscal!.switchLedgerView,
+    },
   };
 
   return {
@@ -239,9 +254,30 @@ function docToSaasTenant(id: string, data: Record<string, unknown>): SaasTenant 
     limite_productos: clampInt(data.limite_productos, 0, 100_000, 150),
     limite_ventas_mes: clampInt(data.limite_ventas_mes, 0, 1_000_000, 300),
     limite_empleados: clampInt(data.limite_empleados, 0, 500, 2),
+    limite_escaneos_mes: clampInt(
+      data.limite_escaneos_mes,
+      0,
+      100_000,
+      status === "pending" ? 0 : getPlanPresetConfig(planId).limite_escaneos_mes
+    ),
+    compartirEnGlobal: data.compartirEnGlobal !== false,
+    maxArticulosImportacion: clampInt(
+      data.maxArticulosImportacion,
+      50,
+      50_000,
+      planId === "full" ? 10_000 : planId === "comercio" ? 2_500 : 1_000
+    ),
+    maxEscriturasDia: clampInt(
+      data.maxEscriturasDia,
+      100,
+      100_000,
+      planId === "full" ? 20_000 : planId === "comercio" ? 8_000 : 3_000
+    ),
     disablePdfArticleImport: Boolean(data.disablePdfArticleImport),
     disablePhotoPurchaseImport: Boolean(data.disablePhotoPurchaseImport),
     disableGlobalCatalog: Boolean(data.disableGlobalCatalog),
+    disableAuditPanel: Boolean(data.disableAuditPanel),
+    lockAuditPanel: Boolean(data.lockAuditPanel),
     notes: clampStr(data.notes, 1000),
     createdAt: tsToIso(data.createdAt),
     updatedAt: tsToIso(data.updatedAt),
@@ -287,6 +323,14 @@ function docToEmployeeLink(id: string, data: Record<string, unknown>): EmployeeL
       view: typeof gpRaw.advancedReports?.view === "boolean" ? gpRaw.advancedReports.view : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.advancedReports.view,
       exportReport: typeof gpRaw.advancedReports?.exportReport === "boolean" ? gpRaw.advancedReports.exportReport : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.advancedReports.exportReport,
     },
+    arcaFiscal: {
+      view: typeof gpRaw.arcaFiscal?.view === "boolean" ? gpRaw.arcaFiscal.view : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.arcaFiscal!.view,
+      issue: typeof gpRaw.arcaFiscal?.issue === "boolean" ? gpRaw.arcaFiscal.issue : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.arcaFiscal!.issue,
+      creditNote: typeof gpRaw.arcaFiscal?.creditNote === "boolean" ? gpRaw.arcaFiscal.creditNote : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.arcaFiscal!.creditNote,
+      configure: typeof gpRaw.arcaFiscal?.configure === "boolean" ? gpRaw.arcaFiscal.configure : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.arcaFiscal!.configure,
+      cashShift: typeof gpRaw.arcaFiscal?.cashShift === "boolean" ? gpRaw.arcaFiscal.cashShift : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.arcaFiscal!.cashShift,
+      switchLedgerView: typeof gpRaw.arcaFiscal?.switchLedgerView === "boolean" ? gpRaw.arcaFiscal.switchLedgerView : DEFAULT_EMPLOYEE_GRANULAR_PERMISSIONS.arcaFiscal!.switchLedgerView,
+    },
   };
 
   return {
@@ -314,7 +358,7 @@ function docToPlanRequest(id: string, data: Record<string, unknown>): PlanReques
   const paymentGateway: PaymentGatewayChoice =
     gwRaw === "mercadopago" || gwRaw === "stripe" || gwRaw === "transferencia"
       ? gwRaw
-      : "mercadopago";
+      : "transferencia";
   const statusRaw = data.status;
   const status: PlanRequestStatus =
     statusRaw === "contacted" ||
@@ -332,6 +376,8 @@ function docToPlanRequest(id: string, data: Record<string, unknown>): PlanReques
     contactEmail: clampStr(data.contactEmail, 200),
     whatsapp: clampStr(data.whatsapp, 30),
     paymentGateway,
+    transferReference: clampStr(data.transferReference, 120),
+    transferSenderName: clampStr(data.transferSenderName, 120),
     applicantUid: clampStr(data.applicantUid, 128),
     status,
     notes: clampStr(data.notes, 500),
@@ -344,7 +390,7 @@ export async function resolveUserTenantSession(
   user: User
 ): Promise<ResolvedTenantSession> {
   const emailLower = normalizeEmailDocId(user.email || "");
-  const superAdmin = isSuperAdminEmail(emailLower);
+  const superAdmin = await fetchIsSuperAdminClaim(user);
 
   const fallbackOwner: ResolvedTenantSession = {
     userUid: user.uid,
@@ -405,7 +451,7 @@ export async function ensureSaasTenantForOwner(
   const safeUid = sanitizeFirestoreId(user.uid, "user");
   const path = `saasTenants/${safeUid}`;
   const ref = doc(db, "saasTenants", safeUid);
-  const superAdmin = isSuperAdminEmail(user.email);
+  const superAdmin = await fetchIsSuperAdminClaim(user);
   const cleanEmail = normalizeEmailDocId(user.email || "");
   const cleanStoreName =
     clampStr(storeName || user.displayName || cleanEmail.split("@")[0] || "Mi Comercio", 120);
@@ -418,6 +464,7 @@ export async function ensureSaasTenantForOwner(
         limite_productos: DEFAULT_PENDING_TENANT_CONFIG.limite_productos,
         limite_ventas_mes: DEFAULT_PENDING_TENANT_CONFIG.limite_ventas_mes,
         limite_empleados: DEFAULT_PENDING_TENANT_CONFIG.limite_empleados,
+        limite_escaneos_mes: DEFAULT_PENDING_TENANT_CONFIG.limite_escaneos_mes,
       };
   const initialStatus: SaasTenantStatus = superAdmin ? "active" : "pending";
 
@@ -433,6 +480,7 @@ export async function ensureSaasTenantForOwner(
     limite_productos: preset.limite_productos,
     limite_ventas_mes: preset.limite_ventas_mes,
     limite_empleados: preset.limite_empleados,
+    limite_escaneos_mes: preset.limite_escaneos_mes,
     notes: "",
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -461,6 +509,7 @@ export async function ensureSaasTenantForOwner(
       limite_productos: preset.limite_productos,
       limite_ventas_mes: preset.limite_ventas_mes,
       limite_empleados: preset.limite_empleados,
+      limite_escaneos_mes: preset.limite_escaneos_mes,
       notes: "",
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -472,6 +521,69 @@ export async function ensureSaasTenantForOwner(
       return (await loadCachedSaasTenantAsync(safeUid)) ?? localFallback;
     }
     handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function refreshTenantEntitlementFromServer(
+  tenantUid: string
+): Promise<SaasTenant | null> {
+  if (!tenantUid || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+    return null;
+  }
+  const safeUid = sanitizeFirestoreId(tenantUid, "user");
+  try {
+    const snap = await getDocFromServer(doc(db, "saasTenants", safeUid));
+    if (!snap.exists()) return null;
+    const parsed = docToSaasTenant(snap.id, snap.data() as Record<string, unknown>);
+    saveCachedSaasTenant(safeUid, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export async function revalidateUserTenantSessionFromServer(
+  user: User
+): Promise<ResolvedTenantSession | null> {
+  if (!user || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+    return null;
+  }
+  const emailLower = normalizeEmailDocId(user.email || "");
+  const superAdmin = await fetchIsSuperAdminClaim(user);
+  if (superAdmin || !isValidEmployeeEmailFormat(emailLower)) {
+    return null;
+  }
+  try {
+    const empSnap = await getDocFromServer(doc(db, "employeeDirectory", emailLower));
+    if (empSnap.exists()) {
+      const emp = docToEmployeeLink(empSnap.id, empSnap.data() as Record<string, unknown>);
+      if (emp.cuenta_padre_id && emp.cuenta_padre_id !== user.uid) {
+        const session: ResolvedTenantSession = {
+          userUid: user.uid,
+          userEmail: emailLower,
+          role: "employee",
+          cuentaPadreId: emp.cuenta_padre_id,
+          isSuperAdmin: false,
+          employeeRecord: emp,
+          accessBlockedReason: emp.active ? null : "employee_paused",
+        };
+        saveCachedTenantSession(user.uid, session);
+        return session;
+      }
+    }
+    const ownerSession: ResolvedTenantSession = {
+      userUid: user.uid,
+      userEmail: emailLower,
+      role: "owner",
+      cuentaPadreId: user.uid,
+      isSuperAdmin: false,
+      employeeRecord: null,
+      accessBlockedReason: null,
+    };
+    saveCachedTenantSession(user.uid, ownerSession);
+    return ownerSession;
+  } catch {
+    return null;
   }
 }
 
@@ -582,7 +694,60 @@ export async function updateSaasTenantBySuperAdmin(
 
   try {
     const ref = doc(db, "saasTenants", safeUid);
-    const snap = await getDoc(ref);
+    const snap = await getDocFromServer(ref).catch(() => getDoc(ref));
+    const gpIn = tenant.granularPermissions;
+    const cleanGranularPermissions: GranularPermissionsMap | undefined = gpIn
+      ? {
+          inventory: {
+            view: Boolean(gpIn.inventory?.view),
+            create: Boolean(gpIn.inventory?.create),
+            edit: Boolean(gpIn.inventory?.edit),
+            delete: Boolean(gpIn.inventory?.delete),
+            viewCost: Boolean(gpIn.inventory?.viewCost),
+          },
+          posSales: {
+            view: Boolean(gpIn.posSales?.view),
+            checkout: Boolean(gpIn.posSales?.checkout),
+            applyDiscount: Boolean(gpIn.posSales?.applyDiscount),
+            voidSale: Boolean(gpIn.posSales?.voidSale),
+            viewCost: Boolean(gpIn.posSales?.viewCost),
+          },
+          purchases: {
+            view: Boolean(gpIn.purchases?.view),
+            register: Boolean(gpIn.purchases?.register),
+            edit: Boolean(gpIn.purchases?.edit),
+            delete: Boolean(gpIn.purchases?.delete),
+          },
+          suppliers: {
+            view: Boolean(gpIn.suppliers?.view),
+            create: Boolean(gpIn.suppliers?.create),
+            edit: Boolean(gpIn.suppliers?.edit),
+            delete: Boolean(gpIn.suppliers?.delete),
+          },
+          customers: {
+            view: Boolean(gpIn.customers?.view),
+            create: Boolean(gpIn.customers?.create),
+            edit: Boolean(gpIn.customers?.edit),
+            delete: Boolean(gpIn.customers?.delete),
+          },
+          advancedReports: {
+            view: Boolean(gpIn.advancedReports?.view),
+            exportReport: Boolean(gpIn.advancedReports?.exportReport),
+          },
+          ...(gpIn.arcaFiscal
+            ? {
+                arcaFiscal: {
+                  view: Boolean(gpIn.arcaFiscal.view),
+                  issue: Boolean(gpIn.arcaFiscal.issue),
+                  creditNote: Boolean(gpIn.arcaFiscal.creditNote),
+                  configure: Boolean(gpIn.arcaFiscal.configure),
+                  cashShift: Boolean(gpIn.arcaFiscal.cashShift),
+                  switchLedgerView: Boolean(gpIn.arcaFiscal.switchLedgerView),
+                },
+              }
+            : {}),
+        }
+      : undefined;
     const payload = {
       ownerUid: safeUid,
       ownerEmail: normalizeEmailDocId(tenant.ownerEmail),
@@ -605,13 +770,37 @@ export async function updateSaasTenantBySuperAdmin(
         customers: Boolean(tenant.modules.customers),
         purchases: Boolean(tenant.modules.purchases),
         employees: Boolean(tenant.modules.employees),
+        ...(typeof tenant.modules.quotes === "boolean" ? { quotes: tenant.modules.quotes } : {}),
+        ...(typeof tenant.modules.arcaFiscal === "boolean"
+          ? { arcaFiscal: tenant.modules.arcaFiscal }
+          : {}),
+        ...(typeof tenant.modules.auditTrail === "boolean"
+          ? { auditTrail: tenant.modules.auditTrail }
+          : {}),
       },
+      ...(cleanGranularPermissions ? { granularPermissions: cleanGranularPermissions } : {}),
       limite_productos: clampInt(tenant.limite_productos, 0, 100_000, 150),
       limite_ventas_mes: clampInt(tenant.limite_ventas_mes, 0, 1_000_000, 300),
       limite_empleados: clampInt(tenant.limite_empleados, 0, 500, 1),
+      limite_escaneos_mes: clampInt(tenant.limite_escaneos_mes, 0, 100_000, 0),
+      compartirEnGlobal: tenant.compartirEnGlobal !== false,
+      maxArticulosImportacion: clampInt(
+        tenant.maxArticulosImportacion,
+        50,
+        50_000,
+        tenant.planId === "full" ? 10_000 : tenant.planId === "comercio" ? 2_500 : 1_000
+      ),
+      maxEscriturasDia: clampInt(
+        tenant.maxEscriturasDia,
+        100,
+        100_000,
+        tenant.planId === "full" ? 20_000 : tenant.planId === "comercio" ? 8_000 : 3_000
+      ),
       disablePdfArticleImport: Boolean(tenant.disablePdfArticleImport),
       disablePhotoPurchaseImport: Boolean(tenant.disablePhotoPurchaseImport),
       disableGlobalCatalog: Boolean(tenant.disableGlobalCatalog),
+      disableAuditPanel: Boolean(tenant.disableAuditPanel),
+      lockAuditPanel: Boolean(tenant.lockAuditPanel),
       notes: clampStr(tenant.notes, 1000),
       updatedAt: serverTimestamp(),
     };
@@ -620,7 +809,10 @@ export async function updateSaasTenantBySuperAdmin(
       const existingData = snap.data();
       await updateDoc(ref, {
         ...payload,
-        createdAt: existingData.createdAt ?? serverTimestamp(),
+        createdAt:
+          existingData.createdAt instanceof Timestamp
+            ? existingData.createdAt
+            : serverTimestamp(),
       });
     } else {
       await setDoc(ref, {
@@ -657,21 +849,110 @@ export async function updateTenantGlobalCatalogSetting(
   }
 }
 
+export async function ensureComercioConfigDoc(
+  tenantUid: string,
+  tenant: Pick<
+    SaasTenant,
+    | "ownerUid"
+    | "storeName"
+    | "planId"
+    | "status"
+    | "compartirEnGlobal"
+    | "maxArticulosImportacion"
+    | "maxEscriturasDia"
+    | "limite_escaneos_mes"
+  >
+): Promise<void> {
+  const safeUid = sanitizeFirestoreId(tenantUid, "user");
+  try {
+    const ref = doc(db, "comercios", safeUid);
+    const snap = await getDoc(ref);
+    const basePayload = {
+      comercioId: safeUid,
+      ownerUid: safeUid,
+      compartirEnGlobal: tenant.compartirEnGlobal !== false,
+      nombreComercio: clampStr(tenant.storeName || "Comercio", 120),
+      planId: tenant.planId,
+      estado: tenant.status,
+      maxArticulosImportacion:
+        tenant.maxArticulosImportacion ??
+        (tenant.planId === "full" ? 10_000 : tenant.planId === "comercio" ? 2_500 : 1_000),
+      maxEscriturasDia:
+        tenant.maxEscriturasDia ??
+        (tenant.planId === "full" ? 20_000 : tenant.planId === "comercio" ? 8_000 : 3_000),
+      maxIaMes: Math.max(0, Number(tenant.limite_escaneos_mes) || 0),
+      actualizadoEn: serverTimestamp(),
+    };
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        ...basePayload,
+        creadoEn: serverTimestamp(),
+      });
+    }
+  } catch {
+    // Non-blocking sync to v2 tenant root
+  }
+}
+
+export async function updateComercioCompartirGlobal(
+  tenantUid: string,
+  compartirEnGlobal: boolean
+): Promise<void> {
+  const safeUid = sanitizeFirestoreId(tenantUid, "user");
+  const nextVal = Boolean(compartirEnGlobal);
+  try {
+    await updateDoc(doc(db, "saasTenants", safeUid), {
+      compartirEnGlobal: nextVal,
+      updatedAt: serverTimestamp(),
+    });
+    await setDoc(
+      doc(db, "comercios", safeUid),
+      {
+        comercioId: safeUid,
+        ownerUid: safeUid,
+        compartirEnGlobal: nextVal,
+        actualizadoEn: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    const cached = loadCachedSaasTenant(safeUid);
+    if (cached) {
+      saveCachedSaasTenant(safeUid, {
+        ...cached,
+        compartirEnGlobal: nextVal,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `saasTenants/${safeUid}`);
+  }
+}
+
 export function subscribeSaasGlobalConfig(
   onData: (config: SaasGlobalConfig) => void,
   onError: (err: unknown) => void
 ): () => void {
   const path = "saasPlatformConfig/global";
+  const emptyConfig = (): SaasGlobalConfig => ({
+    disablePdfArticleImportGlobal: false,
+    disablePhotoPurchaseImportGlobal: false,
+    disableGlobalCatalogGlobal: false,
+    disableAuditPanelGlobal: false,
+    lockAuditPanelGlobal: false,
+    bankTransferHolder: "",
+    bankTransferCuit: "",
+    bankTransferBank: "",
+    bankTransferCbu: "",
+    bankTransferAlias: "",
+    bankTransferWhatsapp: "",
+    bankTransferInstructions: "",
+    updatedAt: new Date().toISOString(),
+  });
   return subscribeResilientDoc(
     doc(db, "saasPlatformConfig", "global"),
     (snap) => {
       if (!snap.exists()) {
-        onData({
-          disablePdfArticleImportGlobal: false,
-          disablePhotoPurchaseImportGlobal: false,
-          disableGlobalCatalogGlobal: false,
-          updatedAt: new Date().toISOString(),
-        });
+        onData(emptyConfig());
         return;
       }
       const data = snap.data() as Record<string, unknown>;
@@ -679,17 +960,21 @@ export function subscribeSaasGlobalConfig(
         disablePdfArticleImportGlobal: Boolean(data.disablePdfArticleImportGlobal),
         disablePhotoPurchaseImportGlobal: Boolean(data.disablePhotoPurchaseImportGlobal),
         disableGlobalCatalogGlobal: Boolean(data.disableGlobalCatalogGlobal),
+        disableAuditPanelGlobal: Boolean(data.disableAuditPanelGlobal),
+        lockAuditPanelGlobal: Boolean(data.lockAuditPanelGlobal),
+        bankTransferHolder: clampStr(data.bankTransferHolder, 120),
+        bankTransferCuit: clampStr(data.bankTransferCuit, 32),
+        bankTransferBank: clampStr(data.bankTransferBank, 120),
+        bankTransferCbu: clampStr(data.bankTransferCbu, 40),
+        bankTransferAlias: clampStr(data.bankTransferAlias, 80),
+        bankTransferWhatsapp: clampStr(data.bankTransferWhatsapp, 40),
+        bankTransferInstructions: clampStr(data.bankTransferInstructions, 500),
         updatedAt: tsToIso(data.updatedAt),
       });
     },
     (err) => {
       if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) {
-        onData({
-          disablePdfArticleImportGlobal: false,
-          disablePhotoPurchaseImportGlobal: false,
-          disableGlobalCatalogGlobal: false,
-          updatedAt: new Date().toISOString(),
-        });
+        onData(emptyConfig());
         return;
       }
       onError(err);
@@ -702,6 +987,15 @@ export async function updateSaasGlobalConfig(config: {
   disablePdfArticleImportGlobal: boolean;
   disablePhotoPurchaseImportGlobal: boolean;
   disableGlobalCatalogGlobal?: boolean;
+  disableAuditPanelGlobal?: boolean;
+  lockAuditPanelGlobal?: boolean;
+  bankTransferHolder?: string;
+  bankTransferCuit?: string;
+  bankTransferBank?: string;
+  bankTransferCbu?: string;
+  bankTransferAlias?: string;
+  bankTransferWhatsapp?: string;
+  bankTransferInstructions?: string;
 }): Promise<void> {
   const path = "saasPlatformConfig/global";
   try {
@@ -710,6 +1004,15 @@ export async function updateSaasGlobalConfig(config: {
       disablePdfArticleImportGlobal: Boolean(config.disablePdfArticleImportGlobal),
       disablePhotoPurchaseImportGlobal: Boolean(config.disablePhotoPurchaseImportGlobal),
       disableGlobalCatalogGlobal: Boolean(config.disableGlobalCatalogGlobal),
+      disableAuditPanelGlobal: Boolean(config.disableAuditPanelGlobal),
+      lockAuditPanelGlobal: Boolean(config.lockAuditPanelGlobal),
+      bankTransferHolder: clampStr(config.bankTransferHolder ?? "", 120),
+      bankTransferCuit: clampStr(config.bankTransferCuit ?? "", 32),
+      bankTransferBank: clampStr(config.bankTransferBank ?? "", 120),
+      bankTransferCbu: clampStr(config.bankTransferCbu ?? "", 40),
+      bankTransferAlias: clampStr(config.bankTransferAlias ?? "", 80),
+      bankTransferWhatsapp: clampStr(config.bankTransferWhatsapp ?? "", 40),
+      bankTransferInstructions: clampStr(config.bankTransferInstructions ?? "", 500),
       updatedAt: serverTimestamp(),
     }, { merge: true });
   } catch (err) {
@@ -722,7 +1025,9 @@ export async function createPlanRequest(input: {
   storeName: string;
   contactEmail: string;
   whatsapp: string;
-  paymentGateway: PaymentGatewayChoice;
+  paymentGateway?: PaymentGatewayChoice;
+  transferReference?: string;
+  transferSenderName?: string;
   applicantUid?: string;
   notes?: string;
 }): Promise<PlanRequest> {
@@ -730,6 +1035,9 @@ export async function createPlanRequest(input: {
   const storeName = clampStr(input.storeName, 120);
   const contactEmail = normalizeEmailDocId(input.contactEmail);
   const whatsapp = clampStr(input.whatsapp, 30).replace(/[^+\d\s()-]/g, "");
+  const gateway: PaymentGatewayChoice = input.paymentGateway || "transferencia";
+  const transferReference = clampStr(input.transferReference || "", 120);
+  const transferSenderName = clampStr(input.transferSenderName || "", 120);
 
   if (!storeName) {
     throw new Error("Ingresá el nombre de tu comercio o vinoteca.");
@@ -755,7 +1063,9 @@ export async function createPlanRequest(input: {
       storeName,
       contactEmail,
       whatsapp,
-      paymentGateway: input.paymentGateway,
+      paymentGateway: gateway,
+      transferReference,
+      transferSenderName,
       applicantUid: clampStr(input.applicantUid || "", 128),
       status: "pending",
       notes: clampStr(input.notes || "", 500),
@@ -770,7 +1080,9 @@ export async function createPlanRequest(input: {
       storeName,
       contactEmail,
       whatsapp,
-      paymentGateway: input.paymentGateway,
+      paymentGateway: gateway,
+      transferReference,
+      transferSenderName,
       applicantUid: clampStr(input.applicantUid || "", 128),
       status: "pending",
       notes: clampStr(input.notes || "", 500),
@@ -779,6 +1091,128 @@ export async function createPlanRequest(input: {
     };
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+function docToTenantAiUsage(id: string, data: Record<string, unknown>): TenantAiUsage {
+  const monthKey = clampStr(data.monthKey, 16) || getCurrentArgentinaMonthKey();
+  return {
+    id,
+    ownerId: clampStr(data.ownerId, 128),
+    monthKey,
+    usedScans: clampInt(data.usedScans, 0, 1_000_000, 0),
+    labelScans: clampInt(data.labelScans, 0, 1_000_000, 0),
+    listPagesScanned: clampInt(data.listPagesScanned, 0, 1_000_000, 0),
+    invoicePagesScanned: clampInt(data.invoicePagesScanned, 0, 1_000_000, 0),
+    lastScanAt: tsToIso(data.lastScanAt || data.updatedAt),
+    createdAt: tsToIso(data.createdAt),
+    updatedAt: tsToIso(data.updatedAt),
+  };
+}
+
+export function subscribeTenantAiUsage(
+  ownerUid: string,
+  monthKey: string,
+  onData: (usage: TenantAiUsage | null) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const safeUid = sanitizeFirestoreId(ownerUid, "user");
+  const docId = getTenantAiUsageDocId(safeUid, monthKey);
+  const path = `tenantAiUsage/${docId}`;
+  return subscribeResilientDoc(
+    doc(db, "tenantAiUsage", docId),
+    (snap) => {
+      if (!snap.exists()) {
+        onData({
+          id: docId,
+          ownerId: safeUid,
+          monthKey,
+          usedScans: 0,
+          labelScans: 0,
+          listPagesScanned: 0,
+          invoicePagesScanned: 0,
+          lastScanAt: "",
+          createdAt: "",
+          updatedAt: "",
+        });
+        return;
+      }
+      onData(docToTenantAiUsage(snap.id, snap.data() as Record<string, unknown>));
+    },
+    (err) => {
+      if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) return;
+      onError?.(err);
+    },
+    path
+  );
+}
+
+export function subscribeAllCurrentMonthAiUsage(
+  monthKey: string,
+  onData: (usageByOwner: Record<string, TenantAiUsage>) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, "tenantAiUsage"), where("monthKey", "==", monthKey));
+  return subscribeResilientQuery(
+    q,
+    (snap) => {
+      const map: Record<string, TenantAiUsage> = {};
+      for (const d of snap.docs) {
+        const item = docToTenantAiUsage(d.id, d.data() as Record<string, unknown>);
+        if (item.ownerId) {
+          map[item.ownerId] = item;
+        }
+      }
+      onData(map);
+    },
+    (err) => {
+      if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) return;
+      onError?.(err);
+    },
+    `tenantAiUsage(${monthKey})`
+  );
+}
+
+export async function resetTenantMonthlyAiUsageBySuperAdmin(
+  ownerUid: string,
+  monthKey: string = getCurrentArgentinaMonthKey()
+): Promise<void> {
+  const safeUid = sanitizeFirestoreId(ownerUid, "user");
+  const docId = getTenantAiUsageDocId(safeUid, monthKey);
+  const path = `tenantAiUsage/${docId}`;
+  const ref = doc(db, "tenantAiUsage", docId);
+  try {
+    const snap = await getDocFromServer(ref).catch(() => getDoc(ref));
+    if (snap.exists()) {
+      const existingData = snap.data() as Record<string, unknown>;
+      await updateDoc(ref, {
+        usedScans: 0,
+        labelScans: 0,
+        listPagesScanned: 0,
+        invoicePagesScanned: 0,
+        lastScanAt: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+        createdAt:
+          existingData.createdAt instanceof Timestamp
+            ? existingData.createdAt
+            : serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        id: docId,
+        ownerId: safeUid,
+        monthKey,
+        usedScans: 0,
+        labelScans: 0,
+        listPagesScanned: 0,
+        invoicePagesScanned: 0,
+        lastScanAt: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
 
@@ -840,9 +1274,6 @@ export async function addTenantEmployee(params: {
   }
   if (cleanEmail === cleanOwnerEmail) {
     throw new Error("No podés agregarte a vos mismo como empleado.");
-  }
-  if (isSuperAdminEmail(cleanEmail)) {
-    throw new Error("Ese correo corresponde al Super-Administrador de la plataforma.");
   }
   if (!cleanName) {
     throw new Error("Ingresá el nombre del empleado.");

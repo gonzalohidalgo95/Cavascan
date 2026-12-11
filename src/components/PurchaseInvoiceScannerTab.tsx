@@ -71,9 +71,27 @@ interface ReconciledLine {
   priceIncludesTax: boolean;
 }
 
+interface AiQuotaInfo {
+  usedScans: number;
+  limit: number;
+  remaining: number;
+  isSuperAdmin?: boolean;
+}
+
+const NON_RETRYABLE_INVOICE_CODES = new Set([
+  "QUOTA_EXCEEDED_MONTHLY",
+  "TENANT_INACTIVE",
+  "TENANT_EXPIRED",
+  "FEATURE_DISABLED",
+  "MODULE_DISABLED",
+  "EMPLOYEE_PAUSED",
+  "PERMISSION_DENIED",
+]);
+
 interface PurchaseInvoiceScannerTabProps {
   suppliers: Supplier[];
   wines: WineItem[];
+  aiQuota?: AiQuotaInfo | null;
   onQuickCreateSupplier: (
     supplier: Omit<Supplier, "createdAt" | "updatedAt">
   ) => Promise<Supplier>;
@@ -101,6 +119,7 @@ type ScanStage = "idle" | "preparing" | "analyzing" | "reconciling" | "ready" | 
 export default function PurchaseInvoiceScannerTab({
   suppliers,
   wines,
+  aiQuota,
   onQuickCreateSupplier,
   onCreateWinesFromInvoice,
   onApplyDraftToRegister,
@@ -218,7 +237,7 @@ export default function PurchaseInvoiceScannerTab({
   const handleCaptureCameraFrame = () => {
     const video = videoRef.current;
     if (!video || !video.videoWidth || !video.videoHeight) return;
-    const maxDim = 1850;
+    const maxDim = 1480;
     const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
     const w = Math.max(1, Math.round(video.videoWidth * scale));
     const h = Math.max(1, Math.round(video.videoHeight * scale));
@@ -228,7 +247,7 @@ export default function PurchaseInvoiceScannerTab({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, w, h);
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.9);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
     setPages((prev) => {
       const next = [
         ...prev,
@@ -254,7 +273,7 @@ export default function PurchaseInvoiceScannerTab({
       const added: PreparedInvoicePage[] = [];
       for (const file of Array.from(fileList).slice(0, 8 - pages.length)) {
         const raw = await readFileAsDataUrl(file);
-        const optimized = await optimizeInvoiceImageDataUrl(raw, 1850);
+        const optimized = await optimizeInvoiceImageDataUrl(raw, 1480);
         added.push({
           id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           label: file.name,
@@ -403,23 +422,57 @@ export default function PurchaseInvoiceScannerTab({
         .filter(Boolean)
         .join("\n\n");
 
-      const resp = await authFetch("/api/purchase/scan-invoice", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          pages: targetPages.map((p) => ({
-            imageBase64: p.dataUrl,
-            mimeType: p.mimeType,
-          })),
-          textHint: combinedHint || undefined,
-          fileName: explicitFileName || targetPages[0]?.label,
-        }),
-      });
-      const data = (await resp.json().catch(() => ({}))) as ScannedInvoiceResult & {
-        error?: string;
-      };
-      if (!resp.ok) {
-        throw new Error(data.error || "No se pudo analizar la factura.");
+      let data: (ScannedInvoiceResult & { error?: string; code?: string }) | null = null;
+      const maxInvoiceRetries = 2;
+      for (let attempt = 0; attempt <= maxInvoiceRetries; attempt++) {
+        const resp = await authFetch("/api/purchase/scan-invoice", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            pages: targetPages.map((p) => ({
+              imageBase64: p.dataUrl,
+              mimeType: p.mimeType,
+            })),
+            textHint: combinedHint || undefined,
+            fileName: explicitFileName || targetPages[0]?.label,
+          }),
+        });
+        const parsed = (await resp.json().catch(() => ({}))) as ScannedInvoiceResult & {
+          error?: string;
+          code?: string;
+        };
+
+        if (resp.ok) {
+          data = parsed;
+          break;
+        }
+
+        if (
+          resp.status === 403 ||
+          (parsed.code && NON_RETRYABLE_INVOICE_CODES.has(parsed.code))
+        ) {
+          throw new Error(parsed.error || "No tenés cupo o habilitación para escanear comprobantes.");
+        }
+
+        if ((resp.status === 429 || resp.status === 503) && attempt < maxInvoiceRetries) {
+          const retryHeader = resp.headers.get("Retry-After");
+          const parsedSec = retryHeader ? parseInt(retryHeader, 10) : NaN;
+          const waitSec =
+            Number.isFinite(parsedSec) && parsedSec > 0 && parsedSec <= 15
+              ? parsedSec
+              : 3 + attempt * 2;
+          setStageMessage(
+            `Límite momentáneo de IA alcanzado. Reintentando en ${Math.round(waitSec)}s (${attempt + 1}/${maxInvoiceRetries})...`
+          );
+          await new Promise((r) => setTimeout(r, waitSec * 1000));
+          continue;
+        }
+
+        throw new Error(parsed.error || "No se pudo analizar la factura.");
+      }
+
+      if (!data) {
+        throw new Error("No se pudo analizar la factura.");
       }
 
       setStage("reconciling");
@@ -680,12 +733,39 @@ export default function PurchaseInvoiceScannerTab({
   const selectedPage = pages[selectedPageIdx] || pages[0] || null;
   const isBusy = stage === "preparing" || stage === "analyzing" || stage === "reconciling";
 
+  const quotaExhausted = Boolean(
+    aiQuota && !aiQuota.isSuperAdmin && (aiQuota.limit <= 0 || aiQuota.remaining <= 0)
+  );
+  const quotaNearLimit = Boolean(
+    aiQuota &&
+      !aiQuota.isSuperAdmin &&
+      aiQuota.limit > 0 &&
+      !quotaExhausted &&
+      aiQuota.usedScans / aiQuota.limit >= 0.85
+  );
+
   return (
     <div className="flex flex-col gap-5">
-      <div className="bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3 rounded-xl text-xs flex items-center gap-2.5">
-        <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-        <span>Los servicios de escaneo pueden fallar momentáneamente, estamos trabajando en mejoras.</span>
-      </div>
+      {aiQuota && !aiQuota.isSuperAdmin && (
+        <div
+          className={`border px-4 py-3 rounded-xl text-xs flex flex-wrap items-center justify-between gap-2 ${
+            quotaExhausted
+              ? "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
+              : quotaNearLimit
+                ? "bg-[#FFFBEB] border-[#FDE68A] text-[#92400E]"
+                : "bg-white border-[#E6DFD5] text-[#171412]"
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 shrink-0 text-[#7A1C2E]" />
+            <span>
+              {quotaExhausted
+                ? `Cupo mensual de escaneo IA agotado (${aiQuota.usedScans} / ${aiQuota.limit}). Podés cargar tus compras manualmente desde "Registrar compra".`
+                : `Cupo mensual de escaneo IA: ${aiQuota.usedScans} / ${aiQuota.limit} páginas o lecturas usadas (${aiQuota.remaining} disponibles).`}
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Capture Station */}
       <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4">

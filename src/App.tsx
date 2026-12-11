@@ -5,6 +5,7 @@ import {
   BellRing,
   BookMarked,
   BookOpen,
+  Boxes,
   Building2,
   Camera,
   CheckCircle2,
@@ -12,6 +13,7 @@ import {
   ChevronRight,
   ClipboardList,
   Cloud,
+  Copy,
   Crown,
   Download,
   FileText,
@@ -19,6 +21,7 @@ import {
   Globe,
   History,
   Home,
+  Landmark,
   LayoutGrid,
   ListChecks,
   Lock,
@@ -36,6 +39,7 @@ import {
   ShieldCheck,
   ShoppingBag,
   SlidersHorizontal,
+  Sparkles,
   Store,
   Tag,
   TrendingUp,
@@ -66,6 +70,33 @@ import {
   type WebOrderStatus,
   type WineItem,
 } from "./types/wine";
+import type { ArcaConfig, ArcaInvoiceRecord } from "./types/arca";
+import {
+  buildArcaInvoiceRecordFromAuthorized,
+  commitArcaCreditNoteWithStockReturn,
+  commitArcaInvoiceWithStockUpdate,
+  deleteArcaCashShiftInFirestore,
+  saveArcaCashShiftInFirestore,
+  subscribeArcaConfig,
+  subscribeUserArcaCashShifts,
+  subscribeUserArcaInvoices,
+} from "./lib/arcaStore";
+import {
+  appendMovementToArcaCashShift,
+  buildClosedArcaCashShiftRecord,
+  createOpenArcaCashShiftRecord,
+  saveActiveArcaShift,
+  saveArcaShiftsHistory,
+  splitActiveAndClosedArcaCashShifts,
+} from "./lib/arcaCashShiftStore";
+import {
+  flushArcaContingencyQueue,
+  loadLocalArcaContingencySync,
+  removeArcaContingencyVoucher,
+  retryArcaContingencyVoucher,
+  subscribeArcaContingencyQueue,
+  type ArcaPendingContingencyVoucher,
+} from "./lib/arcaContingencyStore";
 import {
   getEffectiveCheckStatus,
   getTodayIsoDate,
@@ -109,6 +140,8 @@ import {
   googleProvider,
   isFirestoreOfflineError,
   isFirestoreQuotaError,
+  isVerifiedNonAnonymousUser,
+  resendCurrentUserVerification,
 } from "./lib/firebase";
 import {
   addWinesToCustomList,
@@ -116,6 +149,8 @@ import {
   batchUpdateWinePricesInFirestore,
   buildNormalizedPurchaseRecord,
   buildNormalizedQuoteRecord,
+  bulkSaveImportedWinesToFirestore,
+  bulkUpdateWineStocksInFirestore,
   cancelWebOrderWithStockInFirestore,
   clearAllWinesInFirestore,
   commitPosSaleWithStockUpdate,
@@ -185,6 +220,7 @@ import {
   voidPosSaleInFirestore,
   type BatchWinePriceUpdate,
   type PosStockDecrementUpdate,
+  type WineStockBatchUpdateItem,
 } from "./lib/firestoreStore";
 import {
   applySupplierPaymentDeltaToPurchase,
@@ -232,37 +268,52 @@ import {
 } from "./lib/webAudioAlert";
 import {
   createPlanRequest,
+  ensureComercioConfigDoc,
   ensureSaasTenantForOwner,
   loadCachedSaasTenant,
   loadCachedSaasTenantAsync,
   loadCachedTenantSession,
   loadCachedTenantSessionAsync,
+  refreshTenantEntitlementFromServer,
   resolveUserTenantSession,
+  revalidateUserTenantSessionFromServer,
   saveCachedTenantSession,
   subscribeCurrentEmployeeLink,
+  subscribeTenantAiUsage,
   subscribeTenantEmployees,
   subscribeTenantEntitlement,
   subscribeSaasGlobalConfig,
+  updateComercioCompartirGlobal,
   updateTenantGlobalCatalogSetting,
 } from "./lib/saasStore";
 import { logTenantAuditEvent } from "./lib/auditLogStore";
+import { syncDeviceHeartbeat } from "./lib/deviceIdentity";
 import {
   checkGranularPermission,
   checkTenantAccess,
+  getCurrentArgentinaMonthKey,
   isModuleEnabledForTenant,
-  isSuperAdminEmail,
   SAAS_PLANS,
   validateCanCreateProduct,
   validateCanRegisterPosSale,
+  validateCanUseAiScan,
   type EmployeeLink,
-  type PaymentGatewayChoice,
   type ResolvedTenantSession,
   type SaasGlobalConfig,
   type SaasPlanId,
   type SaasTenant,
+  type TenantAiUsage,
 } from "./types/saas";
 import { useBackgroundScanQueue } from "./hooks/useBackgroundScanQueue";
-import { useListImport } from "./hooks/useListImport";
+import {
+  useListImport,
+  type BulkImportCommitProgress,
+  type BulkImportCommitResult,
+} from "./hooks/useListImport";
+import {
+  downloadMultiCategoryImportTemplate,
+  exportSkippedImportRowsCsv,
+} from "./lib/exportUtils";
 import { useWineCacheSync } from "./hooks/useWineCacheSync";
 import CameraScanner from "./components/CameraScanner";
 import DashboardView, { type DashboardNavigateOptions } from "./components/DashboardView";
@@ -276,30 +327,32 @@ import WebOrdersView from "./components/WebOrdersView";
 import WineDetailModal from "./components/WineDetailModal";
 import ListImportModal from "./components/ListImportModal";
 import BackupRecoveryModal from "./components/BackupRecoveryModal";
-import {
-  upsertGlobalCatalogBatchBackground,
-  wineItemToGlobalCandidate,
-} from "./lib/globalCatalog";
+import { resolveOrProposeGlobalArticle } from "./lib/globalCatalogV2";
 import DuplicateConfirmModal from "./components/DuplicateConfirmModal";
 import PublishCatalogModal from "./components/PublishCatalogModal";
 import AdminSettingsModal from "./components/AdminSettingsModal";
+import TenantMigrationModal from "./components/TenantMigrationModal";
 import { OfflineIndicator, PWAInstallButton, PWAUpdateBanner } from "./components/PWAInstallButton";
 import { SyncStatusIndicator } from "./components/SyncStatusIndicator";
 
+import type { StockUpdateEntry } from "./components/StocksView";
 const CatalogHubView = lazy(() => import("./components/CatalogHubView"));
 const CustomersView = lazy(() => import("./components/CustomersView"));
 const EmployeesView = lazy(() => import("./components/EmployeesView"));
 const ExportView = lazy(() => import("./components/ExportView"));
 const GlobalCatalogView = lazy(() => import("./components/GlobalCatalogView"));
 const HowToUseView = lazy(() => import("./components/HowToUseView"));
+const ImportFromOtherAppView = lazy(() => import("./components/ImportFromOtherAppView"));
 const PosView = lazy(() => import("./components/PosView"));
 const PromotionsView = lazy(() => import("./components/PromotionsView"));
 const PublicCatalogView = lazy(() => import("./components/PublicCatalogView"));
 const PurchasesView = lazy(() => import("./components/PurchasesView"));
 const QuotesView = lazy(() => import("./components/QuotesView"));
 const SalesView = lazy(() => import("./components/SalesView"));
+const StocksView = lazy(() => import("./components/StocksView"));
 const SuperAdminView = lazy(() => import("./components/SuperAdminView"));
 const SuppliersView = lazy(() => import("./components/SuppliersView"));
+const ArcaFiscalView = lazy(() => import("./components/ArcaFiscalView"));
 
 function isPublicCatalogPath(): boolean {
   if (typeof window === "undefined") return false;
@@ -341,8 +394,17 @@ function AuthenticatedCavaScanApp() {
   const [globalConfig, setGlobalConfig] = useState<SaasGlobalConfig>({
     disablePdfArticleImportGlobal: false,
     disablePhotoPurchaseImportGlobal: false,
+    disableGlobalCatalogGlobal: false,
+    bankTransferHolder: "",
+    bankTransferCuit: "",
+    bankTransferBank: "",
+    bankTransferCbu: "",
+    bankTransferAlias: "",
+    bankTransferWhatsapp: "",
+    bankTransferInstructions: "",
     updatedAt: "",
   });
+  const [tenantAiUsage, setTenantAiUsage] = useState<TenantAiUsage | null>(null);
 
   useEffect(() => {
     if (!user?.uid) return;
@@ -356,10 +418,22 @@ function AuthenticatedCavaScanApp() {
   const [pendingReqStoreName, setPendingReqStoreName] = useState("");
   const [pendingReqPlanId, setPendingReqPlanId] = useState<Exclude<SaasPlanId, "trial">>("comercio");
   const [pendingReqWhatsapp, setPendingReqWhatsapp] = useState("");
-  const [pendingReqGateway, setPendingReqGateway] = useState<PaymentGatewayChoice>("mercadopago");
+  const [pendingReqSenderName, setPendingReqSenderName] = useState("");
+  const [pendingReqTransferRef, setPendingReqTransferRef] = useState("");
+  const [copiedBankKey, setCopiedBankKey] = useState<string | null>(null);
   const [pendingReqSending, setPendingReqSending] = useState(false);
   const [pendingReqSent, setPendingReqSent] = useState(false);
   const [pendingReqError, setPendingReqError] = useState<string | null>(null);
+
+  const handleCopyBankDetail = useCallback((key: string, value: string) => {
+    if (!value || typeof navigator === "undefined" || !navigator.clipboard) return;
+    void navigator.clipboard.writeText(value).then(() => {
+      setCopiedBankKey(key);
+      window.setTimeout(() => {
+        setCopiedBankKey((prev) => (prev === key ? null : prev));
+      }, 2200);
+    }).catch(() => undefined);
+  }, []);
 
   const [activeTab, setActiveTab] = useState<AppTab>("dashboard");
   const [articlesSubTab, setArticlesSubTab] = useState<ArticlesSubTab>("scanner");
@@ -433,6 +507,9 @@ function AuthenticatedCavaScanApp() {
   const [showBackups, setShowBackups] = useState(false);
   const [showPublishCatalog, setShowPublishCatalog] = useState(false);
   const [showAdminSettings, setShowAdminSettings] = useState(false);
+  const [showTenantMigration, setShowTenantMigration] = useState(false);
+  const [verificationSending, setVerificationSending] = useState(false);
+  const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
   const [publishCatalogInitialListId, setPublishCatalogInitialListId] = useState<string>("all");
   const [pendingPricingFocusIds, setPendingPricingFocusIds] = useState<string[]>([]);
   const [pendingWizardOpenToken, setPendingWizardOpenToken] = useState(0);
@@ -483,6 +560,27 @@ function AuthenticatedCavaScanApp() {
     quote: QuoteRecord;
     template: PosTicketTemplate;
   } | null>(null);
+
+  const [arcaConfig, setArcaConfig] = useState<ArcaConfig | null>(null);
+  const arcaConfigRef = useRef<ArcaConfig | null>(null);
+  arcaConfigRef.current = arcaConfig;
+  const [arcaInvoices, setArcaInvoices] = useState<ArcaInvoiceRecord[]>([]);
+  const arcaInvoicesRef = useRef<ArcaInvoiceRecord[]>([]);
+  arcaInvoicesRef.current = arcaInvoices;
+  const [arcaCashShifts, setArcaCashShifts] = useState<CashShift[]>([]);
+  const arcaCashShiftsRef = useRef<CashShift[]>([]);
+  arcaCashShiftsRef.current = arcaCashShifts;
+  const { activeShift: activeArcaCashShift, closedShifts: closedArcaCashShifts } = useMemo(
+    () => splitActiveAndClosedArcaCashShifts(arcaCashShifts),
+    [arcaCashShifts]
+  );
+  const [arcaContingencyList, setArcaContingencyList] = useState<ArcaPendingContingencyVoucher[]>([]);
+  const arcaContingencyRef = useRef<ArcaPendingContingencyVoucher[]>([]);
+  arcaContingencyRef.current = arcaContingencyList;
+  const [ledgerMode, setLedgerMode] = useState<"fiscal" | "non_fiscal" | "combined">("fiscal");
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 767px)").matches : false
+  );
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     if (typeof localStorage === "undefined") return false;
     try {
@@ -535,11 +633,29 @@ function AuthenticatedCavaScanApp() {
       } else if (
         (op.opType === "commit_pos_sale" ||
           op.opType === "delete_pos_sale" ||
-          op.opType === "create_credit_note") &&
+          op.opType === "create_credit_note" ||
+          op.opType === "commit_arca_invoice" ||
+          op.opType === "commit_arca_credit_note") &&
         Array.isArray(op.payload?.stockUpdates ?? op.payload?.stockRestorations)
       ) {
         const arr = (op.payload.stockUpdates ?? op.payload.stockRestorations) as PosStockDecrementUpdate[];
         for (const st of arr) {
+          if (st?.wineId) queuedWineTouches.add(st.wineId);
+        }
+      } else if (
+        op.opType === "bulk_update_stocks" &&
+        Array.isArray(op.payload?.updates)
+      ) {
+        const arr = op.payload.updates as WineStockBatchUpdateItem[];
+        for (const st of arr) {
+          if (st?.wineId) queuedWineTouches.add(st.wineId);
+        }
+      }
+    }
+
+    for (const v of arcaContingencyRef.current) {
+      if (Array.isArray(v.stockUpdates)) {
+        for (const st of v.stockUpdates) {
           if (st?.wineId) queuedWineTouches.add(st.wineId);
         }
       }
@@ -581,9 +697,7 @@ function AuthenticatedCavaScanApp() {
     return merged;
   }, []);
 
-  const isSuperAdmin = Boolean(
-    user && (tenantSession?.isSuperAdmin || isSuperAdminEmail(user.email))
-  );
+  const isSuperAdmin = Boolean(user && tenantSession?.isSuperAdmin);
   const isEmployee = Boolean(
     user && tenantSessionReady && tenantSession?.role === "employee" && !isSuperAdmin
   );
@@ -592,7 +706,58 @@ function AuthenticatedCavaScanApp() {
   userRef.current = user;
   const tenantUid =
     userUid && tenantSessionReady && tenantSession ? tenantSession.cuentaPadreId : null;
+  const [lowStockThreshold, setLowStockThreshold] = useState<number>(3);
+  useEffect(() => {
+    if (typeof localStorage === "undefined") return;
+    try {
+      const raw = localStorage.getItem(
+        `cavascan_low_stock_threshold_${tenantUid || "default"}`
+      );
+      const parsed = Math.round(Number(raw));
+      setLowStockThreshold(
+        Number.isFinite(parsed) && parsed >= 1 ? Math.min(500, parsed) : 3
+      );
+    } catch {
+      setLowStockThreshold(3);
+    }
+  }, [tenantUid]);
+  const handleChangeLowStockThreshold = useCallback(
+    (nextThreshold: number) => {
+      const safe =
+        Number.isFinite(nextThreshold) && nextThreshold >= 1
+          ? Math.min(500, Math.round(nextThreshold))
+          : 3;
+      setLowStockThreshold(safe);
+      if (typeof localStorage !== "undefined") {
+        try {
+          localStorage.setItem(
+            `cavascan_low_stock_threshold_${tenantUid || "default"}`,
+            String(safe)
+          );
+        } catch {
+          // Ignore storage error
+        }
+      }
+    },
+    [tenantUid]
+  );
   const tenantAccess = checkTenantAccess(tenantEntitlement, tenantSession);
+  const currentAiMonthKey = getCurrentArgentinaMonthKey();
+  const aiUsedScans =
+    tenantAiUsage?.monthKey === currentAiMonthKey ? tenantAiUsage.usedScans : 0;
+  const aiQuotaCheck = validateCanUseAiScan(
+    tenantEntitlement,
+    aiUsedScans,
+    1,
+    isSuperAdmin
+  );
+  const aiQuotaInfo = {
+    usedScans: aiUsedScans,
+    limit: aiQuotaCheck.limit,
+    remaining: aiQuotaCheck.remaining,
+    isSuperAdmin,
+    monthKey: currentAiMonthKey,
+  };
   const canUsePos = isModuleEnabledForTenant(tenantEntitlement, "posSales", isSuperAdmin);
   const canUseCatalog = isModuleEnabledForTenant(
     tenantEntitlement,
@@ -622,6 +787,89 @@ function AuthenticatedCavaScanApp() {
     "viewCost",
     isSuperAdmin
   );
+  const canUseArca = isModuleEnabledForTenant(tenantEntitlement, "arcaFiscal", isSuperAdmin);
+  const canViewArca = checkGranularPermission(
+    tenantSession,
+    tenantEntitlement,
+    "arcaFiscal",
+    "view",
+    isSuperAdmin
+  );
+  const canIssueArca = checkGranularPermission(
+    tenantSession,
+    tenantEntitlement,
+    "arcaFiscal",
+    "issue",
+    isSuperAdmin
+  );
+  const canCreditNoteArca = checkGranularPermission(
+    tenantSession,
+    tenantEntitlement,
+    "arcaFiscal",
+    "creditNote",
+    isSuperAdmin
+  );
+  const canConfigureArca = checkGranularPermission(
+    tenantSession,
+    tenantEntitlement,
+    "arcaFiscal",
+    "configure",
+    isSuperAdmin
+  );
+  const canCashShiftArca = checkGranularPermission(
+    tenantSession,
+    tenantEntitlement,
+    "arcaFiscal",
+    "cashShift",
+    isSuperAdmin
+  );
+  const canSwitchLedgerView = checkGranularPermission(
+    tenantSession,
+    tenantEntitlement,
+    "arcaFiscal",
+    "switchLedgerView",
+    isSuperAdmin
+  );
+  const effectiveLedgerMode: "fiscal" | "non_fiscal" | "combined" = isMobileViewport
+    ? "combined"
+    : !canSwitchLedgerView
+      ? "fiscal"
+      : ledgerMode;
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 767px)");
+    const syncViewport = () => setIsMobileViewport(mq.matches);
+    syncViewport();
+    mq.addEventListener("change", syncViewport);
+    return () => mq.removeEventListener("change", syncViewport);
+  }, []);
+
+  useEffect(() => {
+    const handlePcLedgerShortcuts = (e: KeyboardEvent) => {
+      if (isMobileViewport || !canSwitchLedgerView) return;
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
+      const key = e.key.toLowerCase();
+      if (key === "b") {
+        e.preventDefault();
+        setLedgerMode("fiscal");
+        setSyncStatus("saved");
+        setSyncMessage("Vista PC: Solo Fiscal / Blanco (AFIP)");
+      } else if (key === "n") {
+        e.preventDefault();
+        setLedgerMode("non_fiscal");
+        setSyncStatus("saved");
+        setSyncMessage("Vista PC: Solo No Fiscal");
+      } else if (key === "t") {
+        e.preventDefault();
+        setLedgerMode("combined");
+        setSyncStatus("saved");
+        setSyncMessage("Vista PC: Combinado (Fiscal + No Fiscal)");
+      }
+    };
+    window.addEventListener("keydown", handlePcLedgerShortcuts);
+    return () => window.removeEventListener("keydown", handlePcLedgerShortcuts);
+  }, [canSwitchLedgerView, isMobileViewport]);
   const isPdfArticleImportDisabled = Boolean(
     globalConfig.disablePdfArticleImportGlobal || tenantEntitlement?.disablePdfArticleImport
   );
@@ -682,6 +930,12 @@ function AuthenticatedCavaScanApp() {
         setCreditNotes([]);
         cashShiftsRef.current = [];
         setCashShifts([]);
+        setArcaConfig(null);
+        arcaInvoicesRef.current = [];
+        setArcaInvoices([]);
+        arcaCashShiftsRef.current = [];
+        setArcaCashShifts([]);
+        setArcaContingencyList([]);
         quotesRef.current = [];
         setQuotes([]);
         setPendingQuoteForPos(null);
@@ -695,6 +949,7 @@ function AuthenticatedCavaScanApp() {
         setTenantSession(null);
         setTenantSessionReady(false);
         setTenantEntitlement(null);
+        setTenantAiUsage(null);
         setTenantEmployees([]);
         setLoading(false);
       }
@@ -763,7 +1018,10 @@ function AuthenticatedCavaScanApp() {
           ensuredSent = true;
           try {
             const ensured = await ensureSaasTenantForOwner(currentUser, storeNameRef.current);
-            if (active) setTenantEntitlement(ensured);
+            if (active) {
+              setTenantEntitlement(ensured);
+              void ensureComercioConfigDoc(resolved.cuentaPadreId, ensured);
+            }
           } catch {
             // Fall through so offline/fallback does not hang loading gate
           }
@@ -779,6 +1037,9 @@ function AuthenticatedCavaScanApp() {
           if (!active) return;
           if (tenant) {
             setTenantEntitlement(tenant);
+            if (resolved.role === "owner" && isVerifiedNonAnonymousUser(currentUser)) {
+              void ensureComercioConfigDoc(resolved.cuentaPadreId, tenant);
+            }
           } else if (
             !ensuredSent &&
             resolved.role === "owner" &&
@@ -787,7 +1048,10 @@ function AuthenticatedCavaScanApp() {
             ensuredSent = true;
             void ensureSaasTenantForOwner(currentUser, storeNameRef.current)
               .then((ensured) => {
-                if (active) setTenantEntitlement(ensured);
+                if (active) {
+                  setTenantEntitlement(ensured);
+                  void ensureComercioConfigDoc(resolved.cuentaPadreId, ensured);
+                }
               })
               .catch(() => undefined);
           }
@@ -837,6 +1101,53 @@ function AuthenticatedCavaScanApp() {
     };
   }, [authReady, userUid]);
 
+  // Subscribe to current month AI scan usage for this tenant
+  useEffect(() => {
+    if (!userUid || !tenantUid) {
+      setTenantAiUsage(null);
+      return;
+    }
+    return subscribeTenantAiUsage(
+      tenantUid,
+      currentAiMonthKey,
+      (usage) => setTenantAiUsage(usage),
+      () => undefined
+    );
+  }, [currentAiMonthKey, tenantUid, userUid]);
+
+  // Revalidate cached SaaS license and employee status directly against Firestore server when online
+  useEffect(() => {
+    const activeUser = userRef.current ?? auth.currentUser;
+    if (!authReady || !userUid || !activeUser || activeUser.uid !== userUid) return;
+
+    const revalidateFromServer = () => {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      if (tenantUid) {
+        void syncDeviceHeartbeat(tenantUid).catch(() => undefined);
+      }
+      void revalidateUserTenantSessionFromServer(activeUser).then((freshSession) => {
+        if (freshSession) {
+          setTenantSession(freshSession);
+          void refreshTenantEntitlementFromServer(freshSession.cuentaPadreId).then(
+            (freshTenant) => {
+              if (freshTenant) setTenantEntitlement(freshTenant);
+            }
+          );
+        } else if (tenantUid) {
+          void refreshTenantEntitlementFromServer(tenantUid).then((freshTenant) => {
+            if (freshTenant) setTenantEntitlement(freshTenant);
+          });
+        }
+      });
+    };
+
+    revalidateFromServer();
+    window.addEventListener("online", revalidateFromServer);
+    return () => {
+      window.removeEventListener("online", revalidateFromServer);
+    };
+  }, [authReady, tenantUid, userUid]);
+
   // Enforce strict role-based tab isolation for employees and non-superadmins
   useEffect(() => {
     if (!userUid || !tenantSessionReady) return;
@@ -845,10 +1156,17 @@ function AuthenticatedCavaScanApp() {
         setActiveTab("pos");
         setArticlesSubTab("inventory");
       } else if (
+        activeTab === "arca" &&
+        (!canUseArca || !canViewArca)
+      ) {
+        setActiveTab("pos");
+      } else if (
         activeTab !== "pos" &&
         activeTab !== "quotes" &&
         activeTab !== "orders" &&
-        activeTab !== "articles"
+        activeTab !== "articles" &&
+        activeTab !== "stocks" &&
+        activeTab !== "arca"
       ) {
         setActiveTab("pos");
       }
@@ -857,12 +1175,23 @@ function AuthenticatedCavaScanApp() {
     } else if (
       !isEmployee &&
       activeTab === "articles" &&
-      articlesSubTab === "global_catalog" &&
-      isGlobalCatalogDisabled
+      ((articlesSubTab === "global_catalog" && isGlobalCatalogDisabled) ||
+        (articlesSubTab === "import_file" && isPdfArticleImportDisabled))
     ) {
       setArticlesSubTab("inventory");
     }
-  }, [activeTab, articlesSubTab, isEmployee, isGlobalCatalogDisabled, isSuperAdmin, tenantSessionReady, userUid]);
+  }, [
+    activeTab,
+    articlesSubTab,
+    canUseArca,
+    canViewArca,
+    isEmployee,
+    isGlobalCatalogDisabled,
+    isPdfArticleImportDisabled,
+    isSuperAdmin,
+    tenantSessionReady,
+    userUid,
+  ]);
 
   const reportSyncError = useCallback((err: unknown, fallback: string) => {
     setSyncStatus("error");
@@ -883,6 +1212,7 @@ function AuthenticatedCavaScanApp() {
     creditNotes: boolean;
     quotes: boolean;
     posSales: boolean;
+    arca: boolean;
   }>({
     uid: null,
     purchases: false,
@@ -891,6 +1221,7 @@ function AuthenticatedCavaScanApp() {
     creditNotes: false,
     quotes: false,
     posSales: false,
+    arca: false,
   });
 
   useEffect(() => {
@@ -903,6 +1234,7 @@ function AuthenticatedCavaScanApp() {
         creditNotes: false,
         quotes: false,
         posSales: false,
+        arca: false,
       });
       return;
     }
@@ -930,6 +1262,12 @@ function AuthenticatedCavaScanApp() {
         activeTab === "sales" ||
         activeTab === "customers" ||
         activeTab === "dashboard");
+    const wantArca =
+      canUseArca &&
+      (activeTab === "arca" ||
+        activeTab === "pos" ||
+        activeTab === "sales" ||
+        activeTab === "dashboard");
 
     setActivatedSyncScopes((prev) => {
       const sameUid = prev.uid === tenantUid;
@@ -941,6 +1279,7 @@ function AuthenticatedCavaScanApp() {
         creditNotes: (sameUid && prev.creditNotes) || wantCreditNotes,
         quotes: (sameUid && prev.quotes) || wantQuotes,
         posSales: (sameUid && prev.posSales) || wantPosSales,
+        arca: (sameUid && prev.arca) || wantArca,
       };
       if (
         sameUid &&
@@ -949,7 +1288,8 @@ function AuthenticatedCavaScanApp() {
         next.customerDebts === prev.customerDebts &&
         next.creditNotes === prev.creditNotes &&
         next.quotes === prev.quotes &&
-        next.posSales === prev.posSales
+        next.posSales === prev.posSales &&
+        next.arca === prev.arca
       ) {
         return prev;
       }
@@ -957,6 +1297,7 @@ function AuthenticatedCavaScanApp() {
     });
   }, [
     activeTab,
+    canUseArca,
     canUseCustomers,
     canUsePos,
     canUsePurchases,
@@ -1129,6 +1470,40 @@ function AuthenticatedCavaScanApp() {
       cashShiftsRef.current = merged;
       setCashShifts(merged);
     }
+    const syncArcaInvoices = loadLocalErpSnapshotSync<ArcaInvoiceRecord>(
+      tenantUid,
+      "arcaInvoices"
+    );
+    if (syncArcaInvoices.length > 0) {
+      const merged = mergeRemoteRecordsWithQueue(
+        syncArcaInvoices,
+        initialQueueOps,
+        ["commit_arca_invoice", "commit_arca_credit_note"],
+        [],
+        (op) =>
+          ((op.payload.invoice ?? op.payload.creditNote) as ArcaInvoiceRecord) ?? null,
+        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      arcaInvoicesRef.current = merged;
+      setArcaInvoices(merged);
+    }
+    const syncArcaShifts = loadLocalErpSnapshotSync<CashShift>(
+      tenantUid,
+      "arcaCashShifts"
+    );
+    if (syncArcaShifts.length > 0) {
+      const merged = mergeRemoteRecordsWithQueue(
+        syncArcaShifts,
+        initialQueueOps,
+        ["save_arca_cash_shift"],
+        ["delete_arca_cash_shift"],
+        (op) => (op.payload.shift as CashShift) ?? null,
+        (a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime()
+      );
+      arcaCashShiftsRef.current = merged;
+      setArcaCashShifts(merged);
+    }
+    setArcaContingencyList(loadLocalArcaContingencySync(tenantUid));
 
     // Async IndexedDB hydration in case localStorage was skipped/trimmed
     void Promise.all([
@@ -1142,7 +1517,9 @@ function AuthenticatedCavaScanApp() {
       loadLocalErpSnapshot<CreditNote>(tenantUid, "creditNotes"),
       loadLocalErpSnapshot<QuoteRecord>(tenantUid, "quotes"),
       loadLocalErpSnapshot<CashShift>(tenantUid, "cashShifts"),
-    ]).then(([idbWines, idbSup, idbPur, idbPay, idbCus, idbDebt, idbPromo, idbNc, idbQuotes, idbShifts]) => {
+      loadLocalErpSnapshot<ArcaInvoiceRecord>(tenantUid, "arcaInvoices"),
+      loadLocalErpSnapshot<CashShift>(tenantUid, "arcaCashShifts"),
+    ]).then(([idbWines, idbSup, idbPur, idbPay, idbCus, idbDebt, idbPromo, idbNc, idbQuotes, idbShifts, idbArcaInv, idbArcaShifts]) => {
       if (!active) return;
       const ops = pendingQueueOpsRef.current;
       if (winesRef.current.length === 0) {
@@ -1269,6 +1646,31 @@ function AuthenticatedCavaScanApp() {
         cashShiftsRef.current = next;
         setCashShifts(next);
       }
+      if (arcaInvoicesRef.current.length === 0 && idbArcaInv.length > 0) {
+        const next = mergeRemoteRecordsWithQueue(
+          idbArcaInv,
+          ops,
+          ["commit_arca_invoice", "commit_arca_credit_note"],
+          [],
+          (op) =>
+            ((op.payload.invoice ?? op.payload.creditNote) as ArcaInvoiceRecord) ?? null,
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+        arcaInvoicesRef.current = next;
+        setArcaInvoices(next);
+      }
+      if (arcaCashShiftsRef.current.length === 0 && idbArcaShifts.length > 0) {
+        const next = mergeRemoteRecordsWithQueue(
+          idbArcaShifts,
+          ops,
+          ["save_arca_cash_shift"],
+          ["delete_arca_cash_shift"],
+          (op) => (op.payload.shift as CashShift) ?? null,
+          (a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime()
+        );
+        arcaCashShiftsRef.current = next;
+        setArcaCashShifts(next);
+      }
     });
 
     const unsubQueue = subscribeSyncQueueState(tenantUid, (qState) => {
@@ -1280,6 +1682,11 @@ function AuthenticatedCavaScanApp() {
       } else if (qState.pendingCount === 0) {
         setSyncQuotaExceeded(false);
       }
+    });
+
+    const unsubArcaContingency = subscribeArcaContingencyQueue(tenantUid, (list) => {
+      if (!active) return;
+      setArcaContingencyList(list);
     });
 
     try {
@@ -1316,19 +1723,40 @@ function AuthenticatedCavaScanApp() {
     const tryFlushQueue = (force = false) => {
       if (!active) return;
       if (typeof navigator !== "undefined" && !navigator.onLine) return;
-      if (getSyncQueueOpsSync(tenantUid).length === 0) return;
-      void flushPendingSyncQueue(tenantUid, () => winesRef.current, { force }).then(
-        (res) => {
+      if (getSyncQueueOpsSync(tenantUid).length > 0) {
+        void flushPendingSyncQueue(tenantUid, () => winesRef.current, { force }).then(
+          (res) => {
+            if (!active) return;
+            if (res.syncedCount > 0 && res.remainingCount === 0) {
+              setSyncStatus("saved");
+              setSyncQuotaExceeded(false);
+              setSyncMessage(
+                `Se sincronizaron ${res.syncedCount} registro(s) pendientes con Firebase.`
+              );
+            }
+          }
+        );
+      }
+      if (arcaContingencyRef.current.length > 0) {
+        void flushArcaContingencyQueue({
+          tenantUid,
+          onAuthorized: async (invoiceRecord, stockUpdates, options) => {
+            await onArcaInvoiceAuthorizedRef.current?.(
+              invoiceRecord,
+              stockUpdates,
+              options
+            );
+          },
+        }).then((arcaRes) => {
           if (!active) return;
-          if (res.syncedCount > 0 && res.remainingCount === 0) {
+          if (arcaRes.authorizedCount > 0) {
             setSyncStatus("saved");
-            setSyncQuotaExceeded(false);
             setSyncMessage(
-              `Se sincronizaron ${res.syncedCount} registro(s) pendientes con Firebase.`
+              `ARCA/AFIP: se autorizaron automáticamente ${arcaRes.authorizedCount} comprobante(s) de contingencia con CAE.`
             );
           }
-        }
-      );
+        });
+      }
     };
 
     // Attempt initial flush on startup (plus one-time post-rule-fix migration flush)
@@ -1541,6 +1969,7 @@ function AuthenticatedCavaScanApp() {
       document.removeEventListener("visibilitychange", handleVisibility);
       window.clearInterval(retryInterval);
       unsubQueue();
+      unsubArcaContingency();
       unsubWines();
       unsubLists();
       unsubPublicCatalog();
@@ -1825,12 +2254,23 @@ function AuthenticatedCavaScanApp() {
         .catch(() => undefined);
     }
 
+    const unsubArcaConfig =
+      canUseArca || canUsePos
+        ? subscribeArcaConfig(tenantUid, (cfg) => {
+            if (!active) return;
+            arcaConfigRef.current = cfg;
+            setArcaConfig(cfg);
+          })
+        : () => undefined;
+
     return () => {
       active = false;
       unsubPosConfig();
+      unsubArcaConfig();
     };
   }, [
     authReady,
+    canUseArca,
     canUsePos,
     canUseQuotes,
     isEmployee,
@@ -1921,6 +2361,108 @@ function AuthenticatedCavaScanApp() {
     activatedSyncScopes.posSales,
     activatedSyncScopes.uid,
     authReady,
+    reportSyncError,
+    tenantAccess.allowed,
+    tenantSessionReady,
+    tenantUid,
+    userUid,
+  ]);
+
+  useEffect(() => {
+    if (
+      !authReady ||
+      !userUid ||
+      !tenantSessionReady ||
+      !tenantUid ||
+      !tenantAccess.allowed ||
+      activatedSyncScopes.uid !== tenantUid ||
+      !activatedSyncScopes.arca ||
+      !canUseArca
+    ) {
+      return;
+    }
+    let active = true;
+
+    const unsubArcaInvoices = subscribeUserArcaInvoices(
+      tenantUid,
+      (items) => {
+        if (!active) return;
+        let merged = mergeRemoteRecordsWithQueue(
+          items,
+          pendingQueueOpsRef.current,
+          ["commit_arca_invoice", "commit_arca_credit_note"],
+          [],
+          (op) =>
+            ((op.payload.invoice ?? op.payload.creditNote) as ArcaInvoiceRecord) ?? null,
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+        const creditedIds = new Map<string, ArcaInvoiceRecord>();
+        for (const op of pendingQueueOpsRef.current) {
+          if (op.opType === "commit_arca_credit_note" && op.payload?.originalInvoiceId) {
+            creditedIds.set(
+              String(op.payload.originalInvoiceId),
+              op.payload.creditNote as ArcaInvoiceRecord
+            );
+          }
+        }
+        if (creditedIds.size > 0) {
+          merged = merged.map((inv) => {
+            const cn = creditedIds.get(inv.id);
+            return cn
+              ? {
+                  ...inv,
+                  status: "credited" as const,
+                  creditNoteId: cn.id,
+                  creditNoteNumber: cn.cbteFormatted,
+                }
+              : inv;
+          });
+        }
+        arcaInvoicesRef.current = merged;
+        setArcaInvoices(merged);
+        void saveLocalErpSnapshot(tenantUid, "arcaInvoices", merged);
+      },
+      (err) => {
+        if (!active) return;
+        reportSyncError(err, "No se pudieron sincronizar los comprobantes AFIP/ARCA.");
+      }
+    );
+
+    const unsubArcaShifts = subscribeUserArcaCashShifts(
+      tenantUid,
+      (items) => {
+        if (!active) return;
+        const merged = mergeRemoteRecordsWithQueue(
+          items,
+          pendingQueueOpsRef.current,
+          ["save_arca_cash_shift"],
+          ["delete_arca_cash_shift"],
+          (op) => (op.payload.shift as CashShift) ?? null,
+          (a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime()
+        );
+        arcaCashShiftsRef.current = merged;
+        setArcaCashShifts(merged);
+        void saveLocalErpSnapshot(tenantUid, "arcaCashShifts", merged);
+        const { activeShift, closedShifts } = splitActiveAndClosedArcaCashShifts(merged);
+        saveActiveArcaShift(tenantUid, activeShift);
+        saveArcaShiftsHistory(tenantUid, closedShifts);
+      },
+      (err) => {
+        if (!active) return;
+        reportSyncError(err, "No se pudo sincronizar la caja fiscal AFIP/ARCA.");
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubArcaInvoices();
+      unsubArcaShifts();
+    };
+  }, [
+    activatedSyncScopes.arca,
+    activatedSyncScopes.uid,
+    authReady,
+    canUseArca,
     reportSyncError,
     tenantAccess.allowed,
     tenantSessionReady,
@@ -2184,6 +2726,39 @@ function AuthenticatedCavaScanApp() {
     }
   }, [authReady, isEmployee, queueWineSaveLocalFirst, remoteSyncedUid, tenantUid, wines]);
 
+  const syncDescriptiveGlobalProposalIfAllowed = useCallback(
+    (itemsToShare: WineItem[], opts?: { skipGlobalSync?: boolean }) => {
+      if (opts?.skipGlobalSync) return;
+      const currentUser = userRef.current;
+      if (!currentUser || !isVerifiedNonAnonymousUser(currentUser) || !tenantUid) return;
+      const verifiedUid = currentUser.uid;
+      const verifiedEmailOk = currentUser.emailVerified;
+      const shareEnabled = tenantEntitlement?.compartirEnGlobal !== false;
+      if (!shareEnabled) return;
+      for (const item of itemsToShare.slice(0, 60)) {
+        void resolveOrProposeGlobalArticle({
+          uid: verifiedUid,
+          emailVerified: verifiedEmailOk,
+          comercioId: tenantUid,
+          compartirEnGlobal: shareEnabled,
+          candidate: {
+            nombre: item.nombre,
+            marca: item.bodega,
+            categoria: item.tipo,
+            varietal: item.varietal,
+            volumen: item.volumen,
+            region: item.region,
+            eanUnidad: item.codigoBarra,
+            eanCaja: item.codigoBarraCaja,
+            unidadesPorCaja: item.unidadesPorCaja,
+            imagenPath: item.imagenPath || item.storeImageUrl,
+          },
+        }).catch(() => undefined);
+      }
+    },
+    [tenantEntitlement?.compartirEnGlobal, tenantUid]
+  );
+
   const handleWineScanned = useCallback(
     (
       incoming: WineItem,
@@ -2228,13 +2803,6 @@ function AuthenticatedCavaScanApp() {
           winesRef.current = nextWines;
           setWines(nextWines);
           const persisted = queueWineSaveLocalFirst(uid, merged, false);
-          if (isSuperAdmin && userUid && !options?.skipGlobalSync) {
-            void upsertGlobalCatalogBatchBackground([wineItemToGlobalCandidate(merged)], {
-              uid: userUid,
-              isSuperAdmin: true,
-              sourceType: "super_admin",
-            });
-          }
           return { id: existing.id, merged: true, persisted };
         }
       }
@@ -2269,16 +2837,17 @@ function AuthenticatedCavaScanApp() {
       winesRef.current = nextWines;
       setWines(nextWines);
       const persisted = queueWineSaveLocalFirst(uid, safeIncoming, true);
-      if (isSuperAdmin && userUid && !options?.skipGlobalSync) {
-        void upsertGlobalCatalogBatchBackground([wineItemToGlobalCandidate(safeIncoming)], {
-          uid: userUid,
-          isSuperAdmin: true,
-          sourceType: "super_admin",
-        });
-      }
+      syncDescriptiveGlobalProposalIfAllowed([safeIncoming], options);
       return { id: safeIncoming.id, merged: false, persisted };
     },
-    [isEmployee, isSuperAdmin, queueWineSaveLocalFirst, tenantEntitlement, tenantUid, userUid]
+    [
+      isEmployee,
+      isSuperAdmin,
+      queueWineSaveLocalFirst,
+      syncDescriptiveGlobalProposalIfAllowed,
+      tenantEntitlement,
+      tenantUid,
+    ]
   );
 
   const handleMergeIntoExistingWine = useCallback(
@@ -2329,16 +2898,9 @@ function AuthenticatedCavaScanApp() {
       winesRef.current = nextWines;
       setWines(nextWines);
       const persisted = queueWineSaveLocalFirst(uid, merged, false);
-      if (isSuperAdmin && userUid) {
-        void upsertGlobalCatalogBatchBackground([wineItemToGlobalCandidate(merged)], {
-          uid: userUid,
-          isSuperAdmin: true,
-          sourceType: "super_admin",
-        });
-      }
       return { id: existing.id, merged: true, wine: merged, persisted };
     },
-    [handleWineScanned, isEmployee, isSuperAdmin, queueWineSaveLocalFirst, tenantUid, userUid]
+    [handleWineScanned, isEmployee, queueWineSaveLocalFirst, tenantUid]
   );
 
   const handleCreateWinesFromInvoice = useCallback(
@@ -2436,11 +2998,14 @@ function AuthenticatedCavaScanApp() {
         winesRef.current.find((w) => w.id === updated.id) ??
         pendingWinesRef.current.get(updated.id) ??
         null;
-      const safeCantidad = Math.max(0, Math.round(Number(updated.cantidad) || 0));
+      const safeCantidad = Math.min(
+        100_000,
+        Math.max(-100_000, Math.round(Number(updated.cantidad) || 0))
+      );
       const normalizedUpdated: WineItem = {
         ...updated,
         cantidad: safeCantidad,
-        outOfStock: safeCantidad === 0 ? true : Boolean(updated.outOfStock),
+        outOfStock: safeCantidad <= 0 ? true : Boolean(updated.outOfStock),
       };
       const alreadyLogged =
         (normalizedUpdated.priceHistory?.length ?? 0) > (prevWine?.priceHistory?.length ?? 0);
@@ -2455,14 +3020,6 @@ function AuthenticatedCavaScanApp() {
       winesRef.current = nextWines;
       setWines(nextWines);
       void queueWineSaveLocalFirst(uid, finalWine, false);
-
-      if (isSuperAdmin && userUid) {
-        void upsertGlobalCatalogBatchBackground([wineItemToGlobalCandidate(finalWine)], {
-          uid: userUid,
-          isSuperAdmin: true,
-          sourceType: "super_admin",
-        });
-      }
 
       const priceOrStockChanged =
         (prevWine?.precio ?? null) !== (finalWine.precio ?? null) ||
@@ -2505,17 +3062,9 @@ function AuthenticatedCavaScanApp() {
       setWines(nextWines);
       void queueWineSaveLocalFirst(uid, updated, false);
 
-      if (isSuperAdmin && userUid) {
-        void upsertGlobalCatalogBatchBackground([wineItemToGlobalCandidate(updated)], {
-          uid: userUid,
-          isSuperAdmin: true,
-          sourceType: "super_admin",
-        });
-      }
-
       return updated;
     },
-    [queueWineSaveLocalFirst, tenantUid, isSuperAdmin, userUid]
+    [queueWineSaveLocalFirst, tenantUid]
   );
 
   const handleBatchUpdateWinePrices = useCallback(
@@ -2558,17 +3107,6 @@ function AuthenticatedCavaScanApp() {
       winesRef.current = nextWines;
       setWines(nextWines);
       void syncWinesSnapshotToIndexedDb(nextWines).catch(() => undefined);
-
-      if (isSuperAdmin && userUid && updatedWineObjects.length > 0) {
-        void upsertGlobalCatalogBatchBackground(
-          updatedWineObjects.map(wineItemToGlobalCandidate),
-          {
-            uid: userUid,
-            isSuperAdmin: true,
-            sourceType: "super_admin",
-          }
-        );
-      }
 
       if (!uid) {
         return firestorePayload.length;
@@ -2621,6 +3159,125 @@ function AuthenticatedCavaScanApp() {
           });
         }
         return updatedWineObjects.length;
+      }
+    },
+    [isEmployee, isSuperAdmin, tenantUid, userUid]
+  );
+
+  const handleApplyStockUpdates = useCallback(
+    async (
+      updates: StockUpdateEntry[]
+    ): Promise<{ updatedCount: number; failedCount: number; queuedOffline: boolean }> => {
+      if (updates.length === 0) {
+        return { updatedCount: 0, failedCount: 0, queuedOffline: false };
+      }
+
+      const uid = tenantUid;
+      const updateMap = new Map<string, number>();
+      for (const u of updates) {
+        const safeCant = Math.min(
+          100_000,
+          Math.max(0, Math.round(Number(u.nextCantidad) || 0))
+        );
+        updateMap.set(u.wineId, safeCant);
+      }
+
+      const nowIso = new Date().toISOString();
+      const updatedWineObjects: WineItem[] = [];
+      const payload: WineStockBatchUpdateItem[] = [];
+
+      const nextWines = winesRef.current.map((w) => {
+        if (!updateMap.has(w.id)) return w;
+        const safeCant = updateMap.get(w.id) ?? 0;
+        const nextOutOfStock = safeCant <= 0;
+        const updatedWine: WineItem = {
+          ...w,
+          cantidad: safeCant,
+          outOfStock: nextOutOfStock,
+          updatedAt: nowIso,
+        };
+        pendingWinesRef.current.set(w.id, updatedWine);
+        updatedWineObjects.push(updatedWine);
+        payload.push({
+          wineId: w.id,
+          nextCantidad: safeCant,
+          nextOutOfStock,
+        });
+        return updatedWine;
+      });
+
+      if (payload.length === 0) {
+        return { updatedCount: 0, failedCount: 0, queuedOffline: false };
+      }
+
+      winesRef.current = nextWines;
+      setWines(nextWines);
+      void syncWinesSnapshotToIndexedDb(nextWines).catch(() => undefined);
+
+      if (!uid) {
+        return { updatedCount: payload.length, failedCount: 0, queuedOffline: false };
+      }
+
+      setSyncStatus("saving");
+      setSyncMessage(null);
+
+      try {
+        const res = await bulkUpdateWineStocksInFirestore(uid, payload);
+        setSyncStatus("saved");
+        setSyncMessage(
+          res.failedIds.length > 0
+            ? `Stock actualizado en ${res.updatedIds.length} producto(s) (${res.failedIds.length} con error).`
+            : `Stock actualizado en ${res.updatedIds.length} producto(s).`
+        );
+        if (res.updatedIds.length > 0 && userUid) {
+          void logTenantAuditEvent({
+            ownerId: uid,
+            actorUid: userUid,
+            actorEmail: userRef.current?.email || "",
+            actorRole: isSuperAdmin ? "superadmin" : isEmployee ? "employee" : "owner",
+            action: "wine_batch_stock_update",
+            targetType: "wine_batch",
+            targetId: String(res.updatedIds.length),
+            summary: `Actualizó stock en sección Stocks (${res.updatedIds.length} artículo/s)`,
+          });
+        }
+        return {
+          updatedCount: res.updatedIds.length,
+          failedCount: res.failedIds.length,
+          queuedOffline: false,
+        };
+      } catch (err) {
+        if (isFirestoreQuotaError(err)) setSyncQuotaExceeded(true);
+        const batchEntityId = `stock_batch_${Date.now()}`;
+        void enqueueAndExecuteSyncOp({
+          tenantUid: uid,
+          entityKey: `stock_batch:${batchEntityId}`,
+          entityId: batchEntityId,
+          opType: "bulk_update_stocks",
+          payload: { updates: payload },
+          executeRemote: async () => {
+            await bulkUpdateWineStocksInFirestore(uid, payload);
+          },
+        });
+        setSyncStatus("saved");
+        setSyncMessage("Stock guardado localmente (pendiente de subir a Firebase).");
+        if (userUid) {
+          void logTenantAuditEvent({
+            ownerId: uid,
+            actorUid: userUid,
+            actorEmail: userRef.current?.email || "",
+            actorRole: isSuperAdmin ? "superadmin" : isEmployee ? "employee" : "owner",
+            action: "wine_batch_stock_update",
+            targetType: "wine_batch",
+            targetId: String(payload.length),
+            summary: `Actualizó stock en sección Stocks (${payload.length} artículo/s, en cola offline)`,
+          });
+        }
+        return {
+          updatedCount: payload.length,
+          failedCount: 0,
+          queuedOffline: true,
+        };
       }
     },
     [isEmployee, isSuperAdmin, tenantUid, userUid]
@@ -2701,6 +3358,11 @@ function AuthenticatedCavaScanApp() {
     );
   }, []);
 
+  const handleQuotaOrAccessBlock = useCallback((message: string) => {
+    setCaptureMode("photo_batch");
+    setRateLimitBanner(message);
+  }, []);
+
   const {
     jobs: backgroundJobs,
     stats: backgroundStats,
@@ -2718,6 +3380,7 @@ function AuthenticatedCavaScanApp() {
     onMergeIntoExisting: handleMergeIntoExistingWine,
     onUpdateWineById: handleUpdateWineById,
     onRateLimit: handleRateLimit,
+    onQuotaOrAccessBlock: handleQuotaOrAccessBlock,
   });
 
   const handleManualLoadFromJob = useCallback((job: BackgroundScanJob) => {
@@ -2773,32 +3436,224 @@ function AuthenticatedCavaScanApp() {
   }, []);
 
   const handleImportSeparateWine = useCallback(
-    (wine: WineItem) => {
+    (wine: WineItem): { ok: boolean; message?: string } => {
+      const quotaCheck = validateCanCreateProduct(
+        tenantEntitlement,
+        winesRef.current.length,
+        isSuperAdmin
+      );
+      if (!quotaCheck.ok) {
+        setSyncStatus("error");
+        setSyncMessage(quotaCheck.message);
+        return { ok: false, message: quotaCheck.message };
+      }
       handleWineScanned(wine, false);
+      return { ok: true };
     },
-    [handleWineScanned]
+    [handleWineScanned, isSuperAdmin, tenantEntitlement]
   );
 
   const handleContributeGlobalCatalog = useCallback(
     (importedWines: WineItem[]) => {
-      if (!user?.emailVerified || !userUid || importedWines.length === 0) return;
-      void upsertGlobalCatalogBatchBackground(
-        importedWines.map(wineItemToGlobalCandidate),
-        {
-          uid: userUid,
-          isSuperAdmin,
-          sourceType: isSuperAdmin ? "super_admin" : "collaborative_import",
-        }
-      );
+      if (importedWines.length === 0) return;
+      syncDescriptiveGlobalProposalIfAllowed(importedWines);
     },
-    [isSuperAdmin, user?.emailVerified, userUid]
+    [syncDescriptiveGlobalProposalIfAllowed]
+  );
+
+  const handleBulkImportWines = useCallback(
+    async (
+      input: { creates: WineItem[]; updates: WineItem[] },
+      onProgress?: (progress: BulkImportCommitProgress) => void
+    ): Promise<BulkImportCommitResult> => {
+      if (isEmployee) {
+        return {
+          createdIds: [],
+          updatedIds: [],
+          skippedQuotaIds: input.creates.map((w) => ({
+            id: w.id,
+            nombre: w.nombre,
+            reason: "Los empleados tienen acceso solo lectura.",
+          })),
+          failedIds: input.updates.map((w) => ({
+            id: w.id,
+            nombre: w.nombre,
+            reason: "Los empleados tienen acceso solo lectura.",
+          })),
+        };
+      }
+
+      const currentCount = winesRef.current.length;
+      const unlimited = isSuperAdmin || !tenantEntitlement;
+      const remainingSlots = unlimited
+        ? Number.POSITIVE_INFINITY
+        : Math.max(0, tenantEntitlement.limite_productos - currentCount);
+
+      let allowedCreates: WineItem[] = [];
+      const skippedQuotaIds: Array<{ id: string; nombre: string; reason: string }> = [];
+
+      if (input.creates.length > 0) {
+        const accountStatusCheck = validateCanCreateProduct(
+          tenantEntitlement,
+          0,
+          isSuperAdmin
+        );
+        if (!accountStatusCheck.ok && remainingSlots > 0) {
+          for (const w of input.creates) {
+            skippedQuotaIds.push({
+              id: w.id,
+              nombre: w.nombre,
+              reason: accountStatusCheck.message,
+            });
+          }
+        } else {
+          const cap = Number.isFinite(remainingSlots)
+            ? Math.min(input.creates.length, remainingSlots)
+            : input.creates.length;
+          allowedCreates = input.creates.slice(0, cap);
+          const overflow = input.creates.slice(cap);
+          if (overflow.length > 0) {
+            const limitCheck = validateCanCreateProduct(
+              tenantEntitlement,
+              tenantEntitlement?.limite_productos ?? currentCount,
+              isSuperAdmin
+            );
+            const reason =
+              limitCheck.message ||
+              `Límite de ${tenantEntitlement?.limite_productos ?? currentCount} artículos del plan alcanzado`;
+            for (const w of overflow) {
+              skippedQuotaIds.push({ id: w.id, nombre: w.nombre, reason });
+            }
+          }
+        }
+      }
+
+      const safeCreates = allowedCreates.map((w) => ({
+        ...w,
+        id: sanitizeFirestoreId(w.id, "wine"),
+      }));
+      const safeUpdates = input.updates.map((w) => ({
+        ...w,
+        id: sanitizeFirestoreId(w.id, "wine"),
+      }));
+
+      if (safeCreates.length === 0 && safeUpdates.length === 0) {
+        return { createdIds: [], updatedIds: [], skippedQuotaIds, failedIds: [] };
+      }
+
+      setSyncStatus("saving");
+      setSyncMessage(null);
+
+      let createdIds: string[] = [];
+      let updatedIds: string[] = [];
+      let failedIds: Array<{ id: string; nombre: string; reason: string }> = [];
+      let savedOfflineOnly = false;
+
+      const uid = tenantUid;
+      const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+
+      if (!uid || !isOnline) {
+        savedOfflineOnly = true;
+        createdIds = safeCreates.map((w) => w.id);
+        updatedIds = safeUpdates.map((w) => w.id);
+      } else {
+        try {
+          const remoteRes = await bulkSaveImportedWinesToFirestore(
+            uid,
+            safeCreates,
+            safeUpdates,
+            onProgress
+          );
+          createdIds = remoteRes.createdIds;
+          updatedIds = remoteRes.updatedIds;
+          failedIds = remoteRes.failedIds;
+        } catch (err) {
+          if (isFirestoreOfflineError(err)) {
+            savedOfflineOnly = true;
+            createdIds = safeCreates.map((w) => w.id);
+            updatedIds = safeUpdates.map((w) => w.id);
+          } else {
+            if (isFirestoreQuotaError(err)) {
+              setSyncQuotaExceeded(true);
+            }
+            const errMsg = formatFirestoreUserError(
+              err,
+              "No se pudo completar el guardado masivo en la nube."
+            );
+            setSyncStatus("error");
+            setSyncMessage(errMsg);
+            return {
+              createdIds: [],
+              updatedIds: [],
+              skippedQuotaIds,
+              failedIds: [
+                ...safeCreates.map((w) => ({ id: w.id, nombre: w.nombre, reason: errMsg })),
+                ...safeUpdates.map((w) => ({ id: w.id, nombre: w.nombre, reason: errMsg })),
+              ],
+            };
+          }
+        }
+      }
+
+      const createdSet = new Set(createdIds);
+      const updatedSet = new Set(updatedIds);
+      const committedCreates = safeCreates.filter((w) => createdSet.has(w.id));
+      const committedUpdatesMap = new Map(
+        safeUpdates.filter((w) => updatedSet.has(w.id)).map((w) => [w.id, w])
+      );
+
+      for (const cw of committedCreates) {
+        pendingDeletesRef.current.delete(cw.id);
+        pendingWinesRef.current.set(cw.id, cw);
+      }
+      for (const uw of committedUpdatesMap.values()) {
+        pendingWinesRef.current.set(uw.id, uw);
+      }
+
+      if (committedCreates.length > 0 || committedUpdatesMap.size > 0) {
+        const currentList = winesRef.current;
+        const nextWithUpdates = currentList.map((w) => committedUpdatesMap.get(w.id) ?? w);
+        const existingSet = new Set(nextWithUpdates.map((w) => w.id));
+        const brandNew = committedCreates.filter((w) => !existingSet.has(w.id));
+        const nextWines = [...brandNew.reverse(), ...nextWithUpdates];
+        winesRef.current = nextWines;
+        setWines(nextWines);
+        pendingResetToAllRef.current = true;
+        void syncWinesSnapshotToIndexedDb(nextWines).catch(() => undefined);
+      }
+
+      setSyncStatus("saved");
+      if (savedOfflineOnly) {
+        setSyncMessage(
+          `Se guardaron ${createdIds.length + updatedIds.length} artículos en esta PC (modo sin conexión).`
+        );
+      } else {
+        setSyncMessage(
+          `Guardado masivo completado (${createdIds.length} nuevos, ${updatedIds.length} actualizados).`
+        );
+      }
+
+      return {
+        createdIds,
+        updatedIds,
+        skippedQuotaIds,
+        failedIds,
+      };
+    },
+    [isEmployee, isSuperAdmin, tenantEntitlement, tenantUid]
   );
 
   const listImport = useListImport({
     existingWines: wines,
     onImportWine: handleImportSeparateWine,
     onUpdateExistingWine: handleUpdateWine,
+    onBulkImportWines: handleBulkImportWines,
     onContributeGlobalCatalog: handleContributeGlobalCatalog,
+    tenantUid,
+    maxArticulosImportacion: tenantEntitlement?.maxArticulosImportacion,
+    maxEscriturasDia: tenantEntitlement?.maxEscriturasDia,
+    aiQuotaRemaining: aiQuotaInfo.remaining,
+    isSuperAdmin,
   });
 
   const resetListImportIfErrored = listImport.resetImport;
@@ -3081,10 +3936,12 @@ function AuthenticatedCavaScanApp() {
         setExpandedSidebarGroup("articles");
         return;
       }
+      if (listImportPhase === "error") {
+        resetListImportIfErrored();
+      }
       setActiveTab("articles");
-      setArticlesSubTab("inventory");
+      setArticlesSubTab("import_file");
       setExpandedSidebarGroup("articles");
-      openListImportModal();
       return;
     }
     if (sub === "global_catalog" && isGlobalCatalogDisabled) {
@@ -3100,7 +3957,13 @@ function AuthenticatedCavaScanApp() {
     setActiveTab("articles");
     setArticlesSubTab(sub);
     setExpandedSidebarGroup("articles");
-  }, [isEmployee, isGlobalCatalogDisabled, isPdfArticleImportDisabled, openListImportModal]);
+  }, [
+    isEmployee,
+    isGlobalCatalogDisabled,
+    isPdfArticleImportDisabled,
+    listImportPhase,
+    resetListImportIfErrored,
+  ]);
 
   const handleCreateManualWine = useCallback(
     async (wine: WineItem) => {
@@ -3119,21 +3982,14 @@ function AuthenticatedCavaScanApp() {
       }
       const res = handleWineScanned(wine, false, { skipGlobalSync: true });
       await (res.persisted ?? Promise.resolve(true));
-      if (user?.emailVerified && userUid) {
-        void upsertGlobalCatalogBatchBackground([wineItemToGlobalCandidate(wine)], {
-          uid: userUid,
-          isSuperAdmin,
-          sourceType: isSuperAdmin ? "super_admin" : "collaborative_manual",
-        });
-      }
+      syncDescriptiveGlobalProposalIfAllowed([wine]);
     },
     [
       handleWineScanned,
       isEmployee,
       isSuperAdmin,
+      syncDescriptiveGlobalProposalIfAllowed,
       tenantEntitlement,
-      user?.emailVerified,
-      userUid,
     ]
   );
 
@@ -4155,11 +5011,12 @@ function AuthenticatedCavaScanApp() {
       freeShippingEnabled?: boolean;
       freeShippingThreshold?: number;
       globalCatalogEnabled?: boolean;
+      compartirEnGlobal?: boolean;
     }) => {
       if (!tenantUid) throw new Error("Iniciá sesión para guardar la configuración.");
       setSyncStatus("saving");
       try {
-        const { globalCatalogEnabled, ...storefrontInput } = input;
+        const { globalCatalogEnabled, compartirEnGlobal, ...storefrontInput } = input;
         const summary = await savePublicStorefrontSettings(tenantUid, storefrontInput);
         setPublishedCatalog(summary);
         if (
@@ -4173,6 +5030,15 @@ function AuthenticatedCavaScanApp() {
               prev ? { ...prev, disableGlobalCatalog: nextDisabled } : prev
             );
           }
+        }
+        if (
+          typeof compartirEnGlobal === "boolean" &&
+          (tenantEntitlement?.compartirEnGlobal !== false) !== compartirEnGlobal
+        ) {
+          await updateComercioCompartirGlobal(tenantUid, compartirEnGlobal);
+          setTenantEntitlement((prev) =>
+            prev ? { ...prev, compartirEnGlobal } : prev
+          );
         }
         setSyncStatus("saved");
         setSyncMessage("Configuración del comercio guardada en la nube.");
@@ -4188,7 +5054,12 @@ function AuthenticatedCavaScanApp() {
         throw err;
       }
     },
-    [globalConfig.disableGlobalCatalogGlobal, tenantEntitlement?.disableGlobalCatalog, tenantUid]
+    [
+      globalConfig.disableGlobalCatalogGlobal,
+      tenantEntitlement?.compartirEnGlobal,
+      tenantEntitlement?.disableGlobalCatalog,
+      tenantUid,
+    ]
   );
 
   useEffect(() => {
@@ -4500,7 +5371,7 @@ function AuthenticatedCavaScanApp() {
       await saveLocalErpSnapshot(tenantUid, "quotes", nextQuotes);
       const res = await enqueueAndExecuteSyncOp({
         tenantUid,
-        entityKey: `quote:${quoteId}`,
+        entityKey: `quoteStatus:${quoteId}`,
         entityId: quoteId,
         opType: "mark_quote_invoiced",
         payload: { quoteId, posSaleId, posTicketNumber },
@@ -4709,7 +5580,7 @@ function AuthenticatedCavaScanApp() {
 
       const res = await enqueueAndExecuteSyncOp({
         tenantUid,
-        entityKey: `posSale:${saleId}`,
+        entityKey: `posSaleVoid:${saleId}`,
         entityId: saleId,
         opType: "void_pos_sale",
         payload: { saleId },
@@ -4742,7 +5613,7 @@ function AuthenticatedCavaScanApp() {
       setSyncMessage(null);
       const res = await enqueueAndExecuteSyncOp({
         tenantUid,
-        entityKey: `posSale:${nextSale.id}`,
+        entityKey: `posSaleUpdate:${nextSale.id}`,
         entityId: nextSale.id,
         opType: "update_pos_sale",
         payload: { sale: nextSale },
@@ -5087,6 +5958,440 @@ function AuthenticatedCavaScanApp() {
     [isEmployee, persistLocalCashShifts, tenantUid]
   );
 
+  const persistLocalArcaCashShifts = useCallback(
+    (uid: string, nextList: CashShift[]) => {
+      arcaCashShiftsRef.current = nextList;
+      setArcaCashShifts(nextList);
+      void saveLocalErpSnapshot(uid, "arcaCashShifts", nextList);
+      const { activeShift, closedShifts } = splitActiveAndClosedArcaCashShifts(nextList);
+      saveActiveArcaShift(uid, activeShift);
+      saveArcaShiftsHistory(uid, closedShifts);
+    },
+    []
+  );
+
+  const handleOpenArcaCashShift = useCallback(
+    async (params: {
+      shiftName: string;
+      operatorName: string;
+      openingCash: number;
+      openingNotes?: string;
+    }): Promise<CashShift> => {
+      const uid = tenantUid || userUid || "local";
+      const existingOpen = arcaCashShiftsRef.current.find((s) => s.status === "open");
+      if (existingOpen) return existingOpen;
+
+      const shift = createOpenArcaCashShiftRecord({
+        tenantUid: uid,
+        shiftName: params.shiftName,
+        operatorName: params.operatorName,
+        openingCash: params.openingCash,
+        openingNotes: params.openingNotes,
+        openedByUid: userUid || undefined,
+      });
+      const nextList = [shift, ...arcaCashShiftsRef.current.filter((s) => s.id !== shift.id)];
+      persistLocalArcaCashShifts(uid, nextList);
+
+      if (tenantUid) {
+        const res = await enqueueAndExecuteSyncOp({
+          tenantUid,
+          entityKey: `arcaCashShift:${shift.id}`,
+          entityId: shift.id,
+          opType: "save_arca_cash_shift",
+          createdLocallyOnly: true,
+          payload: { shift },
+          executeRemote: () => saveArcaCashShiftInFirestore(tenantUid, shift).then(() => undefined),
+        });
+        setSyncStatus("saved");
+        if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+        setSyncMessage(
+          res.synced
+            ? `Turno fiscal "${shift.shiftName}" abierto.`
+            : `Turno fiscal guardado en este dispositivo (pendiente de Firebase).`
+        );
+      }
+      return shift;
+    },
+    [persistLocalArcaCashShifts, tenantUid, userUid]
+  );
+
+  const handleRecordArcaCashMovement = useCallback(
+    async (params: {
+      type: CashMovementType;
+      amount: number;
+      reason: string;
+      operatorName: string;
+    }): Promise<CashShift | null> => {
+      const uid = tenantUid;
+      if (!uid) return null;
+      const currentOpen = arcaCashShiftsRef.current.find((s) => s.status === "open");
+      if (!currentOpen) return null;
+
+      const appended = appendMovementToArcaCashShift(currentOpen, {
+        type: params.type,
+        amount: params.amount,
+        reason: params.reason,
+        operatorName: params.operatorName,
+        currentInvoices: arcaInvoicesRef.current,
+      });
+      if (!appended) return null;
+      const updatedShift = appended.shift;
+      const nextList = arcaCashShiftsRef.current.map((s) =>
+        s.id === updatedShift.id ? updatedShift : s
+      );
+      persistLocalArcaCashShifts(uid, nextList);
+
+      const res = await enqueueAndExecuteSyncOp({
+        tenantUid: uid,
+        entityKey: `arcaCashShift:${updatedShift.id}`,
+        entityId: updatedShift.id,
+        opType: "save_arca_cash_shift",
+        payload: { shift: updatedShift },
+        executeRemote: () => saveArcaCashShiftInFirestore(uid, updatedShift).then(() => undefined),
+      });
+      setSyncStatus("saved");
+      if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+      setSyncMessage(
+        res.synced
+          ? `Movimiento fiscal registrado.`
+          : `Movimiento fiscal guardado localmente (pendiente de Firebase).`
+      );
+      return updatedShift;
+    },
+    [persistLocalArcaCashShifts, tenantUid]
+  );
+
+  const handleCloseArcaCashShift = useCallback(
+    async (params: {
+      countedCash: number;
+      closingNotes?: string;
+      denominationBreakdown?: CashDenominationBreakdown;
+    }): Promise<CashShift | null> => {
+      const uid = tenantUid;
+      if (!uid) return null;
+      const currentOpen = arcaCashShiftsRef.current.find((s) => s.status === "open");
+      if (!currentOpen) return null;
+
+      const closedByName =
+        tenantSession?.employeeRecord?.displayName ||
+        userRef.current?.displayName ||
+        userRef.current?.email ||
+        currentOpen.operatorName;
+
+      const closedShift = buildClosedArcaCashShiftRecord({
+        shift: currentOpen,
+        countedCash: params.countedCash,
+        closingNotes: params.closingNotes,
+        denominationBreakdown: params.denominationBreakdown,
+        currentInvoices: arcaInvoicesRef.current,
+        closedByUid: userUid || undefined,
+        closedByName,
+      });
+      if (!closedShift) return null;
+
+      const nextList = arcaCashShiftsRef.current.map((s) =>
+        s.id === closedShift.id ? closedShift : s
+      );
+      persistLocalArcaCashShifts(uid, nextList);
+
+      const res = await enqueueAndExecuteSyncOp({
+        tenantUid: uid,
+        entityKey: `arcaCashShift:${closedShift.id}`,
+        entityId: closedShift.id,
+        opType: "save_arca_cash_shift",
+        payload: { shift: closedShift },
+        executeRemote: () => saveArcaCashShiftInFirestore(uid, closedShift).then(() => undefined),
+      });
+      setSyncStatus("saved");
+      if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+      setSyncMessage(
+        res.synced
+          ? `Arqueo fiscal "${closedShift.shiftName}" cerrado.`
+          : `Arqueo fiscal guardado localmente (pendiente de Firebase).`
+      );
+      return closedShift;
+    },
+    [persistLocalArcaCashShifts, tenantSession?.employeeRecord?.displayName, tenantUid, userUid]
+  );
+
+  const handleDeleteArcaCashShift = useCallback(
+    async (shiftId: string) => {
+      if (!tenantUid || isEmployee) return;
+      const nextList = arcaCashShiftsRef.current.filter((s) => s.id !== shiftId);
+      persistLocalArcaCashShifts(tenantUid, nextList);
+
+      const res = await enqueueAndExecuteSyncOp({
+        tenantUid,
+        entityKey: `arcaCashShift:${shiftId}`,
+        entityId: shiftId,
+        opType: "delete_arca_cash_shift",
+        payload: { shiftId },
+        executeRemote: () => deleteArcaCashShiftInFirestore(shiftId),
+      });
+      setSyncStatus("saved");
+      if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+      setSyncMessage(
+        res.synced
+          ? "Registro histórico fiscal eliminado."
+          : "Eliminado localmente (pendiente de Firebase)."
+      );
+    },
+    [isEmployee, persistLocalArcaCashShifts, tenantUid]
+  );
+
+  const handleArcaInvoiceAuthorized = useCallback(
+    async (
+      invoice: ArcaInvoiceRecord,
+      stockUpdates: PosStockDecrementUpdate[],
+      options?: { skipLocalStockUpdate?: boolean }
+    ) => {
+      const uid = tenantUid;
+      if (!uid) throw new Error("Iniciá sesión para registrar facturas fiscales.");
+      const prevInvoices = arcaInvoicesRef.current;
+      const optimisticInvoices = [
+        invoice,
+        ...prevInvoices.filter((inv) => inv.id !== invoice.id),
+      ];
+      arcaInvoicesRef.current = optimisticInvoices;
+      setArcaInvoices(optimisticInvoices);
+      await saveLocalErpSnapshot(uid, "arcaInvoices", optimisticInvoices);
+
+      const nowIso = new Date().toISOString();
+      if (!options?.skipLocalStockUpdate && stockUpdates.length > 0) {
+        const stockMap = new Map(stockUpdates.map((s) => [s.wineId, s]));
+        const nextWines = winesRef.current.map((w) => {
+          const st = stockMap.get(w.id);
+          if (!st) return w;
+          const updated: WineItem = {
+            ...w,
+            cantidad: st.nextCantidad,
+            outOfStock: st.nextOutOfStock,
+            updatedAt: nowIso,
+          };
+          pendingWinesRef.current.set(w.id, updated);
+          pendingOpsCountRef.current.set(
+            w.id,
+            (pendingOpsCountRef.current.get(w.id) ?? 0) + 1
+          );
+          return updated;
+        });
+        winesRef.current = nextWines;
+        setWines(nextWines);
+        void syncWinesSnapshotToIndexedDb(nextWines).catch(() => undefined);
+      }
+
+      setSyncStatus("saving");
+      setSyncMessage(null);
+      const res = await enqueueAndExecuteSyncOp({
+        tenantUid: uid,
+        entityKey: `arcaInvoice:${invoice.id}`,
+        entityId: invoice.id,
+        opType: "commit_arca_invoice",
+        createdLocallyOnly: true,
+        payload: { invoice, stockUpdates },
+        executeRemote: () =>
+          commitArcaInvoiceWithStockUpdate(uid, invoice, stockUpdates),
+      });
+
+      if (!options?.skipLocalStockUpdate) {
+        for (const st of stockUpdates) {
+          const left = (pendingOpsCountRef.current.get(st.wineId) ?? 1) - 1;
+          if (left <= 0) pendingOpsCountRef.current.delete(st.wineId);
+          else pendingOpsCountRef.current.set(st.wineId, left);
+        }
+      }
+
+      setSyncStatus("saved");
+      if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+      setSyncMessage(
+        res.synced
+          ? `Factura ${invoice.cbteLetra} ${invoice.cbteFormatted} autorizada (CAE ${invoice.cae}).`
+          : `Factura ${invoice.cbteLetra} ${invoice.cbteFormatted} guardada localmente (pendiente de Firebase).`
+      );
+    },
+    [tenantUid]
+  );
+
+  const onArcaInvoiceAuthorizedRef = useRef(handleArcaInvoiceAuthorized);
+  onArcaInvoiceAuthorizedRef.current = handleArcaInvoiceAuthorized;
+
+  const handleQueueArcaContingency = useCallback(
+    async (
+      voucher: ArcaPendingContingencyVoucher
+    ): Promise<ArcaPendingContingencyVoucher> => {
+      const uid = tenantUid;
+      if (!uid) throw new Error("Iniciá sesión para registrar contingencia AFIP.");
+      const nowIso = new Date().toISOString();
+      if (voucher.stockUpdates.length > 0 && !voucher.stockDeductedLocally) {
+        const stockMap = new Map(voucher.stockUpdates.map((s) => [s.wineId, s]));
+        const nextWines = winesRef.current.map((w) => {
+          const st = stockMap.get(w.id);
+          if (!st) return w;
+          const updated: WineItem = {
+            ...w,
+            cantidad: st.nextCantidad,
+            outOfStock: st.nextOutOfStock,
+            updatedAt: nowIso,
+          };
+          pendingWinesRef.current.set(w.id, updated);
+          return updated;
+        });
+        winesRef.current = nextWines;
+        setWines(nextWines);
+        void syncWinesSnapshotToIndexedDb(nextWines).catch(() => undefined);
+        voucher = { ...voucher, stockDeductedLocally: true };
+      }
+      setSyncStatus("saved");
+      setSyncMessage(
+        "Comprobante AFIP guardado en Contingencia Offline. Se emitirá con CAE al volver la conexión."
+      );
+      return voucher;
+    },
+    [tenantUid]
+  );
+
+  const handleArcaCreditNoteCommitted = useCallback(
+    async (
+      originalInvoiceId: string,
+      creditNote: ArcaInvoiceRecord,
+      stockRestorations: PosStockDecrementUpdate[]
+    ) => {
+      const uid = tenantUid;
+      if (!uid) throw new Error("Iniciá sesión para registrar Notas de Crédito AFIP.");
+      const nowIso = new Date().toISOString();
+      const nextInvoices = [
+        creditNote,
+        ...arcaInvoicesRef.current
+          .filter((inv) => inv.id !== creditNote.id)
+          .map((inv) =>
+            inv.id === originalInvoiceId
+              ? {
+                  ...inv,
+                  status: "credited" as const,
+                  creditNoteId: creditNote.id,
+                  creditNoteNumber: creditNote.cbteFormatted,
+                  updatedAt: nowIso,
+                }
+              : inv
+          ),
+      ];
+      arcaInvoicesRef.current = nextInvoices;
+      setArcaInvoices(nextInvoices);
+      await saveLocalErpSnapshot(uid, "arcaInvoices", nextInvoices);
+
+      if (stockRestorations.length > 0) {
+        const restoreMap = new Map(stockRestorations.map((s) => [s.wineId, s]));
+        const nextWines = winesRef.current.map((w) => {
+          const st = restoreMap.get(w.id);
+          if (!st) return w;
+          const updated: WineItem = {
+            ...w,
+            cantidad: st.nextCantidad,
+            outOfStock: st.nextOutOfStock,
+            updatedAt: nowIso,
+          };
+          pendingWinesRef.current.set(w.id, updated);
+          pendingOpsCountRef.current.set(
+            w.id,
+            (pendingOpsCountRef.current.get(w.id) ?? 0) + 1
+          );
+          return updated;
+        });
+        winesRef.current = nextWines;
+        setWines(nextWines);
+        void syncWinesSnapshotToIndexedDb(nextWines).catch(() => undefined);
+      }
+
+      setSyncStatus("saving");
+      const res = await enqueueAndExecuteSyncOp({
+        tenantUid: uid,
+        entityKey: `arcaCreditNote:${creditNote.id}`,
+        entityId: creditNote.id,
+        opType: "commit_arca_credit_note",
+        createdLocallyOnly: true,
+        payload: { originalInvoiceId, creditNote, stockRestorations },
+        executeRemote: () =>
+          commitArcaCreditNoteWithStockReturn(
+            uid,
+            originalInvoiceId,
+            creditNote,
+            stockRestorations
+          ),
+      });
+
+      for (const st of stockRestorations) {
+        const left = (pendingOpsCountRef.current.get(st.wineId) ?? 1) - 1;
+        if (left <= 0) pendingOpsCountRef.current.delete(st.wineId);
+        else pendingOpsCountRef.current.set(st.wineId, left);
+      }
+
+      setSyncStatus("saved");
+      if (res.errorKind === "quota") setSyncQuotaExceeded(true);
+      setSyncMessage(
+        res.synced
+          ? `Nota de Crédito ${creditNote.cbteLetra} ${creditNote.cbteFormatted} autorizada (CAE ${creditNote.cae}).`
+          : `Nota de Crédito guardada localmente (pendiente de Firebase).`
+      );
+    },
+    [tenantUid]
+  );
+
+  const handleRetryArcaContingency = useCallback(
+    async (voucherId: string) => {
+      if (!tenantUid) return { ok: false, errorMessage: "Sesión no iniciada." };
+      return retryArcaContingencyVoucher({
+        tenantUid,
+        contingencyId: voucherId,
+        onAuthorized: async (invoiceRecord, stockUpdates, options) => {
+          await handleArcaInvoiceAuthorized(invoiceRecord, stockUpdates, options);
+        },
+      });
+    },
+    [handleArcaInvoiceAuthorized, tenantUid]
+  );
+
+  const handleFlushAllArcaContingency = useCallback(async () => {
+    if (!tenantUid) return { authorizedCount: 0, remainingCount: 0 };
+    return flushArcaContingencyQueue({
+      tenantUid,
+      force: true,
+      onAuthorized: async (invoiceRecord, stockUpdates, options) => {
+        await handleArcaInvoiceAuthorized(invoiceRecord, stockUpdates, options);
+      },
+    });
+  }, [handleArcaInvoiceAuthorized, tenantUid]);
+
+  const handleDiscardArcaContingency = useCallback(
+    async (voucherId: string) => {
+      if (!tenantUid || isEmployee) return;
+      const target = arcaContingencyRef.current.find((v) => v.id === voucherId);
+      if (target?.stockDeductedLocally && target.stockUpdates.length > 0) {
+        const nowIso = new Date().toISOString();
+        const deltaMap = new Map(
+          target.stockUpdates.map((s) => [s.wineId, Math.abs(s.delta ?? 0)])
+        );
+        const nextWines = winesRef.current.map((w) => {
+          const restoreQty = deltaMap.get(w.id);
+          if (!restoreQty) return w;
+          const nextCant = Math.max(0, Math.round(w.cantidad + restoreQty));
+          const updated: WineItem = {
+            ...w,
+            cantidad: nextCant,
+            outOfStock: nextCant === 0 ? true : false,
+            updatedAt: nowIso,
+          };
+          pendingWinesRef.current.set(w.id, updated);
+          return updated;
+        });
+        winesRef.current = nextWines;
+        setWines(nextWines);
+        void syncWinesSnapshotToIndexedDb(nextWines).catch(() => undefined);
+      }
+      await removeArcaContingencyVoucher(tenantUid, voucherId);
+    },
+    [isEmployee, tenantUid]
+  );
+
   const handleSaveErpAlertConfig = useCallback(
     async (nextConfig: ErpAlertConfig) => {
       setErpAlertConfig(nextConfig);
@@ -5146,9 +6451,10 @@ function AuthenticatedCavaScanApp() {
       if (articlesSubTab === "manual") return "Artículos · Agregar manual";
       if (articlesSubTab === "inventory") return "Artículos · Inventario";
       if (articlesSubTab === "global_catalog") return "Artículos · Base Global";
-      if (articlesSubTab === "import_file") return "Artículos · Cargar PDF o Imagen";
+      if (articlesSubTab === "import_file") return "Artículos · Importar de otra App";
       return "Artículos · Escáner / Lotes";
     }
+    if (activeTab === "stocks") return "Stocks · Control de Stock";
     if (activeTab === "suppliers") {
       if (suppliersSubTab === "add") return "Proveedores · Agregar";
       if (suppliersSubTab === "debts") return "Proveedores · Deudas";
@@ -5169,6 +6475,7 @@ function AuthenticatedCavaScanApp() {
     }
     if (activeTab === "sales") return "Ventas y Registro de Cobros";
     if (activeTab === "pos") return "Caja / Punto de Venta";
+    if (activeTab === "arca") return "Facturación Electrónica AFIP / ARCA";
     if (activeTab === "quotes") return "Presupuestos";
     if (activeTab === "promotions") return "Promociones y Combos";
     if (activeTab === "orders") return "Pedidos Web";
@@ -5183,6 +6490,15 @@ function AuthenticatedCavaScanApp() {
   const openQuotesCount = quotes.filter(
     (q) => q.status === "draft" || q.status === "pending" || q.status === "confirmed"
   ).length;
+  const arcaContingencyCount = arcaContingencyList.length;
+  const stockAlertCount = useMemo(
+    () =>
+      wines.reduce((acc, w) => {
+        const qty = Math.round(Number(w.cantidad) || 0);
+        return qty <= lowStockThreshold ? acc + 1 : acc;
+      }, 0),
+    [lowStockThreshold, wines]
+  );
 
   const navigateSidebarGroup = (
     tab: "articles" | "suppliers" | "customers" | "purchases"
@@ -5350,6 +6666,55 @@ function AuthenticatedCavaScanApp() {
                       {wines.length}
                     </span>
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("stocks")}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-sm transition-colors text-left ${
+                      activeTab === "stocks"
+                        ? "bg-[#7A1C2E] text-white font-semibold shadow-sm"
+                        : "text-[#564243] font-medium hover:bg-[#eae8e5] hover:text-[#171412]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Boxes className="w-4 h-4 shrink-0" />
+                      <span className="truncate">Stocks</span>
+                    </span>
+                    {stockAlertCount > 0 && (
+                      <span
+                        className={`font-mono text-[10px] tabular-nums px-1.5 py-0.5 rounded ${
+                          activeTab === "stocks"
+                            ? "bg-white/20 text-white"
+                            : "bg-amber-100 text-amber-800"
+                        }`}
+                        title={`${stockAlertCount} artículo(s) sin stock o con stock bajo`}
+                      >
+                        {stockAlertCount}
+                      </span>
+                    )}
+                  </button>
+
+                  {canUseArca && canViewArca && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("arca")}
+                      className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-sm transition-colors text-left ${
+                        activeTab === "arca"
+                          ? "bg-[#7A1C2E] text-white font-semibold shadow-sm"
+                          : "text-[#564243] font-medium hover:bg-[#eae8e5] hover:text-[#171412]"
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-600" />
+                        <span className="truncate">Facturación AFIP</span>
+                      </span>
+                      {arcaContingencyCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-white font-mono text-[10px] font-bold tabular-nums shrink-0">
+                          {arcaContingencyCount}
+                        </span>
+                      )}
+                    </button>
+                  )}
                 </>
               ) : (
                 <>
@@ -5429,10 +6794,14 @@ function AuthenticatedCavaScanApp() {
                           <button
                             type="button"
                             onClick={() => handleOpenArticlesSection("import_file")}
-                            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs text-left text-[#564243] hover:bg-[#eae8e5]"
+                            className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs text-left ${
+                              activeTab === "articles" && articlesSubTab === "import_file"
+                                ? "bg-[#7A1C2E]/12 text-[#7A1C2E] font-semibold"
+                                : "text-[#564243] hover:bg-[#eae8e5]"
+                            }`}
                           >
                             <FileUp className="w-3.5 h-3.5 shrink-0" />
-                            <span className="truncate">Cargar PDF o imagen</span>
+                            <span className="truncate">Importar de otra App</span>
                           </button>
                         )}
                         <button
@@ -5464,6 +6833,44 @@ function AuthenticatedCavaScanApp() {
                       </div>
                     )}
                   </div>
+
+                  {/* 1b. STOCKS (CONTROL DE STOCK) */}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("stocks")}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm transition-colors text-left ${
+                      activeTab === "stocks"
+                        ? "bg-[#7A1C2E] text-white font-semibold shadow-sm"
+                        : "text-[#564243] font-medium hover:bg-[#eae8e5] hover:text-[#171412]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Boxes className="w-4 h-4 shrink-0" />
+                      <span className="truncate">Stocks</span>
+                    </span>
+                    {stockAlertCount > 0 ? (
+                      <span
+                        className={`font-mono text-[10px] tabular-nums px-1.5 py-0.5 rounded ${
+                          activeTab === "stocks"
+                            ? "bg-white/20 text-white"
+                            : "bg-amber-100 text-amber-800"
+                        }`}
+                        title={`${stockAlertCount} artículo(s) sin stock o con stock bajo`}
+                      >
+                        {stockAlertCount}
+                      </span>
+                    ) : (
+                      <span
+                        className={`font-mono text-[10px] tabular-nums px-1.5 py-0.5 rounded ${
+                          activeTab === "stocks"
+                            ? "bg-white/20 text-white"
+                            : "bg-[#F2EEE8] text-[#6E655F]"
+                        }`}
+                      >
+                        {wines.length}
+                      </span>
+                    )}
+                  </button>
 
                   {/* 2. PROVEEDORES */}
                   <div className="flex flex-col">
@@ -5714,6 +7121,43 @@ function AuthenticatedCavaScanApp() {
                       <span className="truncate">Caja / POS</span>
                     </span>
                     {!canUsePos && <Lock className="w-3.5 h-3.5 opacity-60 shrink-0" />}
+                  </button>
+
+                  {/* 6b. ARCA / FACTURACION AFIP */}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("arca")}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm transition-colors text-left ${
+                      activeTab === "arca"
+                        ? "bg-[#7A1C2E] text-white font-semibold shadow-sm"
+                        : "text-[#564243] font-medium hover:bg-[#eae8e5] hover:text-[#171412]"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <ShieldCheck
+                        className={`w-4 h-4 shrink-0 ${
+                          activeTab === "arca" ? "text-emerald-200" : "text-emerald-600"
+                        }`}
+                      />
+                      <span className="truncate">Facturación AFIP / ARCA</span>
+                    </span>
+                    {!canUseArca ? (
+                      <Lock className="w-3.5 h-3.5 opacity-60 shrink-0" />
+                    ) : arcaContingencyCount > 0 ? (
+                      <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-white font-mono text-[10px] font-bold tabular-nums shrink-0">
+                        {arcaContingencyCount}
+                      </span>
+                    ) : (
+                      <span
+                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                          activeTab === "arca"
+                            ? "bg-white/20 text-white"
+                            : "bg-emerald-100 text-emerald-800"
+                        }`}
+                      >
+                        Fiscal
+                      </span>
+                    )}
                   </button>
 
                   {/* 6a. PRESUPUESTOS */}
@@ -6179,6 +7623,24 @@ function AuthenticatedCavaScanApp() {
                     >
                       Inventario ({wines.length})
                     </button>
+                    {canUseArca && canViewArca && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("arca")}
+                        className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1 ${
+                          activeTab === "arca"
+                            ? "border-[#7A1C2E] text-[#171412] font-semibold"
+                            : "border-transparent hover:text-[#171412]"
+                        }`}
+                      >
+                        <span>AFIP / ARCA</span>
+                        {arcaContingencyCount > 0 && (
+                          <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-white font-mono text-[10px] font-bold">
+                            {arcaContingencyCount}
+                          </span>
+                        )}
+                      </button>
+                    )}
                   </>
                 ) : (
                   <>
@@ -6268,6 +7730,22 @@ function AuthenticatedCavaScanApp() {
                       }`}
                     >
                       Caja POS
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("arca")}
+                      className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1 ${
+                        activeTab === "arca"
+                          ? "border-[#7A1C2E] text-[#171412] font-semibold"
+                          : "border-transparent hover:text-[#171412]"
+                      }`}
+                    >
+                      <span>AFIP / ARCA</span>
+                      {arcaContingencyCount > 0 && (
+                        <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-white font-mono text-[10px] font-bold">
+                          {arcaContingencyCount}
+                        </span>
+                      )}
                     </button>
                     <button
                       type="button"
@@ -6404,17 +7882,17 @@ function AuthenticatedCavaScanApp() {
             <span>Verificando sesión, permisos y licencia en Firestore...</span>
           </div>
         ) : !tenantAccess.allowed ? (
-          tenantAccess.reason === "pending" ? (
-            <div className="max-w-xl mx-auto my-10 bg-white border border-[#E6DFD5] rounded-2xl p-7 sm:p-9 shadow-sm flex flex-col gap-5">
-              <div className="w-12 h-12 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] text-[#9A5B13] flex items-center justify-center">
-                <Lock className="w-6 h-6" />
+          tenantAccess.reason === "employee_paused" ? (
+            <div className="max-w-xl mx-auto my-10 bg-white border-2 border-[#FECACA] rounded-2xl p-7 sm:p-9 shadow-sm flex flex-col gap-5">
+              <div className="w-12 h-12 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] flex items-center justify-center">
+                <ShieldAlert className="w-6 h-6" />
               </div>
               <div className="flex flex-col gap-2">
-                <span className="text-[11px] font-mono uppercase tracking-widest text-[#9A5B13] font-bold">
-                  Aprobación requerida
+                <span className="text-[11px] font-mono uppercase tracking-widest text-[#B91C1C] font-bold">
+                  Acceso de empleado pausado
                 </span>
                 <h1 className="text-2xl font-bold text-[#171412]">
-                  Cuenta pendiente de aprobación
+                  Acceso temporalmente restringido
                 </h1>
                 <p className="text-sm text-[#6E655F] leading-relaxed">
                   {tenantAccess.message}
@@ -6424,20 +7902,190 @@ function AuthenticatedCavaScanApp() {
                 <span>
                   Usuario conectado: <strong className="text-[#171412]">{user?.email}</strong>
                 </span>
-                {tenantEntitlement?.storeName && (
+                {tenantEntitlement && (
                   <span>
-                    Comercio registrado:{" "}
+                    Comercio:{" "}
                     <strong className="text-[#171412]">{tenantEntitlement.storeName}</strong>
                   </span>
                 )}
               </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#171412] text-white text-xs font-semibold hover:bg-[#3A3531] inline-flex items-center gap-2"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Cerrar sesión</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div
+              className={`max-w-xl mx-auto my-10 bg-white rounded-2xl p-7 sm:p-9 shadow-sm flex flex-col gap-5 ${
+                tenantAccess.reason === "pending"
+                  ? "border border-[#E6DFD5]"
+                  : "border-2 border-[#FECACA]"
+              }`}
+            >
+              <div
+                className={`w-12 h-12 rounded-xl flex items-center justify-center ${
+                  tenantAccess.reason === "pending"
+                    ? "bg-[#FFFBEB] border border-[#FDE68A] text-[#9A5B13]"
+                    : "bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C]"
+                }`}
+              >
+                {tenantAccess.reason === "pending" ? (
+                  <Lock className="w-6 h-6" />
+                ) : (
+                  <ShieldAlert className="w-6 h-6" />
+                )}
+              </div>
+              <div className="flex flex-col gap-2">
+                <span
+                  className={`text-[11px] font-mono uppercase tracking-widest font-bold ${
+                    tenantAccess.reason === "pending" ? "text-[#9A5B13]" : "text-[#B91C1C]"
+                  }`}
+                >
+                  {tenantAccess.reason === "expired"
+                    ? "Licencia vencida"
+                    : tenantAccess.reason === "suspended"
+                      ? "Cuenta suspendida"
+                      : "Aprobación requerida"}
+                </span>
+                <h1 className="text-2xl font-bold text-[#171412]">
+                  {tenantAccess.reason === "expired"
+                    ? "Tu abono mensual venció"
+                    : tenantAccess.reason === "suspended"
+                      ? "Cuenta temporalmente suspendida"
+                      : "Cuenta pendiente de aprobación"}
+                </h1>
+                <p className="text-sm text-[#6E655F] leading-relaxed">
+                  {tenantAccess.message}
+                </p>
+              </div>
+
+              <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3.5 text-xs text-[#6E655F] flex flex-col gap-1">
+                <span>
+                  Usuario conectado: <strong className="text-[#171412]">{user?.email}</strong>
+                </span>
+                {tenantEntitlement?.storeName && (
+                  <span>
+                    Comercio registrado:{" "}
+                    <strong className="text-[#171412]">{tenantEntitlement.storeName}</strong> · Plan{" "}
+                    <strong className="uppercase">{tenantEntitlement.planId}</strong>
+                  </span>
+                )}
+                {tenantEntitlement?.expiresAt && (
+                  <span>
+                    Vencimiento actual:{" "}
+                    <strong className="font-mono text-[#171412]">{tenantEntitlement.expiresAt}</strong>
+                  </span>
+                )}
+              </div>
+
+              {/* Datos Bancarios para Transferencia */}
+              <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-4 flex flex-col gap-2.5 text-xs">
+                <div className="flex items-center gap-2 text-[#171412] font-semibold">
+                  <Landmark className="w-4 h-4 text-[#7A1C2E] shrink-0" />
+                  <span>Datos para abonar por transferencia bancaria</span>
+                </div>
+                {globalConfig.bankTransferCbu || globalConfig.bankTransferAlias ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[#171412]">
+                    {globalConfig.bankTransferBank && (
+                      <div className="bg-white border border-[#E6DFD5] rounded-lg px-3 py-2">
+                        <span className="text-[10px] text-[#6E655F] block">Banco / Billetera</span>
+                        <span className="font-medium">{globalConfig.bankTransferBank}</span>
+                      </div>
+                    )}
+                    {globalConfig.bankTransferHolder && (
+                      <div className="bg-white border border-[#E6DFD5] rounded-lg px-3 py-2">
+                        <span className="text-[10px] text-[#6E655F] block">Titular</span>
+                        <span className="font-medium">{globalConfig.bankTransferHolder}</span>
+                      </div>
+                    )}
+                    {globalConfig.bankTransferCuit && (
+                      <div className="bg-white border border-[#E6DFD5] rounded-lg px-3 py-2">
+                        <span className="text-[10px] text-[#6E655F] block">CUIT / CUIL</span>
+                        <span className="font-mono font-medium">{globalConfig.bankTransferCuit}</span>
+                      </div>
+                    )}
+                    {globalConfig.bankTransferAlias && (
+                      <div className="bg-white border border-[#E6DFD5] rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-[10px] text-[#6E655F] block">Alias</span>
+                          <span className="font-mono font-semibold truncate block">
+                            {globalConfig.bankTransferAlias}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyBankDetail("alias", globalConfig.bankTransferAlias || "")
+                          }
+                          className="min-h-[30px] px-2 rounded-md border border-[#E6DFD5] text-[11px] font-medium hover:bg-[#FAF8F5] inline-flex items-center gap-1 shrink-0"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>{copiedBankKey === "alias" ? "Copiado" : "Copiar"}</span>
+                        </button>
+                      </div>
+                    )}
+                    {globalConfig.bankTransferCbu && (
+                      <div className="sm:col-span-2 bg-white border border-[#E6DFD5] rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-[10px] text-[#6E655F] block">CBU / CVU</span>
+                          <span className="font-mono font-semibold break-all">
+                            {globalConfig.bankTransferCbu}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyBankDetail("cbu", globalConfig.bankTransferCbu || "")
+                          }
+                          className="min-h-[30px] px-2 rounded-md border border-[#E6DFD5] text-[11px] font-medium hover:bg-[#FAF8F5] inline-flex items-center gap-1 shrink-0"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>{copiedBankKey === "cbu" ? "Copiado" : "Copiar"}</span>
+                        </button>
+                      </div>
+                    )}
+                    {globalConfig.bankTransferWhatsapp && (
+                      <div className="sm:col-span-2 text-[11px] text-[#6E655F]">
+                        WhatsApp para comprobantes:{" "}
+                        <strong className="text-[#171412] font-mono">
+                          {globalConfig.bankTransferWhatsapp}
+                        </strong>
+                      </div>
+                    )}
+                    {globalConfig.bankTransferInstructions && (
+                      <div className="sm:col-span-2 text-[11px] text-[#6E655F] leading-relaxed">
+                        {globalConfig.bankTransferInstructions}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[#6E655F] leading-relaxed">
+                    Enviá tu solicitud debajo y el administrador te compartirá los datos bancarios por WhatsApp para acreditar la transferencia.
+                  </p>
+                )}
+              </div>
 
               {pendingReqSent ? (
-                <div className="rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] p-4 text-xs text-[#1E6B43] flex items-start gap-2.5">
-                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>
-                    Solicitud enviada correctamente. El administrador revisará tu cuenta y te notificará por WhatsApp para activarla.
-                  </span>
+                <div className="rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] p-4 text-xs text-[#1E6B43] flex flex-col gap-2">
+                  <div className="flex items-start gap-2.5">
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      Aviso de transferencia enviado correctamente. En cuanto el administrador verifique la acreditación, tu cuenta quedará activa por 30 días.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPendingReqSent(false)}
+                    className="self-start text-[11px] font-semibold underline hover:no-underline"
+                  >
+                    Enviar otro comprobante / actualizar datos
+                  </button>
                 </div>
               ) : (
                 <form
@@ -6455,9 +8103,16 @@ function AuthenticatedCavaScanApp() {
                           "Mi Comercio",
                         contactEmail: user?.email || "",
                         whatsapp: pendingReqWhatsapp,
-                        paymentGateway: pendingReqGateway,
+                        paymentGateway: "transferencia",
+                        transferSenderName: pendingReqSenderName.trim(),
+                        transferReference: pendingReqTransferRef.trim(),
                         applicantUid: user?.uid || "",
-                        notes: "Solicitud de activación desde cuenta pendiente",
+                        notes:
+                          tenantAccess.reason === "expired"
+                            ? "Renovación por transferencia desde licencia vencida"
+                            : tenantAccess.reason === "suspended"
+                              ? "Reactivación por transferencia desde cuenta suspendida"
+                              : "Solicitud de activación por transferencia desde cuenta pendiente",
                       });
                       setPendingReqSent(true);
                     } catch (err) {
@@ -6473,7 +8128,9 @@ function AuthenticatedCavaScanApp() {
                   className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-4 flex flex-col gap-3"
                 >
                   <p className="text-xs font-semibold text-[#171412]">
-                    Solicitar activación de cuenta o elegir plan
+                    {tenantAccess.reason === "expired" || tenantAccess.reason === "suspended"
+                      ? "Informar transferencia para renovar / reactivar"
+                      : "Informar transferencia o solicitar activación"}
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <input
@@ -6505,17 +8162,20 @@ function AuthenticatedCavaScanApp() {
                       className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs text-[#171412]"
                       required
                     />
-                    <select
-                      value={pendingReqGateway}
-                      onChange={(e) =>
-                        setPendingReqGateway(e.target.value as PaymentGatewayChoice)
-                      }
+                    <input
+                      type="text"
+                      value={pendingReqSenderName}
+                      onChange={(e) => setPendingReqSenderName(e.target.value)}
+                      placeholder="Titular que transfiere (opcional)"
                       className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs text-[#171412]"
-                    >
-                      <option value="mercadopago">Mercado Pago</option>
-                      <option value="transferencia">Transferencia bancaria</option>
-                      <option value="stripe">Tarjeta internacional</option>
-                    </select>
+                    />
+                    <input
+                      type="text"
+                      value={pendingReqTransferRef}
+                      onChange={(e) => setPendingReqTransferRef(e.target.value)}
+                      placeholder="N° de operación / comprobante (opcional)"
+                      className="sm:col-span-2 min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs text-[#171412]"
+                    />
                   </div>
                   {pendingReqError && (
                     <p className="text-xs text-[#B91C1C] font-medium">{pendingReqError}</p>
@@ -6526,7 +8186,11 @@ function AuthenticatedCavaScanApp() {
                     className="min-h-[44px] px-4 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] disabled:opacity-60 inline-flex items-center justify-center gap-2"
                   >
                     <span>
-                      {pendingReqSending ? "Enviando solicitud..." : "Enviar solicitud de activación"}
+                      {pendingReqSending
+                        ? "Enviando aviso..."
+                        : tenantAccess.reason === "expired"
+                          ? "Informar transferencia de renovación"
+                          : "Informar transferencia para activación"}
                     </span>
                   </button>
                 </form>
@@ -6543,52 +8207,42 @@ function AuthenticatedCavaScanApp() {
                 </button>
               </div>
             </div>
-          ) : (
-            <div className="max-w-xl mx-auto my-10 bg-white border-2 border-[#FECACA] rounded-2xl p-7 sm:p-9 shadow-sm flex flex-col gap-5">
-              <div className="w-12 h-12 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] flex items-center justify-center">
-                <ShieldAlert className="w-6 h-6" />
-              </div>
-              <div className="flex flex-col gap-2">
-                <span className="text-[11px] font-mono uppercase tracking-widest text-[#B91C1C] font-bold">
-                  {tenantAccess.reason === "expired"
-                    ? "Licencia vencida"
-                    : tenantAccess.reason === "employee_paused"
-                      ? "Acceso de empleado pausado"
-                      : "Cuenta suspendida"}
-                </span>
-                <h1 className="text-2xl font-bold text-[#171412]">
-                  Acceso temporalmente restringido
-                </h1>
-                <p className="text-sm text-[#6E655F] leading-relaxed">
-                  {tenantAccess.message}
-                </p>
-              </div>
-              <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3.5 text-xs text-[#6E655F] flex flex-col gap-1">
-                <span>
-                  Usuario conectado: <strong className="text-[#171412]">{user?.email}</strong>
-                </span>
-                {tenantEntitlement && (
-                  <span>
-                    Comercio:{" "}
-                    <strong className="text-[#171412]">{tenantEntitlement.storeName}</strong> · Plan{" "}
-                    <strong className="uppercase">{tenantEntitlement.planId}</strong>
-                  </span>
-                )}
-              </div>
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={handleSignOut}
-                  className="min-h-[44px] px-4 rounded-xl bg-[#171412] text-white text-xs font-semibold hover:bg-[#3A3531] inline-flex items-center gap-2"
-                >
-                  <LogOut className="w-4 h-4" />
-                  <span>Cerrar sesión</span>
-                </button>
-              </div>
-            </div>
           )
         ) : (
           <>
+            {user && !user.emailVerified && (
+              <div className="mb-4 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400E]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-[#D97706]" />
+                  <span>
+                    Tu correo aún no está verificado. Verificalo para proponer artículos a la Base Global y operar con seguridad.
+                    {verificationNotice && (
+                      <strong className="ml-1.5 text-[#065F46]">{verificationNotice}</strong>
+                    )}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={verificationSending}
+                  onClick={() => {
+                    setVerificationSending(true);
+                    setVerificationNotice(null);
+                    void resendCurrentUserVerification()
+                      .then(() => {
+                        setVerificationNotice("Correo de verificación reenviado.");
+                      })
+                      .catch(() => {
+                        setVerificationNotice("No se pudo reenviar en este momento.");
+                      })
+                      .finally(() => setVerificationSending(false));
+                  }}
+                  className="min-h-[32px] px-3 rounded-lg bg-[#92400E] hover:bg-[#78350F] text-white text-[11px] font-semibold shrink-0 disabled:opacity-50"
+                >
+                  {verificationSending ? "Enviando..." : "Reenviar correo de verificación"}
+                </button>
+              </div>
+            )}
+
             {/* Authenticated Cloud Sync Strip & Save Confirmation (Mobile / Tablet) */}
             <div className="mb-4 flex lg:hidden flex-wrap items-center justify-between gap-2 text-xs text-[#6E655F]">
               <div className="flex items-center gap-2 min-w-0">
@@ -6660,7 +8314,10 @@ function AuthenticatedCavaScanApp() {
                 canViewCost={canViewCost}
                 wines={wines}
                 posSales={posSales}
+                arcaInvoices={arcaInvoices}
+                ledgerMode={effectiveLedgerMode}
                 activeShift={activeCashShift}
+                activeArcaShift={activeArcaCashShift}
                 purchases={purchases}
                 webOrders={webOrders}
                 promotions={promotions}
@@ -6692,7 +8349,25 @@ function AuthenticatedCavaScanApp() {
                 onOpenExport={() => openExportModal(null)}
                 onTriggerSystemPrint={handleTriggerSystemPrint}
                 disablePhotoPurchaseImport={isPhotoPurchaseImportDisabled}
+                lowStockThreshold={lowStockThreshold}
               />
+            )}
+
+            {/* 1b. STOCKS (CONTROL DE STOCK) */}
+            {activeTab === "stocks" && (
+              canUseInventory ? (
+                <StocksView
+                  wines={wines}
+                  lowStockThreshold={lowStockThreshold}
+                  onChangeLowStockThreshold={handleChangeLowStockThreshold}
+                  onApplyStockUpdates={handleApplyStockUpdates}
+                  onOpenWineDetail={
+                    isEmployee ? undefined : (wine) => setSelectedWineState({ wine })
+                  }
+                />
+              ) : (
+                renderBlockedModuleMessage("Control de Stock")
+              )
             )}
 
             {/* 1. ARTICULOS */}
@@ -6738,11 +8413,15 @@ function AuthenticatedCavaScanApp() {
                     {!isPdfArticleImportDisabled && (
                       <button
                         type="button"
-                        onClick={openListImportModal}
-                        className="min-h-[36px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 text-[#564243] hover:bg-[#FAF8F5]"
+                        onClick={() => handleOpenArticlesSection("import_file")}
+                        className={`min-h-[36px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                          articlesSubTab === "import_file"
+                            ? "bg-[#7A1C2E] text-white"
+                            : "text-[#564243] hover:bg-[#FAF8F5]"
+                        }`}
                       >
-                        <FileUp className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                        <span>Cargar PDF o imagen</span>
+                        <FileUp className="w-3.5 h-3.5" />
+                        <span>Importar de otra App</span>
                       </button>
                     )}
                     <button
@@ -6821,14 +8500,110 @@ function AuthenticatedCavaScanApp() {
                     onSelectWine={(wine) => setSelectedWineState({ wine })}
                     onGoToInventory={handleOpenInventoryTab}
                     onOpenListImport={isPdfArticleImportDisabled ? undefined : openListImportModal}
+                    aiQuota={aiQuotaInfo}
                   />
+                )}
+
+                {!isEmployee && articlesSubTab === "import_file" && !isPdfArticleImportDisabled && (
+                  <Suspense
+                    fallback={
+                      <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 text-center text-xs text-[#6E655F]">
+                        Cargando importador masivo...
+                      </div>
+                    }
+                  >
+                    <ImportFromOtherAppView
+                      phase={listImport.phase}
+                      fileName={listImport.fileName}
+                      pendingPdfConfig={listImport.pendingPdfConfig}
+                      lastPdfSession={listImport.lastPdfSession}
+                      extractProgress={listImport.extractProgress}
+                      bulkProgress={listImport.bulkProgress}
+                      diagnostics={listImport.diagnostics}
+                      errorMessage={listImport.errorMessage}
+                      partialWarning={listImport.partialWarning}
+                      canRetry={listImport.canRetry}
+                      items={listImport.items}
+                      stats={listImport.stats}
+                      importWithPrices={listImport.importWithPrices}
+                      onChangeImportWithPrices={listImport.setImportWithPrices}
+                      priceImportMode={listImport.priceImportMode}
+                      onChangePriceImportMode={listImport.setPriceImportMode}
+                      retailMarginPct={listImport.retailMarginPct}
+                      onChangeRetailMarginPct={listImport.setRetailMarginPct}
+                      searchMissingImages={listImport.searchMissingImages}
+                      onChangeSearchMissingImages={listImport.setSearchMissingImages}
+                      enrichMissingPrices={listImport.enrichMissingPrices}
+                      onChangeEnrichMissingPrices={listImport.setEnrichMissingPrices}
+                      useLocalGlobalMatch={listImport.useLocalGlobalMatch}
+                      onChangeUseLocalGlobalMatch={listImport.setUseLocalGlobalMatch}
+                      replaceExistingImages={listImport.replaceExistingImages}
+                      onChangeReplaceExistingImages={listImport.setReplaceExistingImages}
+                      duplicateMode={listImport.duplicateMode}
+                      onChangeDuplicateMode={listImport.setDuplicateMode}
+                      onStartFile={(file, opts) => {
+                        if (
+                          tenantUid &&
+                          !isEmployee &&
+                          tenantAccess.allowed &&
+                          winesRef.current.length > 0 &&
+                          (typeof navigator === "undefined" || navigator.onLine)
+                        ) {
+                          void createCloudBackupSnapshot(
+                            tenantUid,
+                            winesRef.current,
+                            customListsRef.current,
+                            "auto"
+                          ).catch(() => undefined);
+                        }
+                        void listImport.processFile(file, opts);
+                      }}
+                      onUpdateExtractedItem={listImport.updateExtractedItem}
+                      onToggleSelect={listImport.toggleItemSelected}
+                      onSelectNonDuplicates={listImport.selectAllNonDuplicates}
+                      onSelectDuplicatesForUpdate={listImport.selectDuplicatesForUpdate}
+                      onSelectAll={listImport.selectAllItems}
+                      onDeselectAll={listImport.deselectAllItems}
+                      onConfirmSelected={() => {
+                        void listImport.confirmImportSelected();
+                      }}
+                      onCancelImport={listImport.cancelImport}
+                      onReset={listImport.resetImport}
+                      onRetry={() => {
+                        void listImport.retryLastImport();
+                      }}
+                      onConfirmPdfRange={(startPage, endPage, useTextFast) => {
+                        void listImport.confirmPdfRangeExtraction(startPage, endPage, useTextFast);
+                      }}
+                      onProcessNextPdfBatch={() => {
+                        void listImport.processNextPdfBatch();
+                      }}
+                      onDownloadTemplate={downloadMultiCategoryImportTemplate}
+                      onExportSkippedCsv={exportSkippedImportRowsCsv}
+                      onGoToInventory={handleOpenInventoryTab}
+                      aiFallbackRunning={listImport.aiFallbackRunning}
+                      onRunAiFallback={() => {
+                        void listImport.runAiFallbackForUnresolved();
+                      }}
+                      pausedCheckpoint={listImport.pausedCheckpoint}
+                      onResumePausedImport={() => {
+                        void listImport.resumePausedImport();
+                      }}
+                      onDismissPausedCheckpoint={listImport.dismissPausedCheckpoint}
+                      aiQuota={aiQuotaInfo}
+                      maxNewProductsAllowed={
+                        isSuperAdmin || !tenantEntitlement
+                          ? undefined
+                          : Math.max(0, tenantEntitlement.limite_productos - wines.length)
+                      }
+                    />
+                  </Suspense>
                 )}
 
                 {!isEmployee && articlesSubTab === "global_catalog" && !isGlobalCatalogDisabled && (
                   <GlobalCatalogView
                     wines={wines}
                     userUid={userUid}
-                    isSuperAdmin={isSuperAdmin}
                     onImportWines={handleImportFromGlobalCatalog}
                     onGoToPendingPricing={(ids) => {
                       setPendingPricingFocusIds(ids);
@@ -7028,6 +8803,7 @@ function AuthenticatedCavaScanApp() {
                   onQuickCreateFromGlobalCatalog={
                     isEmployee ? undefined : handleQuickCreateFromGlobalCatalog
                   }
+                  aiQuota={aiQuotaInfo}
                 />
               ) : (
                 renderBlockedModuleMessage("Módulo de Órdenes de Compra")
@@ -7040,12 +8816,16 @@ function AuthenticatedCavaScanApp() {
                 <SalesView
                   wines={wines}
                   sales={posSales}
+                  arcaInvoices={arcaInvoices}
+                  arcaConfig={arcaConfig}
+                  ledgerMode={effectiveLedgerMode}
                   ticketTemplate={posConfig}
                   onUpdateSale={handleUpdatePosSale}
                   onDeleteSale={handleDeletePosSale}
                   onVoidSale={handleVoidPosSale}
                   onTriggerSystemPrint={handleTriggerSystemPrint}
                   onGoToPos={() => setActiveTab("pos")}
+                  onGoToArca={() => setActiveTab("arca")}
                   tenantUid={tenantUid || userUid || "local"}
                   operatorName={
                     tenantSession?.employeeRecord?.displayName ||
@@ -7055,11 +8835,17 @@ function AuthenticatedCavaScanApp() {
                   }
                   activeCashShift={activeCashShift}
                   cashShiftsHistory={closedCashShifts}
+                  activeArcaCashShift={activeArcaCashShift}
+                  arcaCashShiftsHistory={closedArcaCashShifts}
                   canDeleteShiftHistory={!isEmployee}
                   onOpenCashShift={handleOpenCashShift}
                   onRecordCashMovement={handleRecordCashMovement}
                   onCloseCashShift={handleCloseCashShift}
                   onDeleteCashShift={handleDeleteCashShift}
+                  onOpenArcaCashShift={handleOpenArcaCashShift}
+                  onRecordArcaCashMovement={handleRecordArcaCashMovement}
+                  onCloseArcaCashShift={handleCloseArcaCashShift}
+                  onDeleteArcaCashShift={handleDeleteArcaCashShift}
                 />
               ) : (
                 <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 text-center flex flex-col items-center gap-3">
@@ -7080,12 +8866,22 @@ function AuthenticatedCavaScanApp() {
                 <PosView
                   wines={wines}
                   sales={posSales}
+                  arcaInvoices={arcaInvoices}
+                  arcaConfig={arcaConfig}
+                  arcaContingencyCount={arcaContingencyCount}
+                  canUseArca={canUseArca}
+                  canIssueArca={canIssueArca}
+                  ledgerMode={effectiveLedgerMode}
+                  isMobileViewport={isMobileViewport}
                   customers={customers}
                   promotions={promotions}
                   ticketTemplate={posConfig}
                   savingTemplate={savingPosConfig}
                   onSaveTicketTemplate={handleSavePosConfig}
                   onCompleteSale={handleCompletePosSale}
+                  onArcaInvoiceAuthorized={handleArcaInvoiceAuthorized}
+                  onQueueArcaContingency={handleQueueArcaContingency}
+                  onGoToArcaConfig={() => setActiveTab("arca")}
                   onTriggerSystemPrint={handleTriggerSystemPrint}
                   onOpenWineDetail={
                     isEmployee ? undefined : (wine) => setSelectedWineState({ wine })
@@ -7110,11 +8906,17 @@ function AuthenticatedCavaScanApp() {
                   }
                   activeCashShift={activeCashShift}
                   cashShiftsHistory={closedCashShifts}
+                  activeArcaCashShift={activeArcaCashShift}
+                  arcaCashShiftsHistory={closedArcaCashShifts}
                   canDeleteShiftHistory={!isEmployee}
                   onOpenCashShift={handleOpenCashShift}
                   onRecordCashMovement={handleRecordCashMovement}
                   onCloseCashShift={handleCloseCashShift}
                   onDeleteCashShift={handleDeleteCashShift}
+                  onOpenArcaCashShift={handleOpenArcaCashShift}
+                  onRecordArcaCashMovement={handleRecordArcaCashMovement}
+                  onCloseArcaCashShift={handleCloseArcaCashShift}
+                  onDeleteArcaCashShift={handleDeleteArcaCashShift}
                   disableGlobalCatalog={isGlobalCatalogDisabled}
                   onQuickCreateFromGlobalCatalog={
                     isEmployee ? undefined : handleQuickCreateFromGlobalCatalog
@@ -7176,6 +8978,42 @@ function AuthenticatedCavaScanApp() {
                 />
               ) : (
                 renderBlockedModuleMessage("Módulo de Promociones y Combos")
+              )
+            )}
+
+            {/* 6c. ARCA / AFIP FISCAL INVOICING */}
+            {activeTab === "arca" && (
+              canUseArca && canViewArca ? (
+                <ArcaFiscalView
+                  uid={tenantUid || userUid || ""}
+                  userEmail={user?.email || ""}
+                  actorRole={isSuperAdmin ? "superadmin" : isEmployee ? "employee" : "owner"}
+                  actorName={
+                    tenantSession?.employeeRecord?.displayName ||
+                    user?.displayName ||
+                    "Usuario"
+                  }
+                  wines={wines}
+                  arcaInvoices={arcaInvoices}
+                  arcaContingencyList={arcaContingencyList}
+                  ticketTemplate={posConfig}
+                  activeArcaCashShift={activeArcaCashShift}
+                  arcaCashShiftsHistory={closedArcaCashShifts}
+                  canConfigure={canConfigureArca && !isEmployee}
+                  canCreditNote={canCreditNoteArca}
+                  canCashShift={canCashShiftArca}
+                  canDeleteShiftHistory={!isEmployee}
+                  onRetryContingency={handleRetryArcaContingency}
+                  onFlushAllContingency={handleFlushAllArcaContingency}
+                  onDiscardContingency={handleDiscardArcaContingency}
+                  onCreditNoteCommitted={handleArcaCreditNoteCommitted}
+                  onOpenArcaCashShift={handleOpenArcaCashShift}
+                  onRecordArcaCashMovement={handleRecordArcaCashMovement}
+                  onCloseArcaCashShift={handleCloseArcaCashShift}
+                  onDeleteArcaCashShift={handleDeleteArcaCashShift}
+                />
+              ) : (
+                renderBlockedModuleMessage("Facturación Electrónica AFIP / ARCA")
               )
             )}
 
@@ -7302,7 +9140,10 @@ function AuthenticatedCavaScanApp() {
 
             {/* 12. SUPER-ADMIN CONSOLE */}
             {isSuperAdmin && activeTab === "superadmin" && user && (
-              <SuperAdminView currentUserEmail={user.email || ""} />
+              <SuperAdminView
+                currentUserEmail={user.email || ""}
+                isSuperAdminClaim={isSuperAdmin}
+              />
             )}
             </Suspense>
           </>
@@ -7317,7 +9158,11 @@ function AuthenticatedCavaScanApp() {
           className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#E6DFD5] pb-safe"
         >
           {isEmployee ? (
-            <div className="grid grid-cols-4 items-center h-15">
+            <div
+              className={`grid items-center h-15 ${
+                canUseArca && canViewArca ? "grid-cols-6" : "grid-cols-5"
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => setActiveTab("pos")}
@@ -7330,6 +9175,26 @@ function AuthenticatedCavaScanApp() {
                   Caja POS
                 </span>
               </button>
+
+              {canUseArca && canViewArca && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("arca")}
+                  className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                    activeTab === "arca" ? "text-[#7A1C2E]" : "text-[#6E655F]"
+                  }`}
+                >
+                  <ShieldCheck className="w-5 h-5" />
+                  {arcaContingencyCount > 0 && (
+                    <span className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-white font-mono text-[9px] font-bold flex items-center justify-center tabular-nums">
+                      {arcaContingencyCount}
+                    </span>
+                  )}
+                  <span className="text-[10px] font-semibold whitespace-nowrap">
+                    AFIP
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -7376,7 +9241,25 @@ function AuthenticatedCavaScanApp() {
               >
                 <ListChecks className="w-5 h-5" />
                 <span className="text-[10px] font-medium whitespace-nowrap">
-                  Inventario
+                  Inv.
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab("stocks")}
+                className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                  activeTab === "stocks" ? "text-[#7A1C2E]" : "text-[#6E655F]"
+                }`}
+              >
+                <Boxes className="w-5 h-5" />
+                {stockAlertCount > 0 && (
+                  <span className="absolute top-1.5 right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-white font-mono text-[9px] font-bold flex items-center justify-center tabular-nums">
+                    {stockAlertCount}
+                  </span>
+                )}
+                <span className="text-[10px] font-medium whitespace-nowrap">
+                  Stocks
                 </span>
               </button>
             </div>
@@ -7438,6 +9321,8 @@ function AuthenticatedCavaScanApp() {
                 type="button"
                 onClick={() => setShowMobileModulesDrawer(true)}
                 className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                  activeTab === "arca" ||
+                  activeTab === "stocks" ||
                   activeTab === "purchases" ||
                   activeTab === "suppliers" ||
                   activeTab === "customers" ||
@@ -7454,9 +9339,15 @@ function AuthenticatedCavaScanApp() {
                 }`}
               >
                 <LayoutGrid className="w-5 h-5" />
-                {pendingWebOrdersCount > 0 && (
-                  <span className="absolute top-1.5 right-3.5 min-w-[16px] h-4 px-1 rounded-full bg-[#DC2626] text-white font-mono text-[9px] font-bold flex items-center justify-center tabular-nums">
-                    {pendingWebOrdersCount}
+                {(pendingWebOrdersCount > 0 || arcaContingencyCount > 0) && (
+                  <span
+                    className={`absolute top-1.5 right-3.5 min-w-[16px] h-4 px-1 rounded-full text-white font-mono text-[9px] font-bold flex items-center justify-center tabular-nums ${
+                      arcaContingencyCount > 0 && pendingWebOrdersCount === 0
+                        ? "bg-amber-500"
+                        : "bg-[#DC2626]"
+                    }`}
+                  >
+                    {pendingWebOrdersCount + arcaContingencyCount}
                   </span>
                 )}
                 <span className="text-[10px] font-medium whitespace-nowrap">
@@ -7490,6 +9381,28 @@ function AuthenticatedCavaScanApp() {
             </div>
 
             <div className="grid grid-cols-2 gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("arca");
+                  setShowMobileModulesDrawer(false);
+                }}
+                className="col-span-2 p-3 rounded-xl border border-emerald-300 bg-emerald-50 text-left font-semibold flex items-center justify-between text-emerald-950"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <span>Facturación AFIP / ARCA (Datos y CAE)</span>
+                </span>
+                {arcaContingencyCount > 0 ? (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500 text-white font-mono text-[10px] font-bold tabular-nums">
+                    {arcaContingencyCount} pend.
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-200/80 text-emerald-900">
+                    Fiscal
+                  </span>
+                )}
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -7585,6 +9498,24 @@ function AuthenticatedCavaScanApp() {
                 className="p-3 rounded-xl border border-[#E6DFD5] bg-white text-left font-semibold"
               >
                 Artículos · Inventario
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("stocks");
+                  setShowMobileModulesDrawer(false);
+                }}
+                className="col-span-2 p-3 rounded-xl border border-[#7A1C2E]/30 bg-[#7A1C2E]/[0.06] text-left font-semibold flex items-center justify-between text-[#171412]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Boxes className="w-4 h-4 text-[#7A1C2E]" />
+                  <span>Stocks (Control de Stock)</span>
+                </span>
+                {stockAlertCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500 text-white font-mono text-[11px] font-bold tabular-nums">
+                    {stockAlertCount} alerta(s)
+                  </span>
+                )}
               </button>
               {!isEmployee && !isGlobalCatalogDisabled && (
                 <button
@@ -7776,8 +9707,10 @@ function AuthenticatedCavaScanApp() {
       {showAppShell && !isEmployee && showAdminSettings && user && (
         <AdminSettingsModal
           publishedCatalog={publishedCatalog}
+          arcaConfig={arcaConfig}
           globalCatalogEnabled={!tenantEntitlement?.disableGlobalCatalog}
           globalCatalogLockedBySuperAdmin={Boolean(globalConfig.disableGlobalCatalogGlobal)}
+          compartirEnGlobal={tenantEntitlement?.compartirEnGlobal !== false}
           localProductCount={wines.length}
           pendingSyncCount={syncQueueState?.pendingCount ?? 0}
           onSaveSettings={handleSaveAdminSettings}
@@ -7785,7 +9718,26 @@ function AuthenticatedCavaScanApp() {
             setPublishCatalogInitialListId(activeListId);
             setShowPublishCatalog(true);
           }}
+          onOpenArcaSettings={() => {
+            setShowAdminSettings(false);
+            setActiveTab("arca");
+          }}
+          onOpenMigrationModal={() => {
+            setShowAdminSettings(false);
+            setShowTenantMigration(true);
+          }}
           onClose={() => setShowAdminSettings(false)}
+        />
+      )}
+
+      {/* Tenant Dry-Run & Idempotent Migration Modal (Owner only) */}
+      {showAppShell && !isEmployee && showTenantMigration && tenantUid && user && (
+        <TenantMigrationModal
+          tenantUid={tenantUid}
+          ownerEmail={user.email || ""}
+          displayName={user.displayName || publishedCatalog?.storeName || "Comercio"}
+          tenant={tenantEntitlement}
+          onClose={() => setShowTenantMigration(false)}
         />
       )}
 
@@ -7797,6 +9749,8 @@ function AuthenticatedCavaScanApp() {
           pendingPdfConfig={listImport.pendingPdfConfig}
           lastPdfSession={listImport.lastPdfSession}
           extractProgress={listImport.extractProgress}
+          bulkProgress={listImport.bulkProgress}
+          diagnostics={listImport.diagnostics}
           errorMessage={listImport.errorMessage}
           partialWarning={listImport.partialWarning}
           canRetry={listImport.canRetry}
@@ -7812,6 +9766,8 @@ function AuthenticatedCavaScanApp() {
           onChangeSearchMissingImages={listImport.setSearchMissingImages}
           enrichMissingPrices={listImport.enrichMissingPrices}
           onChangeEnrichMissingPrices={listImport.setEnrichMissingPrices}
+          useLocalGlobalMatch={listImport.useLocalGlobalMatch}
+          onChangeUseLocalGlobalMatch={listImport.setUseLocalGlobalMatch}
           replaceExistingImages={listImport.replaceExistingImages}
           onChangeReplaceExistingImages={listImport.setReplaceExistingImages}
           duplicateMode={listImport.duplicateMode}
@@ -7839,7 +9795,10 @@ function AuthenticatedCavaScanApp() {
           onProcessNextPdfBatch={() => {
             void listImport.processNextPdfBatch();
           }}
+          onDownloadTemplate={downloadMultiCategoryImportTemplate}
+          onExportSkippedCsv={exportSkippedImportRowsCsv}
           onToggleSelect={listImport.toggleItemSelected}
+          onUpdateExtractedItem={listImport.updateExtractedItem}
           onSelectNonDuplicates={listImport.selectAllNonDuplicates}
           onSelectDuplicatesForUpdate={listImport.selectDuplicatesForUpdate}
           onSelectAll={listImport.selectAllItems}
@@ -7865,6 +9824,21 @@ function AuthenticatedCavaScanApp() {
             setArticlesSubTab("inventory");
             setExpandedSidebarGroup("articles");
           }}
+          aiFallbackRunning={listImport.aiFallbackRunning}
+          onRunAiFallback={() => {
+            void listImport.runAiFallbackForUnresolved();
+          }}
+          pausedCheckpoint={listImport.pausedCheckpoint}
+          onResumePausedImport={() => {
+            void listImport.resumePausedImport();
+          }}
+          onDismissPausedCheckpoint={listImport.dismissPausedCheckpoint}
+          aiQuota={aiQuotaInfo}
+          maxNewProductsAllowed={
+            isSuperAdmin || !tenantEntitlement
+              ? undefined
+              : Math.max(0, tenantEntitlement.limite_productos - wines.length)
+          }
         />
       )}
 

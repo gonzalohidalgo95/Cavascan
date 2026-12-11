@@ -47,19 +47,40 @@ type ModalTab = "backups" | "audit";
 type AuditFilterGroup = "all" | "catalog" | "sales" | "security";
 
 const ACTION_LABELS: Record<AuditActionType, string> = {
+  wine_create: "Producto creado",
   wine_update: "Producto editado",
   wine_batch_price_update: "Precios en lote",
+  wine_batch_stock_update: "Stock en lote",
   wine_delete: "Producto eliminado",
   wine_clear_all: "Vaciado de inventario",
+  pos_sale_create: "Venta POS creada",
+  pos_sale_update: "Venta POS editada",
   pos_sale_void: "Ticket POS anulado",
   pos_sale_delete: "Ticket POS eliminado",
+  purchase_create: "Compra registrada",
+  purchase_update: "Compra editada",
+  purchase_delete: "Compra eliminada",
+  supplier_payment_create: "Pago a proveedor",
+  supplier_payment_check_update: "Pago cheque actualizado",
+  supplier_payment_delete: "Pago eliminado",
+  customer_create: "Cliente registrado",
+  customer_update: "Cliente editado",
+  customer_delete: "Cliente eliminado",
   web_order_confirm: "Pedido Web confirmado",
   web_order_cancel: "Pedido Web cancelado",
   employee_add: "Empleado agregado",
   employee_toggle: "Estado de empleado",
   employee_remove: "Empleado quitado",
+  device_register: "Dispositivo registrado",
+  device_rename: "Dispositivo renombrado",
+  device_revoke: "Dispositivo revocado",
+  device_restore: "Dispositivo restaurado",
   backup_restore: "Respaldo restaurado",
   import_commit: "Importación masiva",
+  arca_config_update: "Configuración ARCA",
+  arca_invoice_emit: "Factura ARCA emitida",
+  arca_credit_note_emit: "Nota de crédito ARCA",
+  audit_governance_update: "Gobernanza de auditoría",
 };
 
 const ROLE_LABELS: Record<AuditLogEntry["actorRole"], string> = {
@@ -72,26 +93,47 @@ function matchesAuditGroup(action: AuditActionType, group: AuditFilterGroup): bo
   if (group === "all") return true;
   if (group === "catalog") {
     return (
+      action === "wine_create" ||
       action === "wine_update" ||
       action === "wine_batch_price_update" ||
+      action === "wine_batch_stock_update" ||
       action === "wine_delete" ||
       action === "wine_clear_all" ||
-      action === "import_commit"
+      action === "import_commit" ||
+      action === "customer_create" ||
+      action === "customer_update" ||
+      action === "customer_delete"
     );
   }
   if (group === "sales") {
     return (
+      action === "pos_sale_create" ||
+      action === "pos_sale_update" ||
       action === "pos_sale_void" ||
       action === "pos_sale_delete" ||
+      action === "purchase_create" ||
+      action === "purchase_update" ||
+      action === "purchase_delete" ||
+      action === "supplier_payment_create" ||
+      action === "supplier_payment_check_update" ||
+      action === "supplier_payment_delete" ||
       action === "web_order_confirm" ||
-      action === "web_order_cancel"
+      action === "web_order_cancel" ||
+      action === "arca_invoice_emit" ||
+      action === "arca_credit_note_emit"
     );
   }
   return (
     action === "employee_add" ||
     action === "employee_toggle" ||
     action === "employee_remove" ||
-    action === "backup_restore"
+    action === "backup_restore" ||
+    action === "arca_config_update" ||
+    action === "device_register" ||
+    action === "device_rename" ||
+    action === "device_revoke" ||
+    action === "device_restore" ||
+    action === "audit_governance_update"
   );
 }
 

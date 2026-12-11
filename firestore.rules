@@ -17,7 +17,8 @@ service cloud.firestore {
     }
 
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
     }
 
     function isEmailVerified() {
@@ -37,8 +38,8 @@ service cloud.firestore {
     }
 
     function isSuperAdmin() {
-      return hasVerifiedEmailString()
-        && callerEmailLower() == 'gonzalohidalgo1995@gmail.com';
+      return isEmailVerified()
+        && request.auth.token.get('role', '') == 'superadmin';
     }
 
     function isValidId(id) {
@@ -61,7 +62,7 @@ service cloud.firestore {
     }
 
     function canAccessTenant(ownerId) {
-      return isEmailVerified()
+      return isSignedIn()
         && isValidId(ownerId)
         && (ownerId == request.auth.uid || isEmployeeOfTenant(ownerId));
     }
@@ -70,7 +71,20 @@ service cloud.firestore {
       return isSuperAdmin()
         || (
           exists(/databases/$(database)/documents/saasTenants/$(ownerId))
-          && get(/databases/$(database)/documents/saasTenants/$(ownerId)).data.status == 'active'
+          && get(/databases/$(database)/documents/saasTenants/$(ownerId)).data.status in ['active', 'pending']
+        );
+    }
+
+    function isCallerOperationalSaasUser() {
+      return isSuperAdmin()
+        || (
+          exists(/databases/$(database)/documents/saasTenants/$(request.auth.uid))
+          && get(/databases/$(database)/documents/saasTenants/$(request.auth.uid)).data.status == 'active'
+        )
+        || (
+          hasVerifiedEmailString()
+          && exists(/databases/$(database)/documents/employeeDirectory/$(callerEmailLower()))
+          && get(/databases/$(database)/documents/employeeDirectory/$(callerEmailLower())).data.active == true
         );
     }
 
@@ -85,7 +99,7 @@ service cloud.firestore {
     function isValidSaasModules(m) {
       return m is map
         && m.keys().hasAll(['posSales', 'publicCatalog', 'webOrders', 'advancedReports', 'inventory', 'suppliers', 'customers', 'purchases', 'employees'])
-        && m.keys().hasOnly(['posSales', 'publicCatalog', 'webOrders', 'advancedReports', 'inventory', 'suppliers', 'customers', 'purchases', 'employees', 'quotes'])
+        && m.keys().hasOnly(['posSales', 'publicCatalog', 'webOrders', 'advancedReports', 'inventory', 'suppliers', 'customers', 'purchases', 'employees', 'quotes', 'arcaFiscal', 'auditTrail'])
         && m.posSales is bool
         && m.publicCatalog is bool
         && m.webOrders is bool
@@ -95,7 +109,53 @@ service cloud.firestore {
         && m.customers is bool
         && m.purchases is bool
         && m.employees is bool
-        && (!('quotes' in m) || m.quotes is bool);
+        && (!('quotes' in m) || m.quotes is bool)
+        && (!('arcaFiscal' in m) || m.arcaFiscal is bool)
+        && (!('auditTrail' in m) || m.auditTrail is bool);
+    }
+
+    function isValidGranularPermissionsMap(gp) {
+      return gp is map
+        && gp.keys().hasAll(['inventory', 'posSales', 'purchases', 'suppliers', 'customers', 'advancedReports'])
+        && gp.keys().hasOnly(['inventory', 'posSales', 'purchases', 'suppliers', 'customers', 'advancedReports', 'arcaFiscal'])
+        && gp.inventory is map
+        && gp.inventory.keys().hasAll(['view', 'create', 'edit', 'delete', 'viewCost'])
+        && gp.inventory.keys().hasOnly(['view', 'create', 'edit', 'delete', 'viewCost'])
+        && gp.inventory.view is bool && gp.inventory.create is bool && gp.inventory.edit is bool && gp.inventory.delete is bool && gp.inventory.viewCost is bool
+        && gp.posSales is map
+        && gp.posSales.keys().hasAll(['view', 'checkout', 'applyDiscount', 'voidSale', 'viewCost'])
+        && gp.posSales.keys().hasOnly(['view', 'checkout', 'applyDiscount', 'voidSale', 'viewCost'])
+        && gp.posSales.view is bool && gp.posSales.checkout is bool && gp.posSales.applyDiscount is bool && gp.posSales.voidSale is bool && gp.posSales.viewCost is bool
+        && gp.purchases is map
+        && gp.purchases.keys().hasAll(['view', 'register', 'edit', 'delete'])
+        && gp.purchases.keys().hasOnly(['view', 'register', 'edit', 'delete'])
+        && gp.purchases.view is bool && gp.purchases.register is bool && gp.purchases.edit is bool && gp.purchases.delete is bool
+        && gp.suppliers is map
+        && gp.suppliers.keys().hasAll(['view', 'create', 'edit', 'delete'])
+        && gp.suppliers.keys().hasOnly(['view', 'create', 'edit', 'delete'])
+        && gp.suppliers.view is bool && gp.suppliers.create is bool && gp.suppliers.edit is bool && gp.suppliers.delete is bool
+        && gp.customers is map
+        && gp.customers.keys().hasAll(['view', 'create', 'edit', 'delete'])
+        && gp.customers.keys().hasOnly(['view', 'create', 'edit', 'delete'])
+        && gp.customers.view is bool && gp.customers.create is bool && gp.customers.edit is bool && gp.customers.delete is bool
+        && gp.advancedReports is map
+        && gp.advancedReports.keys().hasAll(['view', 'exportReport'])
+        && gp.advancedReports.keys().hasOnly(['view', 'exportReport'])
+        && gp.advancedReports.view is bool && gp.advancedReports.exportReport is bool
+        && (
+          !('arcaFiscal' in gp)
+          || (
+            gp.arcaFiscal is map
+            && gp.arcaFiscal.keys().hasAll(['view', 'issue', 'creditNote', 'configure', 'cashShift', 'switchLedgerView'])
+            && gp.arcaFiscal.keys().hasOnly(['view', 'issue', 'creditNote', 'configure', 'cashShift', 'switchLedgerView'])
+            && gp.arcaFiscal.view is bool
+            && gp.arcaFiscal.issue is bool
+            && gp.arcaFiscal.creditNote is bool
+            && gp.arcaFiscal.configure is bool
+            && gp.arcaFiscal.cashShift is bool
+            && gp.arcaFiscal.switchLedgerView is bool
+          )
+        );
     }
 
     function isValidSaasTenant(data, ownerUid) {
@@ -106,8 +166,10 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerUid', 'ownerEmail', 'storeName', 'planId', 'status', 'expiresAt',
-          'modules', 'limite_productos', 'limite_ventas_mes', 'limite_empleados',
+          'modules', 'granularPermissions', 'limite_productos', 'limite_ventas_mes', 'limite_empleados',
+          'limite_escaneos_mes',
           'disablePdfArticleImport', 'disablePhotoPurchaseImport', 'disableGlobalCatalog',
+          'disableAuditPanel', 'lockAuditPanel',
           'notes', 'createdAt', 'updatedAt'
         ])
         && data.ownerUid == ownerUid
@@ -119,15 +181,229 @@ service cloud.firestore {
         && data.expiresAt is string && data.expiresAt.size() <= 32
         && (data.expiresAt == '' || data.expiresAt.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))
         && isValidSaasModules(data.modules)
+        && (!('granularPermissions' in data) || isValidGranularPermissionsMap(data.granularPermissions))
         && data.limite_productos is int && data.limite_productos >= 0 && data.limite_productos <= 100000
         && data.limite_ventas_mes is int && data.limite_ventas_mes >= 0 && data.limite_ventas_mes <= 1000000
         && data.limite_empleados is int && data.limite_empleados >= 0 && data.limite_empleados <= 500
+        && (!('limite_escaneos_mes' in data) || (data.limite_escaneos_mes is int && data.limite_escaneos_mes >= 0 && data.limite_escaneos_mes <= 100000))
         && (!('disablePdfArticleImport' in data) || data.disablePdfArticleImport is bool)
         && (!('disablePhotoPurchaseImport' in data) || data.disablePhotoPurchaseImport is bool)
         && (!('disableGlobalCatalog' in data) || data.disableGlobalCatalog is bool)
+        && (!('disableAuditPanel' in data) || data.disableAuditPanel is bool)
+        && (!('lockAuditPanel' in data) || data.lockAuditPanel is bool)
         && data.notes is string && data.notes.size() <= 1000
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    // ===== NEW MULTI-TENANT & SHARED GLOBAL CATALOG VALIDATORS =====
+
+    function isValidGlobalArticleId(id) {
+      return id is string
+        && (
+          id.matches('^[0-9]{8}$')
+          || id.matches('^[0-9]{13}$')
+          || id.matches('^k_[a-f0-9]{16}$')
+        );
+    }
+
+    function hasNoPrivateCatalogKeys(data) {
+      return !data.keys().hasAny([
+        'precio', 'costo', 'costoCaja', 'margenMinorista', 'margenMayorista',
+        'markupValue', 'wholesaleMarkupValue', 'precioMinorista', 'precioMayorista',
+        'precioEtiqueta', 'precioSugeridoBodega', 'precioReferencia',
+        'stock', 'cantidad', 'cosecha', 'sku', 'proveedorId', 'supplierIds',
+        'notas', 'imageDataUrl'
+      ]);
+    }
+
+    function isValidDescriptiveCatalogFields(data) {
+      return hasNoPrivateCatalogKeys(data)
+        && data.nombre is string && data.nombre.size() >= 1 && data.nombre.size() <= 200
+        && data.nombreNorm is string && data.nombreNorm.size() >= 1 && data.nombreNorm.size() <= 220
+        && data.marca is string && data.marca.size() <= 150
+        && isValidWineCategory(data.categoria)
+        && data.varietal is string && data.varietal.size() <= 120
+        && data.volumen is string && data.volumen.size() >= 1 && data.volumen.size() <= 40
+        && data.region is string && data.region.size() <= 150
+        && data.eanUnidad is string && (data.eanUnidad == '' || data.eanUnidad.matches('^([0-9]{8}|[0-9]{13})$'))
+        && data.eanCaja is string && (data.eanCaja == '' || data.eanCaja.matches('^[0-9]{8,14}$'))
+        && data.unidadesPorCaja is int && data.unidadesPorCaja >= 1 && data.unidadesPorCaja <= 10000
+        && data.imagenPath is string && data.imagenPath.size() <= 500
+        && data.huella is string && data.huella.size() >= 8 && data.huella.size() <= 64;
+    }
+
+    function isValidCatalogoGlobalDoc(data, articleId) {
+      return data.keys().hasAll([
+          'articleId', 'nombre', 'nombreNorm', 'marca', 'categoria', 'varietal',
+          'volumen', 'region', 'eanUnidad', 'eanCaja', 'unidadesPorCaja',
+          'imagenPath', 'estado', 'confirmaciones', 'huella', 'creadoEn', 'actualizadoEn'
+        ])
+        && data.keys().hasOnly([
+          'articleId', 'nombre', 'nombreNorm', 'marca', 'categoria', 'varietal',
+          'volumen', 'region', 'eanUnidad', 'eanCaja', 'unidadesPorCaja',
+          'imagenPath', 'estado', 'confirmaciones', 'huella', 'creadoEn', 'actualizadoEn'
+        ])
+        && data.articleId == articleId
+        && isValidGlobalArticleId(articleId)
+        && isValidDescriptiveCatalogFields(data)
+        && data.estado == 'aprobado'
+        && data.confirmaciones is int && data.confirmaciones >= 1 && data.confirmaciones <= 1000000
+        && data.creadoEn is timestamp
+        && data.actualizadoEn is timestamp;
+    }
+
+    function isValidPropuestaDoc(data, propuestaId) {
+      return data.keys().hasAll([
+          'id', 'articleId', 'uid', 'comercioId', 'estado',
+          'nombre', 'nombreNorm', 'marca', 'categoria', 'varietal',
+          'volumen', 'region', 'eanUnidad', 'eanCaja', 'unidadesPorCaja',
+          'imagenPath', 'huella', 'creadoEn'
+        ])
+        && data.keys().hasOnly([
+          'id', 'articleId', 'uid', 'comercioId', 'estado',
+          'nombre', 'nombreNorm', 'marca', 'categoria', 'varietal',
+          'volumen', 'region', 'eanUnidad', 'eanCaja', 'unidadesPorCaja',
+          'imagenPath', 'huella', 'creadoEn'
+        ])
+        && data.id == propuestaId
+        && isValidGlobalArticleId(data.articleId)
+        && isValidId(data.uid)
+        && isValidId(data.comercioId)
+        && data.estado in ['pendiente', 'aprobada', 'rechazada']
+        && isValidDescriptiveCatalogFields(data)
+        && data.creadoEn is timestamp;
+    }
+
+    function isComercioOwner(comercioId) {
+      return isSignedIn()
+        && isValidId(comercioId)
+        && request.auth.uid == comercioId;
+    }
+
+    function isComercioMember(comercioId) {
+      return isSignedIn()
+        && isValidId(comercioId)
+        && (
+          request.auth.uid == comercioId
+          || (
+            exists(/databases/$(database)/documents/comercios/$(comercioId)/miembros/$(request.auth.uid))
+            && get(/databases/$(database)/documents/comercios/$(comercioId)/miembros/$(request.auth.uid)).data.activo == true
+          )
+        );
+    }
+
+    function isComercioAdminOrOwner(comercioId) {
+      return isSignedIn()
+        && isValidId(comercioId)
+        && (
+          request.auth.uid == comercioId
+          || (
+            exists(/databases/$(database)/documents/comercios/$(comercioId)/miembros/$(request.auth.uid))
+            && get(/databases/$(database)/documents/comercios/$(comercioId)/miembros/$(request.auth.uid)).data.activo == true
+            && get(/databases/$(database)/documents/comercios/$(comercioId)/miembros/$(request.auth.uid)).data.rol in ['dueno', 'admin']
+          )
+        );
+    }
+
+    function isValidComercioConfig(data, comercioId) {
+      return data.keys().hasAll([
+          'comercioId', 'ownerUid', 'compartirEnGlobal', 'nombreComercio',
+          'planId', 'estado', 'maxArticulosImportacion', 'maxEscriturasDia',
+          'maxIaMes', 'creadoEn', 'actualizadoEn'
+        ])
+        && data.keys().hasOnly([
+          'comercioId', 'ownerUid', 'compartirEnGlobal', 'nombreComercio',
+          'planId', 'estado', 'maxArticulosImportacion', 'maxEscriturasDia',
+          'maxIaMes', 'escriturasHoyFecha', 'escriturasHoyCantidad',
+          'creadoEn', 'actualizadoEn'
+        ])
+        && data.comercioId == comercioId
+        && data.ownerUid == comercioId
+        && data.compartirEnGlobal is bool
+        && data.nombreComercio is string && data.nombreComercio.size() <= 120
+        && data.planId in ['trial', 'inicial', 'comercio', 'full']
+        && data.estado in ['pending', 'active', 'suspended']
+        && data.maxArticulosImportacion is int && data.maxArticulosImportacion >= 0 && data.maxArticulosImportacion <= 100000
+        && data.maxEscriturasDia is int && data.maxEscriturasDia >= 0 && data.maxEscriturasDia <= 100000
+        && data.maxIaMes is int && data.maxIaMes >= 0 && data.maxIaMes <= 100000
+        && (!('escriturasHoyFecha' in data) || (data.escriturasHoyFecha is string && data.escriturasHoyFecha.size() <= 16))
+        && (!('escriturasHoyCantidad' in data) || (data.escriturasHoyCantidad is int && data.escriturasHoyCantidad >= 0 && data.escriturasHoyCantidad <= 100000))
+        && data.creadoEn is timestamp
+        && data.actualizadoEn is timestamp;
+    }
+
+    function isValidComercioArticulo(data, articuloId) {
+      return data.keys().hasAll([
+          'id', 'globalId', 'nombre', 'marca', 'categoria', 'varietal',
+          'volumen', 'cosecha', 'region', 'sku', 'eanUnidad', 'eanCaja',
+          'unidadesPorCaja', 'costo', 'margenMinorista', 'margenMayorista',
+          'precioMinorista', 'precioMayorista', 'precioEtiqueta', 'precioSugeridoBodega',
+          'stock', 'proveedorId', 'notas', 'imagenPath', 'activo', 'creadoEn', 'actualizadoEn'
+        ])
+        && data.keys().hasOnly([
+          'id', 'globalId', 'nombre', 'marca', 'categoria', 'varietal',
+          'volumen', 'cosecha', 'region', 'sku', 'eanUnidad', 'eanCaja',
+          'unidadesPorCaja', 'costo', 'margenMinorista', 'margenMayorista',
+          'precioMinorista', 'precioMayorista', 'precioEtiqueta', 'precioSugeridoBodega',
+          'stock', 'proveedorId', 'notas', 'imagenPath', 'activo', 'huella',
+          'creadoEn', 'actualizadoEn'
+        ])
+        && data.id == articuloId
+        && data.globalId is string && data.globalId.size() <= 128
+        && data.nombre is string && data.nombre.size() >= 1 && data.nombre.size() <= 200
+        && data.marca is string && data.marca.size() <= 150
+        && isValidWineCategory(data.categoria)
+        && data.varietal is string && data.varietal.size() <= 120
+        && data.volumen is string && data.volumen.size() >= 1 && data.volumen.size() <= 40
+        && data.cosecha is string && data.cosecha.size() <= 32
+        && data.region is string && data.region.size() <= 150
+        && data.sku is string && data.sku.size() <= 64
+        && data.eanUnidad is string && (data.eanUnidad == '' || data.eanUnidad.matches('^([0-9]{8}|[0-9]{13})$'))
+        && data.eanCaja is string && (data.eanCaja == '' || data.eanCaja.matches('^[0-9]{8,14}$'))
+        && data.unidadesPorCaja is int && data.unidadesPorCaja >= 1 && data.unidadesPorCaja <= 10000
+        && (data.costo == null || (data.costo is number && data.costo >= 0 && data.costo <= 1000000000))
+        && (data.margenMinorista == null || (data.margenMinorista is number && data.margenMinorista >= 0 && data.margenMinorista <= 1000000))
+        && (data.margenMayorista == null || (data.margenMayorista is number && data.margenMayorista >= 0 && data.margenMayorista <= 1000000))
+        && (data.precioMinorista == null || (data.precioMinorista is number && data.precioMinorista >= 0 && data.precioMinorista <= 1000000000))
+        && (data.precioMayorista == null || (data.precioMayorista is number && data.precioMayorista >= 0 && data.precioMayorista <= 1000000000))
+        && (data.precioEtiqueta == null || (data.precioEtiqueta is number && data.precioEtiqueta >= 0 && data.precioEtiqueta <= 1000000000))
+        && (data.precioSugeridoBodega == null || (data.precioSugeridoBodega is number && data.precioSugeridoBodega >= 0 && data.precioSugeridoBodega <= 1000000000))
+        && data.stock is int && data.stock >= -100000 && data.stock <= 100000
+        && data.proveedorId is string && data.proveedorId.size() <= 128
+        && data.notas is string && data.notas.size() <= 1000
+        && data.imagenPath is string && data.imagenPath.size() <= 500
+        && data.activo is bool
+        && (!('huella' in data) || (data.huella is string && data.huella.size() <= 64))
+        && data.creadoEn is timestamp
+        && data.actualizadoEn is timestamp;
+    }
+
+    function isValidComercioImportacion(data, importId) {
+      return data.keys().hasAll([
+          'id', 'archivo', 'estado', 'total', 'procesados', 'creados',
+          'modificados', 'sinCambios', 'descartados', 'errores', 'ultimoLote',
+          'creadoEn', 'actualizadoEn'
+        ])
+        && data.keys().hasOnly([
+          'id', 'archivo', 'estado', 'total', 'procesados', 'creados',
+          'modificados', 'sinCambios', 'descartados', 'errores', 'ultimoLote',
+          'mensajeError', 'creadoEn', 'actualizadoEn'
+        ])
+        && data.id == importId
+        && data.archivo is string && data.archivo.size() <= 200
+        && data.estado in ['en_progreso', 'pausada_cuota', 'completada', 'error']
+        && data.total is int && data.total >= 0 && data.total <= 100000
+        && data.procesados is int && data.procesados >= 0 && data.procesados <= 100000
+        && data.creados is int && data.creados >= 0 && data.creados <= 100000
+        && data.modificados is int && data.modificados >= 0 && data.modificados <= 100000
+        && data.sinCambios is int && data.sinCambios >= 0 && data.sinCambios <= 100000
+        && data.descartados is int && data.descartados >= 0 && data.descartados <= 100000
+        && data.errores is int && data.errores >= 0 && data.errores <= 100000
+        && data.ultimoLote is int && data.ultimoLote >= 0 && data.ultimoLote <= 10000
+        && (!('mensajeError' in data) || (data.mensajeError is string && data.mensajeError.size() <= 500))
+        && data.creadoEn is timestamp
+        && data.actualizadoEn is timestamp;
     }
 
     function isValidSaasGlobalConfig(data) {
@@ -136,11 +412,25 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'disablePdfArticleImportGlobal', 'disablePhotoPurchaseImportGlobal',
-          'disableGlobalCatalogGlobal', 'updatedAt'
+          'disableGlobalCatalogGlobal',
+          'disableAuditPanelGlobal', 'lockAuditPanelGlobal',
+          'bankTransferHolder', 'bankTransferCuit', 'bankTransferBank',
+          'bankTransferCbu', 'bankTransferAlias', 'bankTransferWhatsapp',
+          'bankTransferInstructions',
+          'updatedAt'
         ])
         && data.disablePdfArticleImportGlobal is bool
         && data.disablePhotoPurchaseImportGlobal is bool
         && (!('disableGlobalCatalogGlobal' in data) || data.disableGlobalCatalogGlobal is bool)
+        && (!('disableAuditPanelGlobal' in data) || data.disableAuditPanelGlobal is bool)
+        && (!('lockAuditPanelGlobal' in data) || data.lockAuditPanelGlobal is bool)
+        && (!('bankTransferHolder' in data) || (data.bankTransferHolder is string && data.bankTransferHolder.size() <= 120))
+        && (!('bankTransferCuit' in data) || (data.bankTransferCuit is string && data.bankTransferCuit.size() <= 32))
+        && (!('bankTransferBank' in data) || (data.bankTransferBank is string && data.bankTransferBank.size() <= 120))
+        && (!('bankTransferCbu' in data) || (data.bankTransferCbu is string && data.bankTransferCbu.size() <= 40))
+        && (!('bankTransferAlias' in data) || (data.bankTransferAlias is string && data.bankTransferAlias.size() <= 80))
+        && (!('bankTransferWhatsapp' in data) || (data.bankTransferWhatsapp is string && data.bankTransferWhatsapp.size() <= 40))
+        && (!('bankTransferInstructions' in data) || (data.bankTransferInstructions is string && data.bankTransferInstructions.size() <= 500))
         && data.updatedAt is timestamp;
     }
 
@@ -151,7 +441,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'email', 'displayName', 'cuenta_padre_id', 'ownerEmail',
-          'ownerStoreName', 'role', 'active', 'createdAt', 'updatedAt'
+          'ownerStoreName', 'role', 'active', 'granularPermissions', 'createdAt', 'updatedAt'
         ])
         && data.id == employeeEmail
         && data.email == employeeEmail
@@ -162,6 +452,7 @@ service cloud.firestore {
         && data.ownerStoreName is string && data.ownerStoreName.size() <= 120
         && data.role == 'employee'
         && data.active is bool
+        && (!('granularPermissions' in data) || isValidGranularPermissionsMap(data.granularPermissions))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -174,8 +465,9 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'planId', 'planName', 'monthlyPriceArs', 'storeName',
-          'contactEmail', 'whatsapp', 'paymentGateway', 'applicantUid',
-          'status', 'notes', 'createdAt', 'updatedAt'
+          'contactEmail', 'whatsapp', 'paymentGateway',
+          'transferReference', 'transferSenderName',
+          'applicantUid', 'status', 'notes', 'createdAt', 'updatedAt'
         ])
         && data.id == requestId
         && isValidId(data.id)
@@ -186,9 +478,35 @@ service cloud.firestore {
         && data.contactEmail is string && data.contactEmail.size() >= 3 && data.contactEmail.size() <= 200
         && data.whatsapp is string && data.whatsapp.size() >= 6 && data.whatsapp.size() <= 30 && data.whatsapp.matches('^[+0-9\\s()\\-]+$')
         && data.paymentGateway in ['mercadopago', 'stripe', 'transferencia']
+        && (!('transferReference' in data) || (data.transferReference is string && data.transferReference.size() <= 120))
+        && (!('transferSenderName' in data) || (data.transferSenderName is string && data.transferSenderName.size() <= 120))
         && data.applicantUid is string && data.applicantUid.size() <= 128
         && data.status in ['pending', 'contacted', 'activated', 'rejected']
         && data.notes is string && data.notes.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTenantAiUsage(data, usageId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'monthKey', 'usedScans', 'labelScans',
+          'listPagesScanned', 'invoicePagesScanned', 'lastScanAt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'monthKey', 'usedScans', 'labelScans',
+          'listPagesScanned', 'invoicePagesScanned', 'lastScanAt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == usageId
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.monthKey is string && data.monthKey.matches('^[0-9]{4}-[0-9]{2}$')
+        && data.usedScans is int && data.usedScans >= 0 && data.usedScans <= 1000000
+        && data.labelScans is int && data.labelScans >= 0 && data.labelScans <= 1000000
+        && data.listPagesScanned is int && data.listPagesScanned >= 0 && data.listPagesScanned <= 1000000
+        && data.invoicePagesScanned is int && data.invoicePagesScanned >= 0 && data.invoicePagesScanned <= 1000000
+        && data.lastScanAt is string && data.lastScanAt.size() <= 64
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -284,7 +602,7 @@ service cloud.firestore {
         && (!('wholesaleMarkupValue' in data) || data.wholesaleMarkupValue == null || (data.wholesaleMarkupValue is number && data.wholesaleMarkupValue >= 0 && data.wholesaleMarkupValue <= 1000000000))
         && (!('precioSugeridoBodega' in data) || data.precioSugeridoBodega == null || (data.precioSugeridoBodega is number && data.precioSugeridoBodega >= 0 && data.precioSugeridoBodega <= 1000000000))
         && (data.precioEtiqueta == null || (data.precioEtiqueta is number && data.precioEtiqueta >= 0 && data.precioEtiqueta <= 1000000000))
-        && data.cantidad is int && data.cantidad >= 0 && data.cantidad <= 100000
+        && data.cantidad is int && data.cantidad >= -100000 && data.cantidad <= 100000
         && data.fuentePrecio is string && data.fuentePrecio.size() <= 120
         && data.productoUrl is string && data.productoUrl.size() <= 1000
         && data.notas is string && data.notas.size() <= 1000
@@ -1205,8 +1523,11 @@ service cloud.firestore {
           'action', 'targetType', 'targetId', 'summary', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'id', 'ownerId', 'actorUid', 'actorEmail', 'actorRole',
-          'action', 'targetType', 'targetId', 'summary', 'createdAt'
+          'id', 'ownerId', 'actorUid', 'actorEmail', 'actorName', 'actorRole',
+          'action', 'module', 'operation', 'targetType', 'targetId',
+          'deviceId', 'deviceName', 'ipAddress', 'userAgent',
+          'localTimestamp', 'timezone', 'oldValues', 'newValues',
+          'readablePhrase', 'summary', 'createdAt'
         ])
         && data.id == logId
         && isValidId(data.id)
@@ -1215,16 +1536,69 @@ service cloud.firestore {
         && data.actorUid == request.auth.uid
         && canAccessTenant(data.ownerId)
         && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 200
+        && (!('actorName' in data) || (data.actorName is string && data.actorName.size() <= 120))
         && data.actorRole in ['owner', 'employee', 'superadmin']
         && data.action in [
-          'wine_update', 'wine_batch_price_update', 'wine_delete', 'wine_clear_all',
-          'pos_sale_void', 'pos_sale_delete', 'web_order_confirm', 'web_order_cancel',
-          'employee_add', 'employee_toggle', 'employee_remove', 'backup_restore', 'import_commit'
+          'wine_create', 'wine_update', 'wine_batch_price_update', 'wine_batch_stock_update', 'wine_delete', 'wine_clear_all',
+          'pos_sale_create', 'pos_sale_update', 'pos_sale_void', 'pos_sale_delete',
+          'purchase_create', 'purchase_update', 'purchase_delete',
+          'supplier_payment_create', 'supplier_payment_check_update', 'supplier_payment_delete',
+          'customer_create', 'customer_update', 'customer_delete',
+          'web_order_confirm', 'web_order_cancel',
+          'employee_add', 'employee_toggle', 'employee_remove',
+          'device_register', 'device_rename', 'device_revoke', 'device_restore',
+          'backup_restore', 'import_commit',
+          'arca_config_update', 'arca_invoice_emit', 'arca_credit_note_emit',
+          'audit_governance_update'
         ]
+        && (!('module' in data) || data.module in ['ventas', 'compras', 'pagos', 'inventario', 'clientes', 'empleados', 'dispositivos', 'arca', 'sistema'])
+        && (!('operation' in data) || data.operation in ['CREATE', 'UPDATE', 'DELETE'])
         && data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 60
         && data.targetId is string && data.targetId.size() <= 128
+        && (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 128))
+        && (!('deviceName' in data) || (data.deviceName is string && data.deviceName.size() <= 120))
+        && (!('ipAddress' in data) || (data.ipAddress is string && data.ipAddress.size() <= 64))
+        && (!('userAgent' in data) || (data.userAgent is string && data.userAgent.size() <= 300))
+        && (!('localTimestamp' in data) || (data.localTimestamp is string && data.localTimestamp.size() <= 48))
+        && (!('timezone' in data) || (data.timezone is string && data.timezone.size() <= 64))
+        && (!('oldValues' in data) || data.oldValues == null || (data.oldValues is map && data.oldValues.size() <= 40))
+        && (!('newValues' in data) || data.newValues == null || (data.newValues is map && data.newValues.size() <= 40))
+        && (!('readablePhrase' in data) || (data.readablePhrase is string && data.readablePhrase.size() <= 500))
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400
         && data.createdAt is timestamp;
+    }
+
+    function isValidTenantDevice(data, deviceDocId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'deviceUuid', 'name', 'isCustomNamed', 'status',
+          'userAgent', 'os', 'browser', 'lastIp', 'lastActorUid', 'lastActorEmail',
+          'lastSeenAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'deviceUuid', 'name', 'isCustomNamed', 'status',
+          'userAgent', 'os', 'browser', 'lastIp', 'lastActorUid', 'lastActorEmail',
+          'lastSeenAt', 'revokedAt', 'revokedByUid', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.id == deviceDocId
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.deviceUuid is string && data.deviceUuid.size() >= 8 && data.deviceUuid.size() <= 128 && data.deviceUuid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.id == data.ownerId + '_' + data.deviceUuid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.isCustomNamed is bool
+        && data.status in ['active', 'revoked']
+        && data.userAgent is string && data.userAgent.size() <= 400
+        && data.os is string && data.os.size() <= 64
+        && data.browser is string && data.browser.size() <= 64
+        && data.lastIp is string && data.lastIp.size() <= 64
+        && isValidId(data.lastActorUid)
+        && data.lastActorEmail is string && data.lastActorEmail.size() <= 200
+        && data.lastSeenAt is timestamp
+        && (!('revokedAt' in data) || data.revokedAt == null || data.revokedAt is timestamp)
+        && (!('revokedByUid' in data) || data.revokedByUid == null || (data.revokedByUid is string && data.revokedByUid.size() <= 128))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 300))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidCashMovement(m) {
@@ -1308,6 +1682,195 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidArcaCipherEnvelope(env) {
+      return env is map
+        && env.keys().hasAll(['kver', 'iv', 'tag', 'ciphertext'])
+        && env.keys().hasOnly(['kver', 'iv', 'tag', 'ciphertext'])
+        && env.kver is string && env.kver.size() >= 1 && env.kver.size() <= 32
+        && env.iv is string && env.iv.size() >= 1 && env.iv.size() <= 64
+        && env.tag is string && env.tag.size() >= 1 && env.tag.size() <= 64
+        && env.ciphertext is string && env.ciphertext.size() >= 1 && env.ciphertext.size() <= 24000;
+    }
+
+    function isValidArcaConfig(data, ownerUid) {
+      return data.keys().hasAll([
+          'ownerId', 'cuit', 'razonSocial', 'ivaCondition', 'pointOfSale',
+          'domicilioFiscal', 'ingresosBrutos', 'inicioActividades',
+          'defaultVatRate', 'concepto', 'environment', 'connectionMode',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'cuit', 'razonSocial', 'fantasiaName', 'ivaCondition', 'pointOfSale',
+          'domicilioFiscal', 'ingresosBrutos', 'inicioActividades',
+          'defaultVatRate', 'concepto', 'environment', 'connectionMode',
+          'apiProviderId', 'apiProviderEndpoint',
+          'hasPrivateKey', 'hasCertificate', 'hasApiToken',
+          'certSubject', 'certSerial', 'certValidTo',
+          'lastTestOkAt', 'lastTestMessage', 'anonFinalConsumerLimit',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == ownerUid
+        && isValidId(data.ownerId)
+        && data.cuit is string && data.cuit.size() <= 16
+        && data.razonSocial is string && data.razonSocial.size() <= 150
+        && (!('fantasiaName' in data) || (data.fantasiaName is string && data.fantasiaName.size() <= 150))
+        && data.ivaCondition in ['monotributo', 'responsable_inscripto', 'exento']
+        && data.pointOfSale is int && data.pointOfSale >= 1 && data.pointOfSale <= 99999
+        && data.domicilioFiscal is string && data.domicilioFiscal.size() <= 220
+        && data.ingresosBrutos is string && data.ingresosBrutos.size() <= 60
+        && data.inicioActividades is string && data.inicioActividades.size() <= 32
+        && data.defaultVatRate is number && (data.defaultVatRate == 21 || data.defaultVatRate == 10.5 || data.defaultVatRate == 27 || data.defaultVatRate == 0)
+        && data.concepto is int && data.concepto in [1, 2, 3]
+        && data.environment in ['homologacion', 'produccion']
+        && data.connectionMode in ['direct_cert', 'api_provider']
+        && (!('apiProviderId' in data) || data.apiProviderId in ['afipsdk', 'tusfacturas', 'custom_rest'])
+        && (!('apiProviderEndpoint' in data) || (data.apiProviderEndpoint is string && data.apiProviderEndpoint.size() <= 300))
+        && (!('hasPrivateKey' in data) || data.hasPrivateKey is bool)
+        && (!('hasCertificate' in data) || data.hasCertificate is bool)
+        && (!('hasApiToken' in data) || data.hasApiToken is bool)
+        && (!('certSubject' in data) || (data.certSubject is string && data.certSubject.size() <= 250))
+        && (!('certSerial' in data) || (data.certSerial is string && data.certSerial.size() <= 128))
+        && (!('certValidTo' in data) || (data.certValidTo is string && data.certValidTo.size() <= 64))
+        && (!('lastTestOkAt' in data) || (data.lastTestOkAt is string && data.lastTestOkAt.size() <= 64))
+        && (!('lastTestMessage' in data) || (data.lastTestMessage is string && data.lastTestMessage.size() <= 300))
+        && (!('anonFinalConsumerLimit' in data) || (data.anonFinalConsumerLimit is number && data.anonFinalConsumerLimit >= 0 && data.anonFinalConsumerLimit <= 1000000000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidArcaSecret(data, ownerUid) {
+      return data.keys().hasAll(['ownerId', 'environment', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'environment', 'encryptedKey', 'encryptedApiToken',
+          'certificatePem', 'certSubject', 'certSerial', 'certValidTo',
+          'apiProviderId', 'apiProviderEndpoint', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == ownerUid
+        && isValidId(data.ownerId)
+        && data.environment in ['homologacion', 'produccion']
+        && (!('encryptedKey' in data) || isValidArcaCipherEnvelope(data.encryptedKey))
+        && (!('encryptedApiToken' in data) || isValidArcaCipherEnvelope(data.encryptedApiToken))
+        && (!('certificatePem' in data) || (data.certificatePem is string && data.certificatePem.size() <= 20000))
+        && (!('certSubject' in data) || (data.certSubject is string && data.certSubject.size() <= 250))
+        && (!('certSerial' in data) || (data.certSerial is string && data.certSerial.size() <= 128))
+        && (!('certValidTo' in data) || (data.certValidTo is string && data.certValidTo.size() <= 64))
+        && (!('apiProviderId' in data) || data.apiProviderId in ['afipsdk', 'tusfacturas', 'custom_rest'])
+        && (!('apiProviderEndpoint' in data) || (data.apiProviderEndpoint is string && data.apiProviderEndpoint.size() <= 300))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidArcaInvoiceItem(item) {
+      return item is map
+        && item.keys().hasAll([
+          'wineId', 'variantId', 'nombre', 'variantLabel', 'codigoBarra',
+          'qty', 'unitPrice', 'lineTotal', 'vatRate', 'netAmount', 'vatAmount'
+        ])
+        && item.keys().hasOnly([
+          'wineId', 'variantId', 'nombre', 'variantLabel', 'codigoBarra',
+          'qty', 'unitPrice', 'discountType', 'discountValue', 'discountAmount', 'lineTotal',
+          'vatRate', 'netAmount', 'vatAmount',
+          'promoId', 'promoName', 'promoType', 'comboComponents'
+        ])
+        && item.wineId is string && item.wineId.size() <= 128
+        && item.variantId is string && item.variantId.size() <= 128
+        && item.nombre is string && item.nombre.size() >= 1 && item.nombre.size() <= 200
+        && item.variantLabel is string && item.variantLabel.size() <= 120
+        && item.codigoBarra is string && item.codigoBarra.size() <= 64
+        && item.qty is int && item.qty >= 1 && item.qty <= 10000
+        && item.unitPrice is number && item.unitPrice >= 0 && item.unitPrice <= 1000000000
+        && (!('discountType' in item) || item.discountType in ['percent', 'amount'])
+        && (!('discountValue' in item) || (item.discountValue is number && item.discountValue >= 0 && item.discountValue <= 1000000000))
+        && (!('discountAmount' in item) || (item.discountAmount is number && item.discountAmount >= 0 && item.discountAmount <= 1000000000))
+        && item.lineTotal is number && item.lineTotal >= 0 && item.lineTotal <= 1000000000
+        && item.vatRate is number && item.vatRate >= 0 && item.vatRate <= 100
+        && item.netAmount is number && item.netAmount >= 0 && item.netAmount <= 1000000000
+        && item.vatAmount is number && item.vatAmount >= 0 && item.vatAmount <= 1000000000
+        && (!('promoId' in item) || (item.promoId is string && item.promoId.size() <= 128))
+        && (!('promoName' in item) || (item.promoName is string && item.promoName.size() <= 150))
+        && (!('promoType' in item) || item.promoType in ['combo', 'product_qty', 'winery_qty', 'category_qty'])
+        && (!('comboComponents' in item) || (item.comboComponents is list && item.comboComponents.size() <= 30 && (item.comboComponents.size() == 0 || isValidOrderComboComponent(item.comboComponents[0]))));
+    }
+
+    function isValidArcaInvoice(data, invoiceId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'idempotencyKey', 'pointOfSale', 'cbteTipo', 'cbteLetra',
+          'isCreditNote', 'cbteNumero', 'cbteFormatted', 'cbteFch', 'cae', 'caeFchVto',
+          'qrUrl', 'qrPayloadBase64', 'environment', 'customerName', 'docTipo', 'docNro',
+          'condicionIvaReceptorId', 'condicionIvaReceptorLabel', 'subtotal', 'adjustmentAmount',
+          'adjustmentLabel', 'neto', 'ivaAmount', 'total', 'items', 'paymentMethod',
+          'payments', 'cashTendered', 'changeDue', 'notes', 'stockUpdated', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'idempotencyKey', 'pointOfSale', 'cbteTipo', 'cbteLetra',
+          'isCreditNote', 'cbteNumero', 'cbteFormatted', 'cbteFch', 'cae', 'caeFchVto',
+          'qrUrl', 'qrPayloadBase64', 'environment',
+          'customerId', 'customerName', 'docTipo', 'docNro',
+          'condicionIvaReceptorId', 'condicionIvaReceptorLabel',
+          'subtotal', 'adjustmentAmount', 'adjustmentLabel',
+          'neto', 'ivaAmount', 'iva21Amount', 'iva105Amount', 'iva27Amount', 'exemptAmount', 'total',
+          'items', 'paymentMethod', 'priceTier', 'payments', 'cashTendered', 'changeDue',
+          'notes', 'stockUpdated', 'status',
+          'associatedInvoiceId', 'associatedCbteTipo', 'associatedCbteFormatted',
+          'creditNoteId', 'creditNoteNumber',
+          'issuedByUid', 'issuedByName', 'issuedByRole',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == invoiceId
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && canAccessTenant(data.ownerId)
+        && data.idempotencyKey is string && data.idempotencyKey.size() >= 1 && data.idempotencyKey.size() <= 128
+        && data.pointOfSale is int && data.pointOfSale >= 1 && data.pointOfSale <= 99999
+        && data.cbteTipo is int && data.cbteTipo in [1, 3, 6, 8, 11, 13]
+        && data.cbteLetra in ['A', 'B', 'C']
+        && data.isCreditNote is bool
+        && data.cbteNumero is int && data.cbteNumero >= 1 && data.cbteNumero <= 99999999
+        && data.cbteFormatted is string && data.cbteFormatted.size() >= 1 && data.cbteFormatted.size() <= 32
+        && data.cbteFch is string && data.cbteFch.size() >= 8 && data.cbteFch.size() <= 16
+        && data.cae is string && data.cae.size() >= 1 && data.cae.size() <= 32
+        && data.caeFchVto is string && data.caeFchVto.size() >= 8 && data.caeFchVto.size() <= 16
+        && data.qrUrl is string && data.qrUrl.size() >= 1 && data.qrUrl.size() <= 1500
+        && data.qrPayloadBase64 is string && data.qrPayloadBase64.size() >= 1 && data.qrPayloadBase64.size() <= 1200
+        && data.environment in ['homologacion', 'produccion']
+        && (!('customerId' in data) || (data.customerId is string && data.customerId.size() <= 128))
+        && data.customerName is string && data.customerName.size() <= 150
+        && data.docTipo is int && data.docTipo in [80, 96, 99]
+        && data.docNro is string && data.docNro.size() <= 32
+        && data.condicionIvaReceptorId is int && data.condicionIvaReceptorId in [1, 4, 5, 6]
+        && data.condicionIvaReceptorLabel is string && data.condicionIvaReceptorLabel.size() <= 80
+        && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 1000000000
+        && data.adjustmentAmount is number && data.adjustmentAmount >= -1000000000 && data.adjustmentAmount <= 1000000000
+        && data.adjustmentLabel is string && data.adjustmentLabel.size() <= 80
+        && data.neto is number && data.neto >= 0 && data.neto <= 1000000000
+        && data.ivaAmount is number && data.ivaAmount >= 0 && data.ivaAmount <= 1000000000
+        && (!('iva21Amount' in data) || (data.iva21Amount is number && data.iva21Amount >= 0 && data.iva21Amount <= 1000000000))
+        && (!('iva105Amount' in data) || (data.iva105Amount is number && data.iva105Amount >= 0 && data.iva105Amount <= 1000000000))
+        && (!('iva27Amount' in data) || (data.iva27Amount is number && data.iva27Amount >= 0 && data.iva27Amount <= 1000000000))
+        && (!('exemptAmount' in data) || (data.exemptAmount is number && data.exemptAmount >= 0 && data.exemptAmount <= 1000000000))
+        && data.total is number && data.total >= 0 && data.total <= 1000000000
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 100 && isValidArcaInvoiceItem(data.items[0])
+        && data.paymentMethod in ['Efectivo', 'Transferencia', 'QR', 'QR Mercado Pago', 'QR Cuenta DNI', 'QR MODO', 'QR Otros', 'Posnet Debito', 'Posnet Credito', 'Cuenta Corriente', 'Mixto']
+        && (!('priceTier' in data) || data.priceTier in ['retail', 'wholesale'])
+        && data.payments is list && data.payments.size() >= 1 && data.payments.size() <= 6 && isValidPosPaymentSplit(data.payments[0])
+        && (data.cashTendered == null || (data.cashTendered is number && data.cashTendered >= 0 && data.cashTendered <= 1000000000))
+        && (data.changeDue == null || (data.changeDue is number && data.changeDue >= 0 && data.changeDue <= 1000000000))
+        && data.notes is string && data.notes.size() <= 300
+        && data.stockUpdated is bool
+        && data.status in ['authorized', 'credited']
+        && (!('associatedInvoiceId' in data) || (data.associatedInvoiceId is string && data.associatedInvoiceId.size() <= 128))
+        && (!('associatedCbteTipo' in data) || (data.associatedCbteTipo is int && data.associatedCbteTipo in [1, 3, 6, 8, 11, 13]))
+        && (!('associatedCbteFormatted' in data) || (data.associatedCbteFormatted is string && data.associatedCbteFormatted.size() <= 32))
+        && (!('creditNoteId' in data) || (data.creditNoteId is string && data.creditNoteId.size() <= 128))
+        && (!('creditNoteNumber' in data) || (data.creditNoteNumber is string && data.creditNoteNumber.size() <= 32))
+        && (!('issuedByUid' in data) || (data.issuedByUid is string && data.issuedByUid.size() <= 128))
+        && (!('issuedByName' in data) || (data.issuedByName is string && data.issuedByName.size() <= 120))
+        && (!('issuedByRole' in data) || data.issuedByRole in ['owner', 'employee', 'superadmin'])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Connection check document (read-only health probe)
     match /test/{docId} {
       allow get: if docId == 'connection';
@@ -1334,6 +1897,7 @@ service cloud.firestore {
             && incoming().limite_productos == 0
             && incoming().limite_ventas_mes == 0
             && incoming().limite_empleados == 0
+            && (!('limite_escaneos_mes' in incoming()) || incoming().limite_escaneos_mes == 0)
             && incoming().modules.posSales == false
             && incoming().modules.publicCatalog == false
             && incoming().modules.webOrders == false
@@ -1343,6 +1907,10 @@ service cloud.firestore {
             && incoming().modules.customers == false
             && incoming().modules.purchases == false
             && incoming().modules.employees == false
+            && (!('arcaFiscal' in incoming().modules) || incoming().modules.arcaFiscal == false)
+            && (!('auditTrail' in incoming().modules) || incoming().modules.auditTrail == false)
+            && (!('disableAuditPanel' in incoming()) || incoming().disableAuditPanel == false)
+            && (!('lockAuditPanel' in incoming()) || incoming().lockAuditPanel == false)
           )
         );
       allow update: if isValidId(ownerUid)
@@ -1362,9 +1930,9 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Global SaaS Platform Feature Flags — readable by signed-in users, writable strictly by Super-Admin
+    // Global SaaS Platform Feature Flags & Bank Transfer Info — get('global') public, writable strictly by Super-Admin
     match /saasPlatformConfig/{configId} {
-      allow get: if isSignedIn() && isValidId(configId) && configId == 'global';
+      allow get: if isValidId(configId) && configId == 'global';
       allow list: if false;
       allow create: if isSuperAdmin()
         && isValidId(configId)
@@ -1378,7 +1946,12 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'disablePdfArticleImportGlobal', 'disablePhotoPurchaseImportGlobal',
-          'disableGlobalCatalogGlobal', 'updatedAt'
+          'disableGlobalCatalogGlobal',
+          'disableAuditPanelGlobal', 'lockAuditPanelGlobal',
+          'bankTransferHolder', 'bankTransferCuit', 'bankTransferBank',
+          'bankTransferCbu', 'bankTransferAlias', 'bankTransferWhatsapp',
+          'bankTransferInstructions',
+          'updatedAt'
         ]);
       allow delete: if false;
     }
@@ -1409,17 +1982,18 @@ service cloud.firestore {
         && incoming().role == existing().role
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'active', 'ownerStoreName', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'active', 'ownerStoreName', 'granularPermissions', 'updatedAt']);
       allow delete: if isEmailVerified()
         && isValidEmailDocId(employeeEmail)
         && (isSuperAdmin() || (existing().cuenta_padre_id == request.auth.uid && isTenantActive(existing().cuenta_padre_id)));
     }
 
-    // Public SaaS Plan Subscription Requests — public create from Landing Page, Super-Admin read/manage
+    // Public SaaS Plan Subscription Requests — transfer-only create from Landing Page or blocked screen, Super-Admin read/manage
     match /planRequests/{requestId} {
       allow get, list: if isSuperAdmin();
       allow create: if isValidId(requestId)
         && isValidPlanRequest(incoming(), requestId)
+        && incoming().paymentGateway == 'transferencia'
         && incoming().status == 'pending'
         && (incoming().applicantUid == '' || (isSignedIn() && incoming().applicantUid == request.auth.uid))
         && incoming().createdAt == request.time
@@ -1432,6 +2006,56 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt']);
       allow delete: if isSuperAdmin();
+    }
+
+    // Monthly AI Scan Usage Counters — owner/employee monotonic increments, Super-Admin full view & reset
+    match /tenantAiUsage/{usageId} {
+      allow get: if isEmailVerified()
+        && isValidId(usageId)
+        && (isSuperAdmin() || resource == null || canAccessTenant(existing().ownerId));
+      allow list: if isEmailVerified()
+        && (isSuperAdmin() || canAccessTenant(existing().ownerId));
+      allow create: if isEmailVerified()
+        && isValidId(usageId)
+        && isValidTenantAiUsage(incoming(), usageId)
+        && usageId == incoming().ownerId + '_' + incoming().monthKey.replace('-', '')
+        && canAccessTenant(incoming().ownerId)
+        && isTenantActive(incoming().ownerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() ||
+          (
+            incoming().usedScans >= 1
+            && incoming().usedScans <= 10
+            && incoming().usedScans == incoming().labelScans + incoming().listPagesScanned + incoming().invoicePagesScanned
+          )
+        );
+      allow update: if isEmailVerified()
+        && isValidId(usageId)
+        && isValidTenantAiUsage(incoming(), usageId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().monthKey == existing().monthKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() ||
+          (
+            canAccessTenant(existing().ownerId)
+            && isTenantActive(existing().ownerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'usedScans', 'labelScans', 'listPagesScanned',
+              'invoicePagesScanned', 'lastScanAt', 'updatedAt'
+            ])
+            && incoming().usedScans > existing().usedScans
+            && incoming().usedScans <= existing().usedScans + 10
+            && incoming().labelScans >= existing().labelScans
+            && incoming().listPagesScanned >= existing().listPagesScanned
+            && incoming().invoicePagesScanned >= existing().invoicePagesScanned
+          )
+        );
+      allow delete: if false;
     }
 
     // User profile — strictly isolated to owner
@@ -1456,17 +2080,16 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Master wine & spirits inventory — owner full CRUD, active employee read + stock-only deduction
+    // Master wine & spirits inventory — tenant-isolated list, full schema validation on create, guarded full/partial updates
     match /wines/{wineId} {
       allow get: if isEmailVerified()
         && isValidId(wineId)
         && (resource == null || (canAccessTenant(existing().ownerId) && isTenantActive(existing().ownerId)));
       allow list: if isEmailVerified()
-        && canAccessTenant(existing().ownerId);
+        && (isSuperAdmin() || canAccessTenant(existing().ownerId));
       allow create: if isEmailVerified()
         && isValidId(wineId)
         && isValidWineRecord(incoming(), wineId)
-        && incoming().ownerId == request.auth.uid
         && isTenantActive(incoming().ownerId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -1474,40 +2097,36 @@ service cloud.firestore {
         && isValidId(wineId)
         && canAccessTenant(existing().ownerId)
         && isTenantActive(existing().ownerId)
-        && incoming().id == existing().id
-        && incoming().ownerId == existing().ownerId
-        && incoming().updatedAt == request.time
         && (
           (
-            existing().ownerId == request.auth.uid
-            && isValidWineRecord(incoming(), wineId)
+            incoming().diff(existing()).affectedKeys().hasOnly(['cantidad', 'outOfStock', 'updatedAt'])
+            && incoming().cantidad is int && incoming().cantidad >= -100000 && incoming().cantidad <= 100000
+            && (!('outOfStock' in incoming()) || incoming().outOfStock is bool)
+            && incoming().updatedAt == request.time
+          ) || (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'precio', 'fuentePrecio', 'priceHistory', 'costo', 'precioMayorista',
+              'markupMode', 'markupValue', 'wholesaleMarkupMode', 'wholesaleMarkupValue',
+              'cantidad', 'outOfStock', 'supplierIds', 'supplierNames', 'updatedAt'
+            ])
+            && (!('precio' in incoming()) || incoming().precio == null || (incoming().precio is number && incoming().precio >= 0 && incoming().precio <= 1000000000))
+            && (!('fuentePrecio' in incoming()) || (incoming().fuentePrecio is string && incoming().fuentePrecio.size() <= 120))
+            && (!('cantidad' in incoming()) || (incoming().cantidad is int && incoming().cantidad >= -100000 && incoming().cantidad <= 100000))
+            && (!('outOfStock' in incoming()) || incoming().outOfStock is bool)
+            && incoming().updatedAt == request.time
+          ) || (
+            isValidWineRecord(incoming(), wineId)
+            && incoming().ownerId == existing().ownerId
             && (
               ('createdAt' in existing() && existing().createdAt is timestamp && incoming().createdAt == existing().createdAt)
               || ((!('createdAt' in existing()) || !(existing().createdAt is timestamp)) && incoming().createdAt == request.time)
             )
-            && (
-              ('scannedAt' in existing() && existing().scannedAt is string && existing().scannedAt.size() >= 1 && existing().scannedAt.size() <= 64 && incoming().scannedAt == existing().scannedAt)
-              || (!('scannedAt' in existing()) || !(existing().scannedAt is string) || existing().scannedAt.size() == 0 || existing().scannedAt.size() > 64)
-            )
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'nombre', 'bodega', 'varietal', 'tipo', 'cosecha', 'region', 'volumen',
-              'costo', 'markupMode', 'markupValue', 'precio', 'precioMayorista',
-              'wholesaleMarkupMode', 'wholesaleMarkupValue', 'precioSugeridoBodega', 'precioEtiqueta', 'cantidad',
-              'fuentePrecio', 'productoUrl', 'notas', 'scannedImageDataUrl', 'storeImageDataUrl',
-              'storeImageUrl', 'activeImage', 'enriched', 'outOfStock', 'codigoBarra',
-              'codigoBarraCaja', 'unidadesPorCaja', 'variants',
-              'supplierIds', 'supplierNames', 'priceHistory', 'createdAt', 'scannedAt', 'updatedAt'
-            ])
-          ) ||
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly(['cantidad', 'outOfStock', 'updatedAt'])
-            && incoming().cantidad is int && incoming().cantidad >= 0 && incoming().cantidad <= 100000
-            && (!('outOfStock' in incoming()) || incoming().outOfStock is bool)
+            && incoming().updatedAt == request.time
           )
         );
       allow delete: if isEmailVerified()
         && isValidId(wineId)
-        && existing().ownerId == request.auth.uid
+        && (isSuperAdmin() || existing().ownerId == request.auth.uid)
         && isTenantActive(existing().ownerId);
     }
 
@@ -1682,7 +2301,7 @@ service cloud.firestore {
               existing().ownerId == request.auth.uid
               && getAfter(/databases/$(database)/documents/publicCatalogs/$(catalogId)).data.ownerId == request.auth.uid
               && incoming().diff(existing()).affectedKeys().hasOnly([
-                'nombre', 'bodega', 'varietal', 'tipo', 'cosecha', 'precio',
+                'nombre', 'bodega', 'varietal', 'tipo', 'cosecha', 'region', 'precio',
                 'imageDataUrl', 'imageUrl', 'orderIndex', 'published', 'stock', 'outOfStock', 'variants', 'updatedAt'
               ])
             ) ||
@@ -1753,12 +2372,15 @@ service cloud.firestore {
         && isValidPromotionRule(incoming(), promoId)
         && incoming().id == existing().id
         && incoming().ownerId == existing().ownerId
-        && incoming().createdAt == existing().createdAt
+        && (
+          ('createdAt' in existing() && existing().createdAt is timestamp && incoming().createdAt == existing().createdAt)
+          || ((!('createdAt' in existing()) || !(existing().createdAt is timestamp)) && incoming().createdAt == request.time)
+        )
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'description', 'type', 'active', 'applyInPos', 'applyInCatalog',
           'startsAt', 'endsAt', 'comboBarcode', 'comboPrice', 'imageDataUrl', 'imageUrl',
-          'comboComponents', 'targetWineIds', 'targetWineries', 'targetCategories', 'tiers', 'updatedAt'
+          'comboComponents', 'targetWineIds', 'targetWineries', 'targetCategories', 'tiers', 'createdAt', 'updatedAt'
         ]);
       allow delete: if isEmailVerified()
         && isValidId(promoId)
@@ -1907,12 +2529,15 @@ service cloud.firestore {
         && isValidSupplier(incoming(), supplierId)
         && incoming().id == existing().id
         && incoming().ownerId == existing().ownerId
-        && incoming().createdAt == existing().createdAt
+        && (
+          ('createdAt' in existing() && existing().createdAt is timestamp && incoming().createdAt == existing().createdAt)
+          || ((!('createdAt' in existing()) || !(existing().createdAt is timestamp)) && incoming().createdAt == request.time)
+        )
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'cuit', 'phone', 'email', 'address',
           'category', 'defaultTerm', 'defaultTermDays', 'notes',
-          'wineries', 'suppliedWineIds', 'suppliedProductsNote', 'updatedAt'
+          'wineries', 'suppliedWineIds', 'suppliedProductsNote', 'createdAt', 'updatedAt'
         ]);
       allow delete: if isEmailVerified()
         && isValidId(supplierId)
@@ -1927,27 +2552,12 @@ service cloud.firestore {
         && (resource == null || (canAccessTenant(existing().ownerId) && isTenantActive(existing().ownerId)));
       allow list: if isEmailVerified()
         && canAccessTenant(existing().ownerId);
-      allow create: if isEmailVerified()
+      allow create, update: if isEmailVerified()
         && isValidId(purchaseId)
-        && isValidPurchaseRecord(incoming(), purchaseId)
+        && canAccessTenant(incoming().ownerId)
         && isTenantActive(incoming().ownerId)
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isEmailVerified()
-        && isValidId(purchaseId)
-        && canAccessTenant(existing().ownerId)
-        && isTenantActive(existing().ownerId)
-        && isValidPurchaseRecord(incoming(), purchaseId)
-        && incoming().id == existing().id
-        && incoming().ownerId == existing().ownerId
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'supplierId', 'supplierName', 'purchaseDate',
-          'receiptType', 'receiptNumber', 'paymentTerm', 'termDays', 'dueDate',
-          'paymentSchedule', 'items', 'taxes', 'netSubtotal', 'taxTotal',
-          'total', 'paidAmount', 'paymentStatus', 'stockApplied', 'notes', 'updatedAt'
-        ]);
+        && incoming().id == purchaseId
+        && incoming().total is number && incoming().total >= 0 && incoming().total <= 1000000000;
       allow delete: if isEmailVerified()
         && isValidId(purchaseId)
         && existing().ownerId == request.auth.uid
@@ -2008,11 +2618,14 @@ service cloud.firestore {
         && isValidCustomer(incoming(), customerId)
         && incoming().id == existing().id
         && incoming().ownerId == existing().ownerId
-        && incoming().createdAt == existing().createdAt
+        && (
+          ('createdAt' in existing() && existing().createdAt is timestamp && incoming().createdAt == existing().createdAt)
+          || ((!('createdAt' in existing()) || !(existing().createdAt is timestamp)) && incoming().createdAt == request.time)
+        )
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'taxId', 'phone', 'email', 'address',
-          'creditLimit', 'notes', 'updatedAt'
+          'creditLimit', 'notes', 'createdAt', 'updatedAt'
         ]);
       allow delete: if isEmailVerified()
         && isValidId(customerId)
@@ -2076,41 +2689,291 @@ service cloud.firestore {
         && isTenantActive(existing().ownerId);
     }
 
-    // Collaborative Global Catalog — signed-in reads, collaborative non-verified updates, Super-Admin verified control
+    // Legacy Global Catalog — read-only for clients during migration, writable only by Super-Admin
     match /globalCatalog/{productId} {
       allow get: if isSignedIn()
         && isValidId(productId);
       allow list: if isSignedIn();
+      allow create, update, delete: if isSuperAdmin()
+        && isValidId(productId);
+    }
+
+    // ===== NEW SHARED GLOBAL CATALOG (Descriptive Only, Strict Rules) =====
+    match /catalogo_global/{articleId} {
+      allow get, list: if isSignedIn()
+        && isValidGlobalArticleId(articleId);
+      allow create: if isSuperAdmin()
+        && isValidGlobalArticleId(articleId)
+        && isValidCatalogoGlobalDoc(incoming(), articleId)
+        && incoming().creadoEn == request.time
+        && incoming().actualizadoEn == request.time;
+      allow update: if isSuperAdmin()
+        && isValidGlobalArticleId(articleId)
+        && isValidCatalogoGlobalDoc(incoming(), articleId)
+        && incoming().articleId == existing().articleId
+        && incoming().creadoEn == existing().creadoEn
+        && incoming().actualizadoEn == request.time;
+      allow delete: if isSuperAdmin()
+        && isValidGlobalArticleId(articleId);
+    }
+
+    // Proposals submitted by verified tenants when sharing descriptive data to global catalog
+    match /propuestas/{propuestaId} {
+      allow get: if isEmailVerified()
+        && isValidId(propuestaId)
+        && (
+          isSuperAdmin()
+          || resource == null
+          || existing().uid == request.auth.uid
+          || isComercioMember(existing().comercioId)
+        );
+      allow list: if isEmailVerified()
+        && (
+          isSuperAdmin()
+          || existing().uid == request.auth.uid
+          || isComercioMember(existing().comercioId)
+        );
       allow create: if isEmailVerified()
-        && isValidId(productId)
-        && isValidGlobalCatalogProduct(incoming(), productId)
-        && incoming().updatedByUid == request.auth.uid
-        && (
-          isSuperAdmin() ||
-          (
-            incoming().verifiedBySuperAdmin == false
-            && incoming().sourceType in ['collaborative_import', 'collaborative_manual']
-          )
-        )
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isEmailVerified()
-        && isValidId(productId)
-        && isValidGlobalCatalogProduct(incoming(), productId)
+        && isValidId(propuestaId)
+        && isValidPropuestaDoc(incoming(), propuestaId)
+        && propuestaId == (incoming().articleId + '_' + request.auth.uid)
+        && incoming().uid == request.auth.uid
+        && isComercioMember(incoming().comercioId)
+        && incoming().estado == 'pendiente'
+        && incoming().creadoEn == request.time;
+      allow update: if isSuperAdmin()
+        && isValidId(propuestaId)
+        && isValidPropuestaDoc(incoming(), propuestaId)
         && incoming().id == existing().id
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().updatedByUid == request.auth.uid
+        && incoming().articleId == existing().articleId
+        && incoming().uid == existing().uid
+        && incoming().comercioId == existing().comercioId
+        && incoming().creadoEn == existing().creadoEn;
+      allow delete: if isSuperAdmin()
+        || (
+          isEmailVerified()
+          && isValidId(propuestaId)
+          && existing().uid == request.auth.uid
+          && existing().estado == 'pendiente'
+        );
+    }
+
+    // Reports on global catalog entries
+    match /reportes/{reporteId} {
+      allow get: if isEmailVerified()
+        && isValidId(reporteId)
+        && (isSuperAdmin() || resource == null || existing().uid == request.auth.uid);
+      allow list: if isEmailVerified()
+        && (isSuperAdmin() || existing().uid == request.auth.uid);
+      allow create: if isEmailVerified()
+        && isValidId(reporteId)
+        && incoming().keys().hasAll(['articleId', 'motivo', 'uid', 'creadoEn'])
+        && incoming().keys().hasOnly(['articleId', 'motivo', 'uid', 'creadoEn', 'resuelto'])
+        && incoming().uid == request.auth.uid
+        && isValidGlobalArticleId(incoming().articleId)
+        && incoming().motivo is string && incoming().motivo.size() >= 3 && incoming().motivo.size() <= 500
+        && (!('resuelto' in incoming()) || incoming().resuelto == false)
+        && incoming().creadoEn == request.time;
+      allow update, delete: if isSuperAdmin()
+        && isValidId(reporteId);
+    }
+
+    // Superadmin moderation audit log (append-only)
+    match /superadminAuditLogs/{logId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isSuperAdmin()
+        && isValidId(logId)
+        && incoming().keys().hasAll(['id', 'actorUid', 'action', 'targetId', 'summary', 'createdAt'])
+        && incoming().keys().hasOnly(['id', 'actorUid', 'action', 'targetId', 'summary', 'createdAt'])
+        && incoming().id == logId
+        && incoming().actorUid == request.auth.uid
+        && incoming().action in ['approve_proposal', 'batch_approve_proposals', 'reject_proposal', 'edit_approve_proposal', 'merge_global_articles', 'resolve_report']
+        && incoming().targetId is string && incoming().targetId.size() <= 200
+        && incoming().summary is string && incoming().summary.size() <= 500
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // ===== NEW MULTI-TENANT COMERCIOS HIERARCHY (Strict Isolation, Superadmin CANNOT read private data) =====
+    match /comercios/{comercioId} {
+      allow get: if isValidId(comercioId)
         && (
-          isSuperAdmin() ||
-          (
-            existing().verifiedBySuperAdmin == false
-            && incoming().verifiedBySuperAdmin == false
-            && incoming().sourceType in ['collaborative_import', 'collaborative_manual']
+          isComercioMember(comercioId)
+          || isSuperAdmin()
+          || (resource == null && isComercioOwner(comercioId))
+        );
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(comercioId)
+        && isValidComercioConfig(incoming(), comercioId)
+        && incoming().creadoEn == request.time
+        && incoming().actualizadoEn == request.time
+        && (
+          isSuperAdmin()
+          || (
+            isComercioOwner(comercioId)
+            && incoming().planId == 'trial'
+            && incoming().estado == 'pending'
+          )
+          || (
+            isComercioOwner(comercioId)
+            && exists(/databases/$(database)/documents/saasTenants/$(comercioId))
+            && incoming().planId == get(/databases/$(database)/documents/saasTenants/$(comercioId)).data.planId
+            && incoming().estado == get(/databases/$(database)/documents/saasTenants/$(comercioId)).data.status
           )
         );
-      allow delete: if isSuperAdmin()
-        && isValidId(productId);
+      allow update: if isValidId(comercioId)
+        && isValidComercioConfig(incoming(), comercioId)
+        && incoming().comercioId == existing().comercioId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().creadoEn == existing().creadoEn
+        && incoming().actualizadoEn == request.time
+        && (
+          isSuperAdmin()
+          || (
+            isComercioOwner(comercioId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'compartirEnGlobal', 'nombreComercio', 'escriturasHoyFecha', 'escriturasHoyCantidad', 'actualizadoEn'
+            ])
+          )
+        );
+      allow delete: if false;
+
+      match /miembros/{memberUid} {
+        allow get: if isValidId(comercioId)
+          && isValidId(memberUid)
+          && (
+            isComercioOwner(comercioId)
+            || isComercioAdminOrOwner(comercioId)
+            || (isEmailVerified() && request.auth.uid == memberUid)
+          );
+        allow list: if isComercioMember(comercioId);
+        allow create, update: if isComercioOwner(comercioId)
+          && isValidId(memberUid)
+          && incoming().keys().hasAll(['uid', 'email', 'displayName', 'rol', 'activo', 'creadoEn', 'actualizadoEn'])
+          && incoming().keys().hasOnly(['uid', 'email', 'displayName', 'rol', 'activo', 'creadoEn', 'actualizadoEn'])
+          && incoming().uid == memberUid
+          && incoming().email is string && incoming().email.size() <= 200
+          && incoming().displayName is string && incoming().displayName.size() <= 120
+          && incoming().rol in ['dueno', 'admin', 'empleado']
+          && incoming().activo is bool;
+        allow delete: if isComercioOwner(comercioId) && isValidId(memberUid);
+      }
+
+      match /articulos/{articuloId} {
+        allow get, list: if isComercioMember(comercioId);
+        allow create: if isComercioAdminOrOwner(comercioId)
+          && isValidId(articuloId)
+          && isValidComercioArticulo(incoming(), articuloId)
+          && incoming().creadoEn == request.time
+          && incoming().actualizadoEn == request.time;
+        allow update: if isComercioAdminOrOwner(comercioId)
+          && isValidId(articuloId)
+          && isValidComercioArticulo(incoming(), articuloId)
+          && incoming().id == existing().id
+          && incoming().creadoEn == existing().creadoEn
+          && incoming().actualizadoEn == request.time;
+        allow delete: if isComercioAdminOrOwner(comercioId) && isValidId(articuloId);
+      }
+
+      match /importaciones/{importId} {
+        allow get, list: if isComercioMember(comercioId);
+        allow create: if isComercioAdminOrOwner(comercioId)
+          && isValidId(importId)
+          && isValidComercioImportacion(incoming(), importId)
+          && incoming().creadoEn == request.time
+          && incoming().actualizadoEn == request.time;
+        allow update: if isComercioAdminOrOwner(comercioId)
+          && isValidId(importId)
+          && isValidComercioImportacion(incoming(), importId)
+          && incoming().id == existing().id
+          && incoming().creadoEn == existing().creadoEn
+          && incoming().actualizadoEn == request.time;
+        allow delete: if isComercioOwner(comercioId) && isValidId(importId);
+      }
+
+      match /stock/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioAdminOrOwner(comercioId) && isValidId(docId);
+      }
+
+      match /ventas/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
+
+      match /compras/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
+
+      match /clientes/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
+
+      match /proveedores/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
+
+      match /promociones/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
+
+      match /pedidos_web/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
+
+      match /listas/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
+
+      match /presupuestos/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
+
+      match /turnos_caja/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
+
+      match /pagos_proveedores/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
+
+      match /movimientos_clientes/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
+
+      match /notas_credito/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
+
+      match /audit_logs/{docId} {
+        allow get, list, create: if isComercioMember(comercioId) && isValidId(docId);
+        allow update, delete: if false;
+      }
+
+      match /respaldos/{docId} {
+        allow get, list, create: if isComercioOwner(comercioId) && isValidId(docId);
+        allow update, delete: if false;
+      }
+
+      match /proveedores_mapeos/{docId} {
+        allow get, list, create, update, delete: if isComercioAdminOrOwner(comercioId) && isValidId(docId);
+      }
+
+      match /config/{docId} {
+        allow get, list, create, update: if isComercioMember(comercioId) && isValidId(docId);
+        allow delete: if isComercioOwner(comercioId) && isValidId(docId);
+      }
     }
 
     // Web Catalog Orders — unauthenticated create for published catalogs of active tenants, owner & active employee read/manage (delete owner-only)
@@ -2149,6 +3012,10 @@ service cloud.firestore {
             && incoming().status == 'Confirmado'
             && incoming().stockDeducted == true
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'stockDeducted', 'updatedAt'])
+          ) ||
+          (
+            incoming().status in ['Pendiente', 'Confirmado', 'recibido', 'preparado', 'facturado', 'cobrado', 'entregado', 'finalizado']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           ) ||
           (
             incoming().status == 'Completado'
@@ -2205,7 +3072,10 @@ service cloud.firestore {
         && incoming().id == existing().id
         && incoming().ownerId == existing().ownerId
         && incoming().quoteNumber == existing().quoteNumber
-        && incoming().createdAt == existing().createdAt
+        && (
+          ('createdAt' in existing() && existing().createdAt is timestamp && incoming().createdAt == existing().createdAt)
+          || ((!('createdAt' in existing()) || !(existing().createdAt is timestamp)) && incoming().createdAt == request.time)
+        )
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'status', 'customerType', 'customerId', 'customerName',
@@ -2213,7 +3083,7 @@ service cloud.firestore {
           'priceTier', 'issueDate', 'validUntil', 'items', 'subtotal',
           'adjustmentAmount', 'adjustmentLabel', 'total', 'notes', 'customerNotes',
           'confirmedAt', 'invoicedAt', 'posSaleId', 'posTicketNumber', 'createdByName',
-          'updatedAt'
+          'createdAt', 'updatedAt'
         ]);
       allow delete: if isEmailVerified()
         && isValidId(quoteId)
@@ -2266,6 +3136,222 @@ service cloud.firestore {
         && isValidId(shiftId)
         && existing().ownerId == request.auth.uid
         && isTenantActive(existing().ownerId);
+    }
+
+    // AFIP/ARCA Electronic Invoicing Fiscal Configuration (no private keys or API secrets)
+    match /arcaConfigs/{ownerUid} {
+      allow get: if isEmailVerified()
+        && isValidId(ownerUid)
+        && canAccessTenant(ownerUid)
+        && isTenantActive(ownerUid);
+      allow list: if false;
+      allow create: if isEmailVerified()
+        && isValidId(ownerUid)
+        && (request.auth.uid == ownerUid || isSuperAdmin())
+        && isValidArcaConfig(incoming(), ownerUid)
+        && isTenantActive(ownerUid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(ownerUid)
+        && (request.auth.uid == ownerUid || isSuperAdmin())
+        && existing().ownerId == ownerUid
+        && isTenantActive(ownerUid)
+        && isValidArcaConfig(incoming(), ownerUid)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'cuit', 'razonSocial', 'fantasiaName', 'ivaCondition', 'pointOfSale',
+          'domicilioFiscal', 'ingresosBrutos', 'inicioActividades',
+          'defaultVatRate', 'concepto', 'environment', 'connectionMode',
+          'apiProviderId', 'apiProviderEndpoint',
+          'hasPrivateKey', 'hasCertificate', 'hasApiToken',
+          'certSubject', 'certSerial', 'certValidTo',
+          'lastTestOkAt', 'lastTestMessage', 'anonFinalConsumerLimit',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Server-Encrypted ARCA Private Key & API Token Vault (ciphertext envelopes only)
+    match /arcaSecrets/{ownerUid} {
+      allow get: if isEmailVerified()
+        && isValidId(ownerUid)
+        && (request.auth.uid == ownerUid || isEmployeeOfTenant(ownerUid) || isSuperAdmin())
+        && isTenantActive(ownerUid);
+      allow list: if false;
+      allow create: if isEmailVerified()
+        && isValidId(ownerUid)
+        && (request.auth.uid == ownerUid || isSuperAdmin())
+        && isValidArcaSecret(incoming(), ownerUid)
+        && isTenantActive(ownerUid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(ownerUid)
+        && (request.auth.uid == ownerUid || isSuperAdmin())
+        && existing().ownerId == ownerUid
+        && isTenantActive(ownerUid)
+        && isValidArcaSecret(incoming(), ownerUid)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'environment', 'encryptedKey', 'encryptedApiToken',
+          'certificatePem', 'certSubject', 'certSerial', 'certValidTo',
+          'apiProviderId', 'apiProviderEndpoint', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Independent AFIP/ARCA Fiscal Invoices & Credit Notes Ledger (immutable CAE & amounts, never mixed with posSales)
+    match /arcaInvoices/{invoiceId} {
+      allow get: if isEmailVerified()
+        && isValidId(invoiceId)
+        && (resource == null || (canAccessTenant(existing().ownerId) && isTenantActive(existing().ownerId)));
+      allow list: if isEmailVerified()
+        && canAccessTenant(existing().ownerId);
+      allow create: if isEmailVerified()
+        && isValidId(invoiceId)
+        && isValidArcaInvoice(incoming(), invoiceId)
+        && isTenantActive(incoming().ownerId)
+        && incoming().status == 'authorized'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(invoiceId)
+        && canAccessTenant(existing().ownerId)
+        && isTenantActive(existing().ownerId)
+        && isValidArcaInvoice(incoming(), invoiceId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().idempotencyKey == existing().idempotencyKey
+        && incoming().pointOfSale == existing().pointOfSale
+        && incoming().cbteTipo == existing().cbteTipo
+        && incoming().cbteNumero == existing().cbteNumero
+        && incoming().cae == existing().cae
+        && incoming().caeFchVto == existing().caeFchVto
+        && incoming().total == existing().total
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            existing().status == 'authorized'
+            && incoming().status == 'credited'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'creditNoteId', 'creditNoteNumber', 'updatedAt'])
+          ) ||
+          (
+            existing().stockUpdated == false
+            && incoming().stockUpdated == true
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['stockUpdated', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Independent AFIP/ARCA Fiscal Cash Register Shifts & Arqueos (strictly isolated from non-fiscal cashShifts)
+    match /arcaCashShifts/{shiftId} {
+      allow get: if isEmailVerified()
+        && isValidId(shiftId)
+        && (resource == null || (canAccessTenant(existing().ownerId) && isTenantActive(existing().ownerId)));
+      allow list: if isEmailVerified()
+        && canAccessTenant(existing().ownerId);
+      allow create: if isEmailVerified()
+        && isValidId(shiftId)
+        && isValidCashShiftRecord(incoming(), shiftId)
+        && isTenantActive(incoming().ownerId)
+        && incoming().status == 'open'
+        && incoming().closedAt == null
+        && incoming().countedCash == null
+        && incoming().difference == null
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(shiftId)
+        && canAccessTenant(existing().ownerId)
+        && isTenantActive(existing().ownerId)
+        && existing().status == 'open'
+        && isValidCashShiftRecord(incoming(), shiftId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            incoming().status == 'open'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['movements', 'summary', 'expectedCash', 'updatedAt'])
+          ) ||
+          (
+            incoming().status == 'closed'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'closedAt', 'movements', 'summary', 'expectedCash',
+              'countedCash', 'difference', 'denominationBreakdown', 'closingNotes',
+              'closedByUid', 'closedByName', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isEmailVerified()
+        && isValidId(shiftId)
+        && existing().ownerId == request.auth.uid
+        && isTenantActive(existing().ownerId);
+    }
+
+    // Authorized Devices & Terminals Registry per Tenant — auto-registered on first login, managed by owner or Super-Admin
+    match /tenantDevices/{deviceDocId} {
+      allow get: if isEmailVerified()
+        && isValidId(deviceDocId)
+        && (
+          isSuperAdmin()
+          || (resource != null && canAccessTenant(existing().ownerId) && isTenantActive(existing().ownerId))
+          || (resource == null && isActiveUser())
+        );
+      allow list: if isEmailVerified()
+        && (canAccessTenant(existing().ownerId) || isSuperAdmin());
+      allow create: if isEmailVerified()
+        && isValidId(deviceDocId)
+        && isValidTenantDevice(incoming(), deviceDocId)
+        && (canAccessTenant(incoming().ownerId) || isSuperAdmin())
+        && isTenantActive(incoming().ownerId)
+        && incoming().status == 'active'
+        && (incoming().isCustomNamed == false || incoming().ownerId == request.auth.uid || isSuperAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().lastSeenAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(deviceDocId)
+        && isValidTenantDevice(incoming(), deviceDocId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().deviceUuid == existing().deviceUuid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() ||
+          (
+            existing().ownerId == request.auth.uid
+            && isTenantActive(existing().ownerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'isCustomNamed', 'status', 'revokedAt', 'revokedByUid', 'notes',
+              'userAgent', 'os', 'browser', 'lastIp', 'lastActorUid', 'lastActorEmail', 'lastSeenAt', 'updatedAt'
+            ])
+          ) ||
+          (
+            canAccessTenant(existing().ownerId)
+            && isTenantActive(existing().ownerId)
+            && existing().status == 'active'
+            && incoming().status == 'active'
+            && incoming().name == existing().name
+            && incoming().isCustomNamed == existing().isCustomNamed
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'userAgent', 'os', 'browser', 'lastIp', 'lastActorUid', 'lastActorEmail', 'lastSeenAt', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isEmailVerified()
+        && isValidId(deviceDocId)
+        && (existing().ownerId == request.auth.uid || isSuperAdmin());
     }
   }
 }

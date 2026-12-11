@@ -133,6 +133,12 @@ interface PurchasesViewProps {
   onQuickCreateFromGlobalCatalog?: (
     wine: WineItem
   ) => Promise<WineItem | null> | WineItem | null;
+  aiQuota?: {
+    usedScans: number;
+    limit: number;
+    remaining: number;
+    isSuperAdmin?: boolean;
+  } | null;
 }
 
 function buildInitialTaxes(fromPurchase?: PurchaseRecord | null): DraftTaxConfig[] {
@@ -197,6 +203,7 @@ export default function PurchasesView({
   disablePhotoPurchaseImport,
   disableGlobalCatalog = false,
   onQuickCreateFromGlobalCatalog,
+  aiQuota,
 }: PurchasesViewProps) {
   useEffect(() => {
     if (disablePhotoPurchaseImport && activeSubTab === "scan_invoice") {
@@ -2458,6 +2465,7 @@ export default function PurchasesView({
             })
           }
           onApplyDraftToRegister={applyImportedPurchaseDraft}
+          aiQuota={aiQuota}
         />
       )}
 

@@ -4,19 +4,24 @@ import {
   Calendar,
   Check,
   CheckCircle2,
-  CreditCard,
+  Globe,
+  Landmark,
   Lock,
   Power,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Store,
   UserCheck,
   X,
 } from "lucide-react";
 import {
+  resetTenantMonthlyAiUsageBySuperAdmin,
+  subscribeAllCurrentMonthAiUsage,
   subscribeAllSaasTenants,
   subscribePlanRequests,
   updatePlanRequestBySuperAdmin,
@@ -24,25 +29,28 @@ import {
   subscribeSaasGlobalConfig,
   updateSaasGlobalConfig,
 } from "../lib/saasStore";
-import { formatFirestoreUserError } from "../lib/firebase";
+import { auth, formatFirestoreUserError } from "../lib/firebase";
 import { formatARS } from "../lib/storage";
 import {
+  computeExtendedExpirationIso,
   DEFAULT_GRANULAR_PERMISSIONS,
+  getCurrentArgentinaMonthKey,
   GRANULAR_MODULE_DEFINITIONS,
   getPlanPresetConfig,
   isTenantExpired,
-  SUPER_ADMIN_EMAIL,
-  type GranularPermissionsMap,
   type PlanRequest,
   type PlanRequestStatus,
   type SaasGlobalConfig,
   type SaasModuleFlags,
   type SaasPlanId,
   type SaasTenant,
+  type TenantAiUsage,
 } from "../types/saas";
+import GlobalModerationPanel from "./GlobalModerationPanel";
 
 interface SuperAdminViewProps {
   currentUserEmail: string;
+  isSuperAdminClaim: boolean;
 }
 
 const PLAN_LABELS: Record<SaasPlanId, string> = {
@@ -107,47 +115,25 @@ const MODULE_LABELS: Array<{
     title: "Módulo de Presupuestos",
     desc: "Habilita emisión de presupuestos (PDF/A4/80mm) y paso a Caja POS.",
   },
+  {
+    key: "auditTrail",
+    title: "Módulo de Auditoría y Dispositivos",
+    desc: "Habilita registro histórico de cambios y gestión de dispositivos autorizados.",
+  },
 ];
 
 export default function SuperAdminView({
   currentUserEmail,
+  isSuperAdminClaim,
 }: SuperAdminViewProps) {
-  const isAuthorized =
-    currentUserEmail.trim().toLowerCase() === SUPER_ADMIN_EMAIL;
+  const isAuthorized = Boolean(isSuperAdminClaim);
 
-  const [subTab, setSubTab] = useState<"tenants" | "requests" | "visitors">("tenants");
+  const [subTab, setSubTab] = useState<"tenants" | "requests" | "global_moderation">("tenants");
   const [tenants, setTenants] = useState<SaasTenant[]>([]);
   const [requests, setRequests] = useState<PlanRequest[]>([]);
-  const [visitors, setVisitors] = useState<Array<{
-    id: string;
-    ipOrId: string;
-    userAgent: string;
-    firstSeenAt: string;
-    lastSeenAt: string;
-    path: string;
-    blocked: boolean;
-  }>>(() => {
-    if (typeof localStorage === "undefined") return [];
-    try {
-      const raw = localStorage.getItem("cavascan_visitor_registry_v1");
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
-
-  const handleToggleVisitorBlock = (visitorId: string) => {
-    const next = visitors.map((v) => (v.id === visitorId ? { ...v, blocked: !v.blocked } : v));
-    setVisitors(next);
-    try {
-      localStorage.setItem("cavascan_visitor_registry_v1", JSON.stringify(next));
-    } catch {
-      // ignore
-    }
-    setFeedbackMsg("Estado de bloqueo del visitante actualizado.");
-  };
+  const currentMonthKey = useMemo(() => getCurrentArgentinaMonthKey(), []);
+  const [aiUsageByOwner, setAiUsageByOwner] = useState<Record<string, TenantAiUsage>>({});
+  const [resettingUsageUid, setResettingUsageUid] = useState<string | null>(null);
 
   const [loadingTenants, setLoadingTenants] = useState(true);
   const [loadingRequests, setLoadingRequests] = useState(true);
@@ -167,6 +153,15 @@ export default function SuperAdminView({
     disablePdfArticleImportGlobal: false,
     disablePhotoPurchaseImportGlobal: false,
     disableGlobalCatalogGlobal: false,
+    disableAuditPanelGlobal: false,
+    lockAuditPanelGlobal: false,
+    bankTransferHolder: "",
+    bankTransferCuit: "",
+    bankTransferBank: "",
+    bankTransferCbu: "",
+    bankTransferAlias: "",
+    bankTransferWhatsapp: "",
+    bankTransferInstructions: "",
     updatedAt: "",
   });
   const [savingGlobalConfig, setSavingGlobalConfig] = useState(false);
@@ -175,12 +170,22 @@ export default function SuperAdminView({
     setSavingGlobalConfig(true);
     setErrorMsg(null);
     try {
+      const lockedGlobal = Boolean(globalConfig.lockAuditPanelGlobal);
       await updateSaasGlobalConfig({
         disablePdfArticleImportGlobal: globalConfig.disablePdfArticleImportGlobal,
         disablePhotoPurchaseImportGlobal: globalConfig.disablePhotoPurchaseImportGlobal,
         disableGlobalCatalogGlobal: Boolean(globalConfig.disableGlobalCatalogGlobal),
+        disableAuditPanelGlobal: lockedGlobal ? false : Boolean(globalConfig.disableAuditPanelGlobal),
+        lockAuditPanelGlobal: lockedGlobal,
+        bankTransferHolder: globalConfig.bankTransferHolder ?? "",
+        bankTransferCuit: globalConfig.bankTransferCuit ?? "",
+        bankTransferBank: globalConfig.bankTransferBank ?? "",
+        bankTransferCbu: globalConfig.bankTransferCbu ?? "",
+        bankTransferAlias: globalConfig.bankTransferAlias ?? "",
+        bankTransferWhatsapp: globalConfig.bankTransferWhatsapp ?? "",
+        bankTransferInstructions: globalConfig.bankTransferInstructions ?? "",
       });
-      setFeedbackMsg("Configuración global de funciones guardada correctamente.");
+      setFeedbackMsg("Configuración global y políticas de auditoría guardadas correctamente.");
     } catch (err) {
       setErrorMsg(formatFirestoreUserError(err, "Error al guardar configuración global."));
     } finally {
@@ -232,11 +237,18 @@ export default function SuperAdminView({
       }
     );
 
+    const unsubAiUsage = subscribeAllCurrentMonthAiUsage(
+      currentMonthKey,
+      (usageMap) => setAiUsageByOwner(usageMap),
+      (err) => console.warn("AI usage subscription warning:", err)
+    );
+
     return () => {
       unsubTenants();
       unsubRequests();
+      unsubAiUsage();
     };
-  }, [isAuthorized]);
+  }, [currentMonthKey, isAuthorized]);
 
   useEffect(() => {
     if (!selectedTenantUid) {
@@ -306,6 +318,7 @@ export default function SuperAdminView({
       limite_productos: preset.limite_productos,
       limite_ventas_mes: preset.limite_ventas_mes,
       limite_empleados: preset.limite_empleados,
+      limite_escaneos_mes: preset.limite_escaneos_mes,
     });
   };
 
@@ -316,9 +329,10 @@ export default function SuperAdminView({
     setFeedbackMsg(null);
     try {
       const preset = getPlanPresetConfig(presetPlanId);
-      const nextExpDate = new Date();
-      nextExpDate.setDate(nextExpDate.getDate() + (presetPlanId === "trial" ? 14 : 30));
-      const nextExpIso = nextExpDate.toISOString().slice(0, 10);
+      const nextExpIso = computeExtendedExpirationIso(
+        draft.expiresAt,
+        presetPlanId === "trial" ? 14 : 30
+      );
       const approved: SaasTenant = {
         ...draft,
         status: "active",
@@ -328,6 +342,7 @@ export default function SuperAdminView({
         limite_productos: preset.limite_productos,
         limite_ventas_mes: preset.limite_ventas_mes,
         limite_empleados: preset.limite_empleados,
+        limite_escaneos_mes: preset.limite_escaneos_mes,
       };
       setDraft(approved);
       await updateSaasTenantBySuperAdmin(approved);
@@ -340,6 +355,23 @@ export default function SuperAdminView({
       );
     } finally {
       setSavingDraft(false);
+    }
+  };
+
+  const handleResetMonthlyAiUsage = async (ownerUid: string) => {
+    if (!ownerUid || resettingUsageUid) return;
+    setResettingUsageUid(ownerUid);
+    setErrorMsg(null);
+    setFeedbackMsg(null);
+    try {
+      await resetTenantMonthlyAiUsageBySuperAdmin(ownerUid, currentMonthKey);
+      setFeedbackMsg(`Consumo IA del mes ${currentMonthKey} reiniciado a 0.`);
+    } catch (err) {
+      setErrorMsg(
+        formatFirestoreUserError(err, "No se pudo reiniciar el consumo IA del comercio.")
+      );
+    } finally {
+      setResettingUsageUid(null);
     }
   };
 
@@ -380,18 +412,18 @@ export default function SuperAdminView({
 
   const handleActivatePlanFromRequest = async (req: PlanRequest) => {
     const matchedTenant = tenants.find(
-      (t) => t.ownerEmail.toLowerCase() === req.contactEmail.toLowerCase()
+      (t) =>
+        (req.applicantUid && t.ownerUid === req.applicantUid) ||
+        t.ownerEmail.toLowerCase() === req.contactEmail.toLowerCase()
     );
     if (!matchedTenant) {
       setErrorMsg(
-        `El usuario ${req.contactEmail} todavía no inició sesión con Google en CavaScan. Pedile que ingrese primero y luego aplicá el plan.`
+        `El usuario ${req.contactEmail} todavía no inició sesión con Google en CavaScan. Pedile que ingrese primero y luego aprobá la transferencia.`
       );
       return;
     }
     const preset = getPlanPresetConfig(req.planId);
-    const nextExpDate = new Date();
-    nextExpDate.setDate(nextExpDate.getDate() + 30);
-    const nextExpIso = nextExpDate.toISOString().slice(0, 10);
+    const nextExpIso = computeExtendedExpirationIso(matchedTenant.expiresAt, 30);
 
     setErrorMsg(null);
     setFeedbackMsg(null);
@@ -406,20 +438,21 @@ export default function SuperAdminView({
         limite_productos: preset.limite_productos,
         limite_ventas_mes: preset.limite_ventas_mes,
         limite_empleados: preset.limite_empleados,
+        limite_escaneos_mes: preset.limite_escaneos_mes,
       });
       await updatePlanRequestBySuperAdmin(
         req.id,
         "activated",
-        `Plan ${req.planName} activado hasta ${nextExpIso}`
+        `Transferencia aprobada · Plan ${req.planName} activo hasta ${nextExpIso}`
       );
       setSelectedTenantUid(matchedTenant.ownerUid);
       setSubTab("tenants");
       setFeedbackMsg(
-        `Plan ${req.planName} activado para ${matchedTenant.ownerEmail} hasta ${nextExpIso}.`
+        `Transferencia aprobada: ${req.planName} activo para ${matchedTenant.ownerEmail} hasta ${nextExpIso}.`
       );
     } catch (err) {
       setErrorMsg(
-        formatFirestoreUserError(err, "No se pudo activar el plan en la cuenta.")
+        formatFirestoreUserError(err, "No se pudo aprobar la transferencia en la cuenta.")
       );
     }
   };
@@ -475,19 +508,15 @@ export default function SuperAdminView({
           </button>
           <button
             type="button"
-            onClick={() => setSubTab("visitors")}
+            onClick={() => setSubTab("global_moderation")}
             className={`min-h-[40px] px-3.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
-              subTab === "visitors"
+              subTab === "global_moderation"
                 ? "bg-white text-[#171412] shadow-sm"
                 : "text-[#6E655F] hover:text-[#171412]"
             }`}
           >
-            <span>Visitantes ({visitors.length})</span>
-            {visitors.filter((v) => v.blocked).length > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-[#B91C1C] text-white text-[10px] font-mono">
-                {visitors.filter((v) => v.blocked).length}
-              </span>
-            )}
+            <Globe className="w-3.5 h-3.5 text-[#7A1C2E]" />
+            <span>Base Global (Moderación)</span>
           </button>
         </div>
       </div>
@@ -631,6 +660,168 @@ export default function SuperAdminView({
               </span>
             </div>
           </label>
+
+          <label className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer ${
+            globalConfig.lockAuditPanelGlobal
+              ? "border-[#E6DFD5] bg-[#F3EFEA] opacity-60 cursor-not-allowed"
+              : "border-[#E6DFD5] bg-[#FAF8F5]"
+          }`}>
+            <input
+              type="checkbox"
+              disabled={Boolean(globalConfig.lockAuditPanelGlobal)}
+              checked={!globalConfig.lockAuditPanelGlobal && Boolean(globalConfig.disableAuditPanelGlobal)}
+              onChange={(e) =>
+                setGlobalConfig({ ...globalConfig, disableAuditPanelGlobal: e.target.checked })
+              }
+              className="w-4 h-4 rounded text-[#7A1C2E] focus:ring-[#7A1C2E]"
+            />
+            <div className="flex flex-col">
+              <span className="text-xs font-semibold text-[#171412]">
+                Desactivar Panel de Auditoría (Global)
+              </span>
+              <span className="text-[10px] text-[#6E655F]">
+                Oculta el panel de Auditoría y Dispositivos a todos los comercios (salvo bloqueo obligatorio).
+              </span>
+            </div>
+          </label>
+
+          <label className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer sm:col-span-2 ${
+            globalConfig.lockAuditPanelGlobal
+              ? "border-[#7A1C2E]/40 bg-[#FDF8F8]"
+              : "border-[#E6DFD5] bg-[#FAF8F5]"
+          }`}>
+            <input
+              type="checkbox"
+              checked={Boolean(globalConfig.lockAuditPanelGlobal)}
+              onChange={(e) =>
+                setGlobalConfig({
+                  ...globalConfig,
+                  lockAuditPanelGlobal: e.target.checked,
+                  disableAuditPanelGlobal: e.target.checked ? false : globalConfig.disableAuditPanelGlobal,
+                })
+              }
+              className="w-4 h-4 rounded text-[#7A1C2E] focus:ring-[#7A1C2E]"
+            />
+            <div className="flex flex-col">
+              <span className="text-xs font-semibold text-[#171412] flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                Evitar deshabilitar Panel de Auditoría y Dispositivos (Bloqueo Global)
+              </span>
+              <span className="text-[10px] text-[#6E655F]">
+                Garantiza que ningún comercio ni configuración secundaria pueda desactivar o esconder el historial de auditoría y dispositivos.
+              </span>
+            </div>
+          </label>
+        </div>
+
+        {/* Bank Transfer Details for SaaS Plan Payments */}
+        <div className="pt-3 border-t border-[#F2EEE8] flex flex-col gap-3">
+          <div className="flex items-center gap-2">
+            <Landmark className="w-4 h-4 text-[#7A1C2E]" />
+            <div>
+              <h4 className="text-xs font-bold text-[#171412] uppercase tracking-wider">
+                Datos Bancarios para Cobro por Transferencia (Visibles en Alta y Renovación)
+              </h4>
+              <p className="text-[11px] text-[#6E655F]">
+                Los clientes verán este CBU/Alias al contratar o renovar su plan antes de enviar su comprobante para tu aprobación.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            <div>
+              <label className="text-[11px] font-semibold text-[#171412] block mb-1">
+                Titular de la cuenta
+              </label>
+              <input
+                type="text"
+                maxLength={120}
+                value={globalConfig.bankTransferHolder ?? ""}
+                onChange={(e) => setGlobalConfig({ ...globalConfig, bankTransferHolder: e.target.value })}
+                placeholder="Ej: Gonzalo Hidalgo"
+                className="w-full min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs focus:outline-none focus:border-[#7A1C2E]"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-semibold text-[#171412] block mb-1">
+                CUIT / CUIL
+              </label>
+              <input
+                type="text"
+                maxLength={32}
+                value={globalConfig.bankTransferCuit ?? ""}
+                onChange={(e) => setGlobalConfig({ ...globalConfig, bankTransferCuit: e.target.value })}
+                placeholder="Ej: 20-12345678-9"
+                className="w-full min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono focus:outline-none focus:border-[#7A1C2E]"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-semibold text-[#171412] block mb-1">
+                Banco / Billetera Virtual
+              </label>
+              <input
+                type="text"
+                maxLength={120}
+                value={globalConfig.bankTransferBank ?? ""}
+                onChange={(e) => setGlobalConfig({ ...globalConfig, bankTransferBank: e.target.value })}
+                placeholder="Ej: Banco Galicia / Mercado Pago"
+                className="w-full min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs focus:outline-none focus:border-[#7A1C2E]"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-semibold text-[#171412] block mb-1">
+                CBU / CVU
+              </label>
+              <input
+                type="text"
+                maxLength={40}
+                value={globalConfig.bankTransferCbu ?? ""}
+                onChange={(e) => setGlobalConfig({ ...globalConfig, bankTransferCbu: e.target.value })}
+                placeholder="22 dígitos"
+                className="w-full min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono focus:outline-none focus:border-[#7A1C2E]"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-semibold text-[#171412] block mb-1">
+                Alias
+              </label>
+              <input
+                type="text"
+                maxLength={80}
+                value={globalConfig.bankTransferAlias ?? ""}
+                onChange={(e) => setGlobalConfig({ ...globalConfig, bankTransferAlias: e.target.value })}
+                placeholder="Ej: CAVASCAN.SAAS"
+                className="w-full min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono focus:outline-none focus:border-[#7A1C2E]"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-semibold text-[#171412] block mb-1">
+                WhatsApp para comprobantes
+              </label>
+              <input
+                type="text"
+                maxLength={40}
+                value={globalConfig.bankTransferWhatsapp ?? ""}
+                onChange={(e) => setGlobalConfig({ ...globalConfig, bankTransferWhatsapp: e.target.value })}
+                placeholder="Ej: +54 9 11 5555-1234"
+                className="w-full min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono focus:outline-none focus:border-[#7A1C2E]"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="text-[11px] font-semibold text-[#171412] block mb-1">
+              Instrucciones adicionales para el cliente (opcional)
+            </label>
+            <input
+              type="text"
+              maxLength={500}
+              value={globalConfig.bankTransferInstructions ?? ""}
+              onChange={(e) => setGlobalConfig({ ...globalConfig, bankTransferInstructions: e.target.value })}
+              placeholder="Ej: Indicá el nombre de tu comercio en el concepto y enviá el comprobante por WhatsApp para activación inmediata."
+              className="w-full min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs focus:outline-none focus:border-[#7A1C2E]"
+            />
+          </div>
         </div>
       </div>
 
@@ -716,6 +907,9 @@ export default function SuperAdminView({
                           </span>
                           <span>· {t.limite_productos} prod</span>
                           <span>· {t.limite_empleados} emp</span>
+                          <span>
+                            · {aiUsageByOwner[t.ownerUid]?.usedScans ?? 0}/{t.limite_escaneos_mes} IA
+                          </span>
                         </div>
                       </div>
                       <span
@@ -989,71 +1183,137 @@ export default function SuperAdminView({
                   </div>
                 </div>
 
-                {/* Numeric Limits */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="text-xs font-semibold text-[#171412] block mb-1">
-                      Límite de productos
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={100000}
-                      value={draft.limite_productos}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          limite_productos: Math.max(
-                            0,
-                            Math.round(Number(e.target.value) || 0)
-                          ),
-                        })
-                      }
-                      className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#7A1C2E]"
-                    />
+                {/* Numeric Limits + Monthly AI Quota Meter */}
+                <div className="flex flex-col gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div>
+                      <label className="text-xs font-semibold text-[#171412] block mb-1">
+                        Límite de productos
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100000}
+                        value={draft.limite_productos}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            limite_productos: Math.max(
+                              0,
+                              Math.round(Number(e.target.value) || 0)
+                            ),
+                          })
+                        }
+                        className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#7A1C2E]"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs font-semibold text-[#171412] block mb-1">
+                        Límite ventas / mes
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={1000000}
+                        value={draft.limite_ventas_mes}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            limite_ventas_mes: Math.max(
+                              0,
+                              Math.round(Number(e.target.value) || 0)
+                            ),
+                          })
+                        }
+                        className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#7A1C2E]"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs font-semibold text-[#171412] block mb-1">
+                        Límite de empleados
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={500}
+                        value={draft.limite_empleados}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            limite_empleados: Math.max(
+                              0,
+                              Math.round(Number(e.target.value) || 0)
+                            ),
+                          })
+                        }
+                        className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#7A1C2E]"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs font-semibold text-[#171412] block mb-1">
+                        Escaneos IA / mes
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100000}
+                        value={draft.limite_escaneos_mes}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            limite_escaneos_mes: Math.max(
+                              0,
+                              Math.round(Number(e.target.value) || 0)
+                            ),
+                          })
+                        }
+                        className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#7A1C2E]"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="text-xs font-semibold text-[#171412] block mb-1">
-                      Límite ventas / mes
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={1000000}
-                      value={draft.limite_ventas_mes}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          limite_ventas_mes: Math.max(
-                            0,
-                            Math.round(Number(e.target.value) || 0)
-                          ),
-                        })
-                      }
-                      className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#7A1C2E]"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs font-semibold text-[#171412] block mb-1">
-                      Límite de empleados
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={500}
-                      value={draft.limite_empleados}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          limite_empleados: Math.max(
-                            0,
-                            Math.round(Number(e.target.value) || 0)
-                          ),
-                        })
-                      }
-                      className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#7A1C2E]"
-                    />
-                  </div>
+
+                  {(() => {
+                    const usage = aiUsageByOwner[draft.ownerUid];
+                    const used = usage?.usedScans ?? 0;
+                    const limit = Math.max(0, draft.limite_escaneos_mes || 0);
+                    const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : used > 0 ? 100 : 0;
+                    return (
+                      <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex flex-col gap-1 min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <Sparkles className="w-4 h-4 text-[#7A1C2E] shrink-0" />
+                            <span className="text-xs font-semibold text-[#171412]">
+                              Consumo IA del mes ({currentMonthKey}):{" "}
+                              <span className="font-mono font-bold text-[#7A1C2E] tabular-nums">
+                                {used} / {limit}
+                              </span>{" "}
+                              escaneos
+                            </span>
+                          </div>
+                          <div className="w-full h-2 rounded-full bg-[#E6DFD5] overflow-hidden">
+                            <div
+                              className={`h-full transition-all ${
+                                pct >= 100 ? "bg-[#B91C1C]" : pct >= 85 ? "bg-[#B45309]" : "bg-[#7A1C2E]"
+                              }`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <p className="text-[11px] text-[#6E655F] font-mono">
+                            Etiquetas: {usage?.labelScans ?? 0} · Págs. lista: {usage?.listPagesScanned ?? 0} · Págs. factura: {usage?.invoicePagesScanned ?? 0}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={resettingUsageUid === draft.ownerUid || used === 0}
+                          onClick={() => void handleResetMonthlyAiUsage(draft.ownerUid)}
+                          className="min-h-[36px] px-3 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
+                        >
+                          <RotateCcw className={`w-3.5 h-3.5 ${resettingUsageUid === draft.ownerUid ? "animate-spin" : ""}`} />
+                          <span>Resetear consumo mes</span>
+                        </button>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Per-Tenant Scan / Import Disabling */}
@@ -1103,6 +1363,70 @@ export default function SuperAdminView({
                   </div>
                 </div>
 
+                {/* Super-Admin Governance: Audit Panel Disable / Mandatory Lock */}
+                <div className="flex flex-col gap-2 pt-2 border-t border-[#E6DFD5]">
+                  <h3 className="text-xs font-bold text-[#171412] uppercase tracking-wider flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                    Gobernanza de Auditoría y Dispositivos (Control Súper-Admin)
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className={`flex items-center gap-2.5 p-3 rounded-xl border cursor-pointer ${
+                      draft.lockAuditPanel || globalConfig.lockAuditPanelGlobal
+                        ? "border-[#E6DFD5] bg-[#F3EFEA] opacity-60 cursor-not-allowed"
+                        : "border-[#E6DFD5] bg-[#FAF8F5]"
+                    }`}>
+                      <input
+                        type="checkbox"
+                        disabled={Boolean(draft.lockAuditPanel || globalConfig.lockAuditPanelGlobal)}
+                        checked={!draft.lockAuditPanel && !globalConfig.lockAuditPanelGlobal && Boolean(draft.disableAuditPanel)}
+                        onChange={(e) => setDraft({ ...draft, disableAuditPanel: e.target.checked })}
+                        className="w-4 h-4 rounded text-[#7A1C2E] focus:ring-[#7A1C2E]"
+                      />
+                      <div className="flex flex-col">
+                        <span className="text-xs font-semibold text-[#171412]">Desactivar Panel de Auditoría</span>
+                        <span className="text-[10px] text-[#6E655F]">
+                          Oculta los paneles de auditoría y dispositivos para este comercio
+                        </span>
+                      </div>
+                    </label>
+
+                    <label className={`flex items-center gap-2.5 p-3 rounded-xl border cursor-pointer ${
+                      draft.lockAuditPanel || globalConfig.lockAuditPanelGlobal
+                        ? "border-[#7A1C2E]/40 bg-[#FDF8F8]"
+                        : "border-[#E6DFD5] bg-[#FAF8F5]"
+                    }`}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(draft.lockAuditPanel)}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            lockAuditPanel: e.target.checked,
+                            disableAuditPanel: e.target.checked ? false : draft.disableAuditPanel,
+                            modules: e.target.checked
+                              ? { ...draft.modules, auditTrail: true }
+                              : draft.modules,
+                          })
+                        }
+                        className="w-4 h-4 rounded text-[#7A1C2E] focus:ring-[#7A1C2E]"
+                      />
+                      <div className="flex flex-col">
+                        <span className="text-xs font-semibold text-[#171412] flex items-center gap-1">
+                          <Lock className="w-3 h-3 text-[#7A1C2E]" />
+                          Evitar deshabilitar el panel
+                        </span>
+                        <span className="text-[10px] text-[#6E655F]">
+                          Bloquea la auditoría como obligatoria (no puede ocultarse ni desactivarse)
+                        </span>
+                      </div>
+                    </label>
+                  </div>
+
+                  <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3 py-2 text-[11px] text-[#6E655F]">
+                    Aislamiento estricto activo: el panel de plataforma administra licencias, límites y moderación global sin leer dispositivos ni auditoría privada del comercio.
+                  </div>
+                </div>
+
                 {/* Notes */}
                 <div>
                   <label className="text-xs font-semibold text-[#171412] block mb-1">
@@ -1115,7 +1439,7 @@ export default function SuperAdminView({
                     onChange={(e) =>
                       setDraft({ ...draft, notes: e.target.value })
                     }
-                    placeholder="Ej: Abonó por Mercado Pago hasta fin de mes..."
+                    placeholder="Ej: Abonó por transferencia bancaria hasta fin de mes..."
                     className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm focus:outline-none focus:border-[#7A1C2E]"
                   />
                 </div>
@@ -1147,7 +1471,9 @@ export default function SuperAdminView({
             )}
           </div>
         </div>
-      ) : subTab === "requests" ? (
+      ) : subTab === "global_moderation" ? (
+        <GlobalModerationPanel actorUid={auth.currentUser?.uid || ""} />
+      ) : (
         /* Plan Requests Tab */
         <div className="bg-white border border-[#E6DFD5] rounded-2xl overflow-hidden">
           {loadingRequests ? (
@@ -1156,7 +1482,7 @@ export default function SuperAdminView({
             </div>
           ) : requests.length === 0 ? (
             <div className="p-8 text-center text-sm text-[#6E655F]">
-              Todavía no ingresaron solicitudes desde la landing comercial.
+              Todavía no ingresaron solicitudes de alta o renovación por transferencia.
             </div>
           ) : (
             <div className="divide-y divide-[#F2EEE8]">
@@ -1173,8 +1499,8 @@ export default function SuperAdminView({
                       <span className="text-xs font-semibold text-[#7A1C2E]">
                         · {req.planName} ({formatARS(req.monthlyPriceArs)}/mes)
                       </span>
-                      <span className="text-[11px] font-mono text-[#6E655F]">
-                        · {req.paymentGateway}
+                      <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[#FAF8F5] border border-[#E6DFD5] text-[#6E655F]">
+                        {req.paymentGateway === "transferencia" ? "Transferencia Bancaria" : req.paymentGateway}
                       </span>
                     </div>
                     <p className="text-xs text-[#6E655F]">
@@ -1182,6 +1508,20 @@ export default function SuperAdminView({
                       · WhatsApp:{" "}
                       <strong className="text-[#171412]">{req.whatsapp}</strong>
                     </p>
+                    {(req.transferSenderName || req.transferReference) && (
+                      <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[11px]">
+                        {req.transferSenderName && (
+                          <span className="px-2 py-0.5 rounded bg-[#ECFDF5] text-[#065F46] font-medium">
+                            Titular: {req.transferSenderName}
+                          </span>
+                        )}
+                        {req.transferReference && (
+                          <span className="px-2 py-0.5 rounded bg-[#FAF8F5] border border-[#E6DFD5] text-[#171412] font-mono font-semibold">
+                            Comprobante: {req.transferReference}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     {req.notes && (
                       <p className="text-xs text-[#6E655F] italic">
                         Nota: {req.notes}
@@ -1213,70 +1553,9 @@ export default function SuperAdminView({
                       className="min-h-[38px] px-3.5 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
                     >
                       <UserCheck className="w-3.5 h-3.5" />
-                      <span>Activar plan (30 días)</span>
+                      <span>Aprobar transferencia (+30 días)</span>
                     </button>
                   </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : (
-        /* Visitors Real-Time Tracking & Blocking Tab */
-        <div className="bg-white border border-[#E6DFD5] rounded-2xl overflow-hidden p-5 flex flex-col gap-4">
-          <div className="flex items-center justify-between gap-2 border-b border-[#E6DFD5] pb-3">
-            <div>
-              <h2 className="font-serif text-xl font-semibold text-[#171412]">
-                Visitantes en tiempo real y Control de Bloqueo
-              </h2>
-              <p className="text-xs text-[#6E655F]">
-                Registro en tiempo real de visitantes y visitantes en modo solo lectura. Podés bloquear cualquier acceso instantáneamente.
-              </p>
-            </div>
-            <span className="px-2.5 py-1 rounded-lg bg-[#FAF8F5] border border-[#E6DFD5] text-xs font-mono font-bold text-[#171412]">
-              {visitors.length} {visitors.length === 1 ? "visitante" : "visitantes"}
-            </span>
-          </div>
-
-          {visitors.length === 0 ? (
-            <p className="text-xs text-[#6E655F] py-6 text-center">
-              No hay visitantes activos registrados en este momento.
-            </p>
-          ) : (
-            <div className="divide-y divide-[#F2EEE8]">
-              {visitors.map((vis) => (
-                <div key={vis.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex flex-col gap-0.5 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-mono font-bold text-[#171412]">
-                        {vis.ipOrId}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                          vis.blocked
-                            ? "bg-[#FEF2F2] text-[#B91C1C]"
-                            : "bg-[#ECFDF5] text-[#1E6B43]"
-                        }`}
-                      >
-                        {vis.blocked ? "BLOQUEADO" : "ACTIVO / SOLO LECTURA"}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-[#6E655F] font-mono truncate">
-                      {vis.userAgent} · Ruta: {vis.path}
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => handleToggleVisitorBlock(vis.id)}
-                    className={`min-h-[36px] px-3.5 rounded-xl border text-xs font-semibold transition-colors ${
-                      vis.blocked
-                        ? "border-[#1E6B43] bg-[#1E6B43] text-white hover:bg-[#165434]"
-                        : "border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C] hover:bg-[#FEE2E2]"
-                    }`}
-                  >
-                    {vis.blocked ? "Desbloquear acceso" : "Bloquear acceso"}
-                  </button>
                 </div>
               ))}
             </div>

@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteField,
   doc,
   getDoc,
   getDocFromCache,
@@ -125,7 +126,7 @@ function utf8ByteLength(str: string): number {
   return utf8Encoder ? utf8Encoder.encode(str).length : str.length;
 }
 
-function clampString(val: unknown, maxBytes: number): string {
+export function clampString(val: unknown, maxBytes: number): string {
   if (typeof val !== "string") return "";
   let out = val.trim();
   if (out.length === 0 || maxBytes <= 0) return "";
@@ -139,14 +140,14 @@ function clampString(val: unknown, maxBytes: number): string {
   return out;
 }
 
-function clampNumberOrNull(val: unknown): number | null {
+export function clampNumberOrNull(val: unknown): number | null {
   if (val === null || val === undefined || val === "") return null;
   const num = Number(val);
   if (!Number.isFinite(num) || num < 0) return null;
   return Math.min(1_000_000_000, Math.round(num * 100) / 100);
 }
 
-function timestampToIso(val: unknown, fallbackIso?: string): string {
+export function timestampToIso(val: unknown, fallbackIso?: string): string {
   if (val instanceof Timestamp) {
     return val.toDate().toISOString();
   }
@@ -374,7 +375,7 @@ async function normalizeWinePayload(
             ? Number(wine.cantidad)
             : 1;
         const safeCantidad = Number.isFinite(rawNum)
-          ? Math.min(100_000, Math.max(0, Math.round(rawNum)))
+          ? Math.min(100_000, Math.max(-100_000, Math.round(rawNum)))
           : 0;
         return safeCantidad;
       })(),
@@ -393,9 +394,9 @@ async function normalizeWinePayload(
             ? Number(wine.cantidad)
             : 1;
         const safeCantidad = Number.isFinite(rawNum)
-          ? Math.min(100_000, Math.max(0, Math.round(rawNum)))
+          ? Math.min(100_000, Math.max(-100_000, Math.round(rawNum)))
           : 0;
-        return safeCantidad === 0 ? true : Boolean(wine.outOfStock);
+        return safeCantidad <= 0 ? true : Boolean(wine.outOfStock);
       })(),
       codigoBarra: clampString(wine.codigoBarra ?? "", 64),
       codigoBarraCaja: clampString(wine.codigoBarraCaja ?? "", 64),
@@ -464,7 +465,7 @@ function docToWineItem(data: Record<string, unknown>): WineItem {
     precioEtiqueta: typeof data.precioEtiqueta === "number" ? data.precioEtiqueta : null,
     cantidad:
       typeof data.cantidad === "number" && Number.isFinite(data.cantidad)
-        ? Math.max(0, Math.round(data.cantidad))
+        ? Math.min(100_000, Math.max(-100_000, Math.round(data.cantidad)))
         : 1,
     fuentePrecio: String(data.fuentePrecio || ""),
     productoUrl: String(data.productoUrl || ""),
@@ -479,7 +480,7 @@ function docToWineItem(data: Record<string, unknown>): WineItem {
     outOfStock:
       (typeof data.cantidad === "number" &&
       Number.isFinite(data.cantidad) &&
-      Math.max(0, Math.round(data.cantidad)) === 0) ||
+      Math.round(data.cantidad) <= 0) ||
       Boolean(data.outOfStock),
     ...(codigoBarra ? { codigoBarra } : {}),
     ...(codigoBarraCaja ? { codigoBarraCaja } : {}),
@@ -564,15 +565,19 @@ const ALLOWED_WINE_DOC_KEYS = new Set<string>([
 function buildWineUpdatePayload(
   existingData: Record<string, unknown> | undefined,
   mutableFields: Record<string, unknown>,
-  fallbackScannedAt: unknown
+  fallbackScannedAt: unknown,
+  expectedId?: string
 ): Record<string, unknown> {
   const needsCreatedAtHeal =
     !existingData || !isFirestoreTimestampValue(existingData.createdAt);
   const needsScannedAtHeal =
     !existingData || !isValidScannedAtString(existingData.scannedAt);
+  const needsIdHeal =
+    Boolean(expectedId) && (!existingData || existingData.id !== expectedId);
 
   // Guarantee all required string fields exist with default values if existing doc missed them
   const baseFill: Record<string, unknown> = {};
+  const legacyCleanup: Record<string, unknown> = {};
   if (existingData) {
     if (typeof existingData.scannedImageDataUrl !== "string" && !("scannedImageDataUrl" in mutableFields)) {
       baseFill.scannedImageDataUrl = "";
@@ -595,11 +600,18 @@ function buildWineUpdatePayload(
     if (typeof existingData.activeImage !== "string" && !("activeImage" in mutableFields)) {
       baseFill.activeImage = "scanned";
     }
+    for (const key of Object.keys(existingData)) {
+      if (!ALLOWED_WINE_DOC_KEYS.has(key)) {
+        legacyCleanup[key] = deleteField();
+      }
+    }
   }
 
   return {
+    ...legacyCleanup,
     ...baseFill,
     ...mutableFields,
+    ...(needsIdHeal && expectedId ? { id: expectedId } : {}),
     ...(needsCreatedAtHeal ? { createdAt: serverTimestamp() } : {}),
     ...(needsScannedAtHeal ? { scannedAt: fallbackScannedAt } : {}),
     updatedAt: serverTimestamp(),
@@ -612,33 +624,47 @@ function summarizeExistingWineDiag(
   expectedUid: string,
   incomingFields?: Record<string, unknown>
 ): string {
-  if (!existingData) return "existing=none";
-  const keys = Object.keys(existingData);
-  const extraKeys = keys.filter((k) => !ALLOWED_WINE_DOC_KEYS.has(k));
-  const incExtraKeys = incomingFields
-    ? Object.keys(incomingFields).filter((k) => !ALLOWED_WINE_DOC_KEYS.has(k))
-    : [];
-  const incTipo = incomingFields ? String(incomingFields.tipo ?? "") : "";
-  const incNotas = incomingFields ? String(incomingFields.notas ?? "") : "";
-  const incCant = incomingFields ? incomingFields.cantidad : undefined;
+  const existingParts = existingData
+    ? (() => {
+        const keys = Object.keys(existingData);
+        const extraKeys = keys.filter((k) => !ALLOWED_WINE_DOC_KEYS.has(k));
+        return [
+          `exIdMatch=${existingData.id === expectedId}`,
+          `exOwnerMatch=${existingData.ownerId === expectedUid}`,
+          `exCreatedTs=${isFirestoreTimestampValue(existingData.createdAt)}`,
+          `exScannedOk=${isValidScannedAtString(existingData.scannedAt)}`,
+          `extraKeys=${extraKeys.length > 0 ? extraKeys.slice(0, 5).join("|") : "0"}`,
+        ];
+      })()
+    : ["existing=none"];
+
+  if (!incomingFields) {
+    return existingParts.join(",");
+  }
+
+  const incExtraKeys = Object.keys(incomingFields).filter((k) => !ALLOWED_WINE_DOC_KEYS.has(k));
+  const incNombre = String(incomingFields.nombre ?? "");
+  const incTipo = String(incomingFields.tipo ?? "");
+  const incNotas = String(incomingFields.notas ?? "");
+  const incCant = incomingFields.cantidad;
+  const incUnid = incomingFields.unidadesPorCaja;
+  const incSupIds = Array.isArray(incomingFields.supplierIds) ? incomingFields.supplierIds : [];
+  const incSupNames = Array.isArray(incomingFields.supplierNames) ? incomingFields.supplierNames : [];
   return [
-    `exIdMatch=${existingData.id === expectedId}`,
-    `exOwnerMatch=${existingData.ownerId === expectedUid}`,
-    `exCreatedTs=${isFirestoreTimestampValue(existingData.createdAt)}`,
-    `exScannedOk=${isValidScannedAtString(existingData.scannedAt)}`,
-    `extraKeys=${extraKeys.length > 0 ? extraKeys.slice(0, 5).join("|") : "0"}`,
-    ...(incomingFields
-      ? [
-          `incExtra=${incExtraKeys.length > 0 ? incExtraKeys.slice(0, 5).join("|") : "0"}`,
-          `incTipoB=${utf8ByteLength(incTipo)}`,
-          `incNotasB=${utf8ByteLength(incNotas)}`,
-          `incCantInt=${typeof incCant === "number" && Number.isInteger(incCant)}`,
-        ]
-      : []),
+    ...existingParts,
+    `incExtra=${incExtraKeys.length > 0 ? incExtraKeys.slice(0, 5).join("|") : "0"}`,
+    `incNombreL=${incNombre.length}`,
+    `incTipoB=${utf8ByteLength(incTipo)}`,
+    `incNotasB=${utf8ByteLength(incNotas)}`,
+    `incCantInt=${typeof incCant === "number" && Number.isInteger(incCant)}`,
+    `incUnidInt=${typeof incUnid === "number" && Number.isInteger(incUnid)}`,
+    `incImgB=${utf8ByteLength(String(incomingFields.scannedImageDataUrl ?? ""))}/${utf8ByteLength(String(incomingFields.storeImageDataUrl ?? ""))}`,
+    `incArr=${Array.isArray(incomingFields.variants) ? incomingFields.variants.length : 0}/${Array.isArray(incomingFields.priceHistory) ? incomingFields.priceHistory.length : 0}`,
+    `incSup=${incSupIds.length}/${incSupNames.length}`,
   ].join(",");
 }
 
-async function readWineDocPreferServer(
+export async function readWineDocPreferServer(
   ref: ReturnType<typeof doc>
 ) {
   try {
@@ -666,17 +692,28 @@ async function readWineDocCacheFirst(
   return { snap: serverSnap, fromCache: false };
 }
 
-async function doesDocExistCacheFirst(
-  ref: ReturnType<typeof doc>
-): Promise<boolean> {
-  try {
-    const cached = await getDocFromCache(ref);
-    if (cached.exists()) return true;
-  } catch {
-    // Fall back to standard getDoc on cache miss
+export async function readDocWithMode(
+  ref: ReturnType<typeof doc>,
+  preferServer: boolean
+) {
+  if (preferServer) {
+    return await readWineDocPreferServer(ref);
   }
-  const snap = await getDoc(ref);
-  return snap.exists();
+  const { snap } = await readWineDocCacheFirst(ref);
+  return snap;
+}
+
+export async function withServerRecheck<T>(
+  runner: (preferServer: boolean) => Promise<T>
+): Promise<T> {
+  try {
+    return await runner(false);
+  } catch (err) {
+    if (isFirestoreOfflineError(err) || isFirestoreQuotaError(err)) {
+      throw err;
+    }
+    return await runner(true);
+  }
 }
 
 export async function createWineInFirestore(uid: string, wine: WineItem): Promise<void> {
@@ -722,7 +759,7 @@ export async function createWineInFirestore(uid: string, wine: WineItem): Promis
           const existingData = serverSnap.data() as Record<string, unknown> | undefined;
           await updateDoc(
             ref,
-            buildWineUpdatePayload(existingData, mutableFields, fields.scannedAt)
+            buildWineUpdatePayload(existingData, mutableFields, fields.scannedAt, id)
           );
         } else {
           stage = "create_set";
@@ -731,7 +768,12 @@ export async function createWineInFirestore(uid: string, wine: WineItem): Promis
       }
       void syncWineStockToPublishedCatalogs(uid, stockSyncPayload);
     } catch (error) {
-      const diag = `stage=${stage},ownerMatch=${auth.currentUser?.uid === uid},verified=${Boolean(auth.currentUser?.emailVerified)},tipoLen=${String(fields.tipo || "").length},cant=${String(fields.cantidad)},hist=${Array.isArray(fields.priceHistory) ? fields.priceHistory.length : 0}`;
+      const diag = [
+        `stage=${stage}`,
+        `ownerMatch=${auth.currentUser?.uid === uid}`,
+        `verified=${Boolean(auth.currentUser?.emailVerified)}`,
+        summarizeExistingWineDiag(undefined, id, uid, fields),
+      ].join(",");
       const wrappedError =
         error instanceof Error
           ? new Error(`${error.message} [${diag}]`)
@@ -769,6 +811,7 @@ export async function updateWineInFirestore(uid: string, wine: WineItem): Promis
       const { snap, fromCache } = await readWineDocCacheFirst(ref);
       if (!snap.exists()) {
         stage = "create_missing";
+        existingDiag = summarizeExistingWineDiag(undefined, id, uid, fields);
         try {
           const batch = writeBatch(db);
           batch.set(ref, {
@@ -788,7 +831,7 @@ export async function updateWineInFirestore(uid: string, wine: WineItem): Promis
             existingDiag = summarizeExistingWineDiag(existingData, id, uid, fields);
             await updateDoc(
               ref,
-              buildWineUpdatePayload(existingData, mutableFields, fields.scannedAt)
+              buildWineUpdatePayload(existingData, mutableFields, fields.scannedAt, id)
             );
           } else {
             throw writeErr;
@@ -804,7 +847,7 @@ export async function updateWineInFirestore(uid: string, wine: WineItem): Promis
       try {
         await updateDoc(
           ref,
-          buildWineUpdatePayload(existingData, mutableFields, fields.scannedAt)
+          buildWineUpdatePayload(existingData, mutableFields, fields.scannedAt, id)
         );
       } catch (updateErr) {
         if (
@@ -831,7 +874,7 @@ export async function updateWineInFirestore(uid: string, wine: WineItem): Promis
           existingDiag = summarizeExistingWineDiag(serverData, id, uid, fields);
           await updateDoc(
             ref,
-            buildWineUpdatePayload(serverData, mutableFields, fields.scannedAt)
+            buildWineUpdatePayload(serverData, mutableFields, fields.scannedAt, id)
           );
         }
       }
@@ -889,6 +932,301 @@ export async function batchUpdateWinePricesInFirestore(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, "wines");
   }
+}
+
+export interface BulkFirestoreWineSaveProgress {
+  completed: number;
+  total: number;
+  batchIndex: number;
+  totalBatches: number;
+  label?: string;
+}
+
+export interface BulkFirestoreWineSaveResult {
+  createdIds: string[];
+  updatedIds: string[];
+  failedIds: Array<{ id: string; nombre: string; reason: string }>;
+}
+
+export async function bulkSaveImportedWinesToFirestore(
+  uid: string,
+  creates: WineItem[],
+  updates: WineItem[],
+  onProgress?: (progress: BulkFirestoreWineSaveProgress) => void
+): Promise<BulkFirestoreWineSaveResult> {
+  const total = creates.length + updates.length;
+  if (total === 0) {
+    return { createdIds: [], updatedIds: [], failedIds: [] };
+  }
+
+  onProgress?.({
+    completed: 0,
+    total,
+    batchIndex: 0,
+    totalBatches: Math.max(1, Math.ceil(total / 250)),
+    label: `Preparando ${total} artículos para guardado masivo...`,
+  });
+
+  // 1. Fetch existing documents once ONLY if there are updates (preserves server createdAt and cleans legacy keys)
+  const existingMap = new Map<string, Record<string, unknown>>();
+  if (updates.length > 0) {
+    const existingSnap = await getDocs(
+      query(collection(db, "wines"), where("ownerId", "==", uid))
+    );
+    for (const d of existingSnap.docs) {
+      existingMap.set(d.id, d.data() as Record<string, unknown>);
+    }
+  }
+
+  type BulkOp = {
+    kind: "create" | "update";
+    opType: "set" | "update";
+    id: string;
+    nombre: string;
+    payload: Record<string, unknown>;
+    stockPayload?: {
+      wineId: string;
+      stock: number;
+      outOfStock: boolean;
+      variants?: WineVariant[];
+    };
+  };
+
+  const ops: BulkOp[] = [];
+
+  for (let i = 0; i < creates.length; i++) {
+    const w = creates[i];
+    const { id, fields } = await normalizeWinePayload(uid, w);
+    ops.push({
+      kind: "create",
+      opType: "set",
+      id,
+      nombre: String(fields.nombre || w.nombre || "Artículo"),
+      payload: {
+        ...fields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+    });
+  }
+
+  for (let i = 0; i < updates.length; i++) {
+    const w = updates[i];
+    const { id, fields } = await normalizeWinePayload(uid, w);
+    const existingData = existingMap.get(id);
+    const stockPayload = {
+      wineId: id,
+      stock: Number(fields.cantidad ?? 0),
+      outOfStock: Boolean(fields.outOfStock),
+      variants: Array.isArray(fields.variants)
+        ? (fields.variants as WineVariant[])
+        : undefined,
+    };
+
+    if (!existingData) {
+      ops.push({
+        kind: "update",
+        opType: "set",
+        id,
+        nombre: String(fields.nombre || w.nombre || "Artículo"),
+        payload: {
+          ...fields,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        stockPayload,
+      });
+    } else {
+      const {
+        id: _id,
+        ownerId: _ownerId,
+        scannedAt: _scannedAt,
+        ...mutableFields
+      } = fields;
+      ops.push({
+        kind: "update",
+        opType: "update",
+        id,
+        nombre: String(fields.nombre || w.nombre || "Artículo"),
+        payload: buildWineUpdatePayload(existingData, mutableFields, fields.scannedAt, id),
+        stockPayload,
+      });
+    }
+  }
+
+  const CHUNK_SIZE = 250;
+  const totalBatches = Math.max(1, Math.ceil(ops.length / CHUNK_SIZE));
+  const createdIds: string[] = [];
+  const updatedIds: string[] = [];
+  const failedIds: Array<{ id: string; nombre: string; reason: string }> = [];
+  const stockSyncPayloads: Array<{
+    wineId: string;
+    stock: number;
+    outOfStock: boolean;
+    variants?: WineVariant[];
+  }> = [];
+
+  let completed = 0;
+
+  for (let bIdx = 0; bIdx < totalBatches; bIdx++) {
+    const chunk = ops.slice(bIdx * CHUNK_SIZE, (bIdx + 1) * CHUNK_SIZE);
+    onProgress?.({
+      completed,
+      total: ops.length,
+      batchIndex: bIdx + 1,
+      totalBatches,
+      label: `Guardando lote ${bIdx + 1} de ${totalBatches} (${Math.min(ops.length, (bIdx + 1) * CHUNK_SIZE)}/${ops.length})...`,
+    });
+
+    try {
+      const batch = writeBatch(db);
+      for (const op of chunk) {
+        const ref = doc(db, "wines", op.id);
+        if (op.opType === "set") {
+          batch.set(ref, op.payload);
+        } else {
+          batch.update(ref, op.payload);
+        }
+      }
+      await batch.commit();
+
+      for (const op of chunk) {
+        if (op.kind === "create") createdIds.push(op.id);
+        else updatedIds.push(op.id);
+        if (op.stockPayload) stockSyncPayloads.push(op.stockPayload);
+      }
+      completed += chunk.length;
+    } catch (chunkErr) {
+      if (isFirestoreOfflineError(chunkErr) || isFirestoreQuotaError(chunkErr)) {
+        throw chunkErr;
+      }
+      // Fallback for a single bad doc in this batch: commit each item cleanly to isolate failures
+      for (const op of chunk) {
+        try {
+          const ref = doc(db, "wines", op.id);
+          const singleBatch = writeBatch(db);
+          if (op.opType === "set") {
+            singleBatch.set(ref, op.payload);
+          } else {
+            singleBatch.update(ref, op.payload);
+          }
+          await singleBatch.commit();
+          if (op.kind === "create") createdIds.push(op.id);
+          else updatedIds.push(op.id);
+          if (op.stockPayload) stockSyncPayloads.push(op.stockPayload);
+        } catch (singleErr) {
+          failedIds.push({
+            id: op.id,
+            nombre: op.nombre,
+            reason:
+              singleErr instanceof Error
+                ? singleErr.message.slice(0, 140)
+                : "Error de validación al guardar en la nube",
+          });
+        } finally {
+          completed += 1;
+        }
+      }
+    }
+  }
+
+  onProgress?.({
+    completed: ops.length,
+    total: ops.length,
+    batchIndex: totalBatches,
+    totalBatches,
+    label: "Guardado finalizado.",
+  });
+
+  if (stockSyncPayloads.length > 0) {
+    void syncWineStockToPublishedCatalogs(uid, stockSyncPayloads);
+  }
+
+  return { createdIds, updatedIds, failedIds };
+}
+
+export interface WineStockBatchUpdateItem {
+  wineId: string;
+  nextCantidad: number;
+  nextOutOfStock: boolean;
+}
+
+export async function bulkUpdateWineStocksInFirestore(
+  uid: string,
+  updates: WineStockBatchUpdateItem[]
+): Promise<{ updatedIds: string[]; failedIds: string[] }> {
+  if (!uid || updates.length === 0) {
+    return { updatedIds: [], failedIds: [] };
+  }
+
+  const deduped = new Map<string, { safeId: string; nextCantidad: number; nextOutOfStock: boolean }>();
+  for (const u of updates) {
+    const safeId = sanitizeFirestoreId(u.wineId, "wine");
+    const safeCant = Math.min(100_000, Math.max(0, Math.round(Number(u.nextCantidad) || 0)));
+    deduped.set(safeId, {
+      safeId,
+      nextCantidad: safeCant,
+      nextOutOfStock: safeCant <= 0 ? true : Boolean(u.nextOutOfStock),
+    });
+  }
+
+  const normalized = Array.from(deduped.values());
+  const CHUNK_SIZE = 250;
+  const updatedIds: string[] = [];
+  const failedIds: string[] = [];
+  const catalogSyncEntries: CatalogStockSyncEntry[] = [];
+
+  for (let i = 0; i < normalized.length; i += CHUNK_SIZE) {
+    const chunk = normalized.slice(i, i + CHUNK_SIZE);
+    try {
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        batch.update(doc(db, "wines", item.safeId), {
+          cantidad: item.nextCantidad,
+          outOfStock: item.nextOutOfStock,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      for (const item of chunk) {
+        updatedIds.push(item.safeId);
+        catalogSyncEntries.push({
+          wineId: item.safeId,
+          stock: item.nextCantidad,
+          outOfStock: item.nextOutOfStock,
+        });
+      }
+    } catch (chunkErr) {
+      if (isFirestoreOfflineError(chunkErr) || isFirestoreQuotaError(chunkErr)) {
+        throw chunkErr;
+      }
+      for (const item of chunk) {
+        try {
+          const singleBatch = writeBatch(db);
+          singleBatch.update(doc(db, "wines", item.safeId), {
+            cantidad: item.nextCantidad,
+            outOfStock: item.nextOutOfStock,
+            updatedAt: serverTimestamp(),
+          });
+          await singleBatch.commit();
+          updatedIds.push(item.safeId);
+          catalogSyncEntries.push({
+            wineId: item.safeId,
+            stock: item.nextCantidad,
+            outOfStock: item.nextOutOfStock,
+          });
+        } catch {
+          failedIds.push(item.safeId);
+        }
+      }
+    }
+  }
+
+  if (catalogSyncEntries.length > 0) {
+    void syncWineStockToPublishedCatalogs(uid, catalogSyncEntries);
+  }
+
+  return { updatedIds, failedIds };
 }
 
 export async function deleteWineInFirestore(
@@ -1612,7 +1950,7 @@ export async function restoreMissingFromCloudBackup(
           volumen: clampString(w.volumen, 40) || "750 ml",
           precio: clampNumberOrNull(w.precio),
           precioEtiqueta: null,
-          cantidad: Math.max(1, Number(w.cantidad || 1)),
+          cantidad: Math.min(100_000, Math.max(1, Math.round(Number(w.cantidad) || 1))),
           fuentePrecio: clampString(w.fuentePrecio, 120),
           productoUrl: clampString(w.productoUrl, 1000),
           notas: clampString(w.notas, 1000),
@@ -3204,7 +3542,7 @@ export async function fetchPublicCatalog(
 // POS Sales & Editable Non-Fiscal Ticket Settings (Etapa 1)
 // ============================================================
 
-const VALID_SINGLE_PAY_METHODS: readonly PosSinglePaymentMethod[] = [
+export const VALID_SINGLE_PAY_METHODS: readonly PosSinglePaymentMethod[] = [
   "Efectivo",
   "Transferencia",
   "QR",
@@ -3217,12 +3555,12 @@ const VALID_SINGLE_PAY_METHODS: readonly PosSinglePaymentMethod[] = [
   "Cuenta Corriente",
 ];
 
-const VALID_PAY_METHODS: readonly PosPaymentMethod[] = [
+export const VALID_PAY_METHODS: readonly PosPaymentMethod[] = [
   ...VALID_SINGLE_PAY_METHODS,
   "Mixto",
 ];
 
-function parsePromoComboComponents(raw: unknown): OrderComboComponent[] {
+export function parsePromoComboComponents(raw: unknown): OrderComboComponent[] {
   if (!Array.isArray(raw) || raw.length === 0) return [];
   const out: OrderComboComponent[] = [];
   for (let i = 0; i < raw.length && out.length < 30; i++) {
@@ -3240,7 +3578,7 @@ function parsePromoComboComponents(raw: unknown): OrderComboComponent[] {
   return out;
 }
 
-function sanitizePromoType(raw: unknown): PromotionType | undefined {
+export function sanitizePromoType(raw: unknown): PromotionType | undefined {
   return raw === "combo" ||
     raw === "product_qty" ||
     raw === "winery_qty" ||
@@ -3467,8 +3805,8 @@ export async function commitPosSaleWithStockUpdate(
       : undefined;
 
   try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, "posSales", safeSaleId), {
+    const saleRef = doc(db, "posSales", safeSaleId);
+    const salePayload = {
       id: safeSaleId,
       ownerId: uid,
       ticketNumber: Math.min(99_999_999, Math.max(1, Math.round(sale.ticketNumber || 1))),
@@ -3500,73 +3838,95 @@ export async function commitPosSaleWithStockUpdate(
       ...(safeSoldByRole ? { soldByRole: safeSoldByRole } : {}),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
 
-    const catalogStockSyncs: CatalogStockSyncEntry[] = [];
-    const stockSnapshots = await Promise.all(
-      stockUpdates.map(async (st) => {
-        const safeWineId = sanitizeFirestoreId(st.wineId, "wine");
-        const wineRef = doc(db, "wines", safeWineId);
-        const { snap } = await readWineDocCacheFirst(wineRef);
-        return { st, safeWineId, wineRef, snap };
-      })
-    );
-    for (const { st, safeWineId, wineRef, snap } of stockSnapshots) {
-      let nextCant = Math.min(100_000, Math.max(0, Math.round(st.nextCantidad)));
-      if (snap.exists()) {
-        if (typeof st.delta === "number" && Number.isFinite(st.delta)) {
-          const data = snap.data() as Record<string, unknown>;
-          const currentCantidad =
-            typeof data.cantidad === "number" && Number.isFinite(data.cantidad)
-              ? Math.max(0, Math.round(data.cantidad))
-              : nextCant;
-          nextCant = Math.min(100_000, Math.max(0, Math.round(currentCantidad + st.delta)));
+    const catalogStockSyncs = await withServerRecheck<CatalogStockSyncEntry[]>(
+      async (preferServer) => {
+        if (preferServer) {
+          const existingSaleSnap = await readWineDocPreferServer(saleRef);
+          if (existingSaleSnap.exists()) {
+            return [];
+          }
         }
-        const nextOut = nextCant === 0 ? true : Boolean(st.nextOutOfStock);
-        batch.update(wineRef, {
-          cantidad: nextCant,
-          outOfStock: nextOut,
-          updatedAt: serverTimestamp(),
-        });
-        catalogStockSyncs.push({
-          wineId: safeWineId,
-          stock: nextCant,
-          outOfStock: nextOut,
-        });
-      } else {
-        const nextOut = nextCant === 0 ? true : Boolean(st.nextOutOfStock);
-        catalogStockSyncs.push({
-          wineId: safeWineId,
-          stock: nextCant,
-          outOfStock: nextOut,
-        });
+
+        const batch = writeBatch(db);
+        batch.set(saleRef, salePayload);
+
+        const nextCatalogSyncs: CatalogStockSyncEntry[] = [];
+        const stockSnapshots = await Promise.all(
+          stockUpdates.map(async (st) => {
+            const safeWineId = sanitizeFirestoreId(st.wineId, "wine");
+            const wineRef = doc(db, "wines", safeWineId);
+            const snap = await readDocWithMode(wineRef, preferServer);
+            return { st, safeWineId, wineRef, snap };
+          })
+        );
+        for (const { st, safeWineId, wineRef, snap } of stockSnapshots) {
+          let nextCant = Math.min(100_000, Math.max(-100_000, Math.round(st.nextCantidad)));
+          if (snap.exists()) {
+            if (typeof st.delta === "number" && Number.isFinite(st.delta)) {
+              const data = snap.data() as Record<string, unknown>;
+              const currentCantidad =
+                typeof data.cantidad === "number" && Number.isFinite(data.cantidad)
+                  ? Math.min(100_000, Math.max(-100_000, Math.round(data.cantidad)))
+                  : nextCant;
+              nextCant = Math.min(
+                100_000,
+                Math.max(-100_000, Math.round(currentCantidad + st.delta))
+              );
+            }
+            const nextOut = nextCant <= 0 ? true : Boolean(st.nextOutOfStock);
+            batch.update(wineRef, {
+              cantidad: nextCant,
+              outOfStock: nextOut,
+              updatedAt: serverTimestamp(),
+            });
+            nextCatalogSyncs.push({
+              wineId: safeWineId,
+              stock: Math.max(0, nextCant),
+              outOfStock: nextOut,
+            });
+          } else {
+            const nextOut = nextCant <= 0 ? true : Boolean(st.nextOutOfStock);
+            nextCatalogSyncs.push({
+              wineId: safeWineId,
+              stock: Math.max(0, nextCant),
+              outOfStock: nextOut,
+            });
+          }
+        }
+
+        if (safeCustomerId && cuentaCorrienteAmount > 0) {
+          const movId = sanitizeFirestoreId(`cdm_${safeSaleId}`, "cdm");
+          const movRef = doc(db, "customerDebtMovements", movId);
+          const movSnap = preferServer ? await readWineDocPreferServer(movRef) : null;
+          if (!movSnap || !movSnap.exists()) {
+            const todayIso = getTodayIsoDate();
+            const ticketLabel = `#${String(sale.ticketNumber || 1).padStart(5, "0")}`;
+            batch.set(movRef, {
+              id: movId,
+              ownerId: uid,
+              customerId: safeCustomerId,
+              customerName: safeCustomerName || "Cliente",
+              kind: "debt",
+              saleId: safeSaleId,
+              ticketLabel: `Ticket ${ticketLabel}`,
+              movementDate: todayIso,
+              dueDate: todayIso,
+              amount: Math.min(1_000_000_000, Math.round(cuentaCorrienteAmount * 100) / 100),
+              paymentMethod: "Cuenta Corriente",
+              reference: ticketLabel,
+              notes: clampString(sale.notes || `Venta en Cuenta Corriente (${ticketLabel})`, 500),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+
+        await batch.commit();
+        return nextCatalogSyncs;
       }
-    }
-
-    if (safeCustomerId && cuentaCorrienteAmount > 0) {
-      const movId = sanitizeFirestoreId(`cdm_${safeSaleId}`, "cdm");
-      const todayIso = getTodayIsoDate();
-      const ticketLabel = `#${String(sale.ticketNumber || 1).padStart(5, "0")}`;
-      batch.set(doc(db, "customerDebtMovements", movId), {
-        id: movId,
-        ownerId: uid,
-        customerId: safeCustomerId,
-        customerName: safeCustomerName || "Cliente",
-        kind: "debt",
-        saleId: safeSaleId,
-        ticketLabel: `Ticket ${ticketLabel}`,
-        movementDate: todayIso,
-        dueDate: todayIso,
-        amount: Math.min(1_000_000_000, Math.round(cuentaCorrienteAmount * 100) / 100),
-        paymentMethod: "Cuenta Corriente",
-        reference: ticketLabel,
-        notes: clampString(sale.notes || `Venta en Cuenta Corriente (${ticketLabel})`, 500),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    await batch.commit();
+    );
     if (catalogStockSyncs.length > 0) {
       void syncWineStockToPublishedCatalogs(uid, catalogStockSyncs);
     }
@@ -3578,12 +3938,23 @@ export async function commitPosSaleWithStockUpdate(
 export async function voidPosSaleInFirestore(saleId: string): Promise<void> {
   const safeId = sanitizeFirestoreId(saleId, "pos");
   const path = `posSales/${safeId}`;
+  const saleRef = doc(db, "posSales", safeId);
   try {
-    await updateDoc(doc(db, "posSales", safeId), {
+    await updateDoc(saleRef, {
       status: "voided",
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (!isFirestoreOfflineError(error) && !isFirestoreQuotaError(error)) {
+      try {
+        const snap = await readWineDocPreferServer(saleRef);
+        if (!snap.exists() || snap.data()?.status === "voided") {
+          return;
+        }
+      } catch {
+        // Fall through to structured error handler
+      }
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -3591,6 +3962,7 @@ export async function voidPosSaleInFirestore(saleId: string): Promise<void> {
 export async function updatePosSaleInFirestore(sale: PosSale): Promise<void> {
   const safeSaleId = sanitizeFirestoreId(sale.id, "pos");
   const path = `posSales/${safeSaleId}`;
+  const saleRef = doc(db, "posSales", safeSaleId);
 
   const safeItems = sanitizePosSaleItemsForFirestore(sale.items);
 
@@ -3603,7 +3975,7 @@ export async function updatePosSaleInFirestore(sale: PosSale): Promise<void> {
   const safeTotal = clampNumberOrNull(sale.total) ?? 0;
 
   try {
-    await updateDoc(doc(db, "posSales", safeSaleId), {
+    await updateDoc(saleRef, {
       ...(sale.customerId !== undefined
         ? { customerId: clampString(sale.customerId, 128) }
         : {}),
@@ -3632,6 +4004,16 @@ export async function updatePosSaleInFirestore(sale: PosSale): Promise<void> {
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (!isFirestoreOfflineError(error) && !isFirestoreQuotaError(error)) {
+      try {
+        const snap = await readWineDocPreferServer(saleRef);
+        if (!snap.exists() || snap.data()?.status === "voided") {
+          return;
+        }
+      } catch {
+        // Fall through to structured error handler
+      }
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -3646,61 +4028,88 @@ export async function deletePosSaleInFirestore(
   const path = `posSales/${safeSaleId}`;
   try {
     const saleRef = doc(db, "posSales", safeSaleId);
-    const [saleExists, stockSnapshots, movChecks] = await Promise.all([
-      doesDocExistCacheFirst(saleRef),
-      Promise.all(
-        stockRestorations.map(async (st) => {
-          const safeWineId = sanitizeFirestoreId(st.wineId, "wine");
-          const wineRef = doc(db, "wines", safeWineId);
-          const { snap } = await readWineDocCacheFirst(wineRef);
-          return { st, safeWineId, wineRef, snap };
-        })
-      ),
-      Promise.all(
-        linkedDebtMovementIds.map(async (movId) => {
-          const movRef = doc(db, "customerDebtMovements", sanitizeFirestoreId(movId, "cdm"));
-          const exists = await doesDocExistCacheFirst(movRef);
-          return { movRef, exists };
-        })
-      ),
-    ]);
-    const batch = writeBatch(db);
-    if (saleExists) {
-      batch.delete(saleRef);
-    }
-    const catalogStockSyncs: CatalogStockSyncEntry[] = [];
-    for (const { st, safeWineId, wineRef, snap } of stockSnapshots) {
-      let nextCant = Math.min(100_000, Math.max(0, Math.round(st.nextCantidad)));
-      if (snap.exists()) {
-        const data = snap.data() as Record<string, unknown>;
-        const currentCantidad =
-          typeof data.cantidad === "number" && Number.isFinite(data.cantidad)
-            ? Math.max(0, Math.round(data.cantidad))
-            : 0;
-        if (typeof st.delta === "number" && Number.isFinite(st.delta)) {
-          nextCant = Math.min(100_000, Math.max(0, Math.round(currentCantidad + st.delta)));
-        } else {
-          nextCant = Math.max(nextCant, currentCantidad);
+    const catalogStockSyncs = await withServerRecheck<CatalogStockSyncEntry[]>(
+      async (preferServer) => {
+        const initialSaleSnap = await readDocWithMode(saleRef, preferServer);
+        const verifiedSaleSnap =
+          !initialSaleSnap.exists() && !preferServer
+            ? await readWineDocPreferServer(saleRef)
+            : initialSaleSnap;
+        const saleExists = verifiedSaleSnap.exists();
+
+        const [stockSnapshots, movChecks] = await Promise.all([
+          saleExists
+            ? Promise.all(
+                stockRestorations.map(async (st) => {
+                  const safeWineId = sanitizeFirestoreId(st.wineId, "wine");
+                  const wineRef = doc(db, "wines", safeWineId);
+                  const snap = await readDocWithMode(wineRef, preferServer);
+                  return { st, safeWineId, wineRef, snap };
+                })
+              )
+            : Promise.resolve([]),
+          Promise.all(
+            linkedDebtMovementIds.map(async (movId) => {
+              const movRef = doc(
+                db,
+                "customerDebtMovements",
+                sanitizeFirestoreId(movId, "cdm")
+              );
+              const movSnap = await readDocWithMode(movRef, preferServer);
+              return { movRef, exists: movSnap.exists() };
+            })
+          ),
+        ]);
+
+        const batch = writeBatch(db);
+        let opsCount = 0;
+        if (saleExists) {
+          batch.delete(saleRef);
+          opsCount += 1;
         }
-        const nextOut = nextCant === 0;
-        batch.update(wineRef, {
-          cantidad: nextCant,
-          outOfStock: nextOut,
-          updatedAt: serverTimestamp(),
-        });
-        catalogStockSyncs.push({
-          wineId: safeWineId,
-          stock: nextCant,
-          outOfStock: nextOut,
-        });
+        const nextCatalogSyncs: CatalogStockSyncEntry[] = [];
+        for (const { st, safeWineId, wineRef, snap } of stockSnapshots) {
+          let nextCant = Math.min(100_000, Math.max(-100_000, Math.round(st.nextCantidad)));
+          if (snap.exists()) {
+            const data = snap.data() as Record<string, unknown>;
+            const currentCantidad =
+              typeof data.cantidad === "number" && Number.isFinite(data.cantidad)
+                ? Math.min(100_000, Math.max(-100_000, Math.round(data.cantidad)))
+                : 0;
+            if (typeof st.delta === "number" && Number.isFinite(st.delta)) {
+              nextCant = Math.min(
+                100_000,
+                Math.max(-100_000, Math.round(currentCantidad + st.delta))
+              );
+            } else {
+              nextCant = Math.max(nextCant, currentCantidad);
+            }
+            const nextOut = nextCant <= 0;
+            batch.update(wineRef, {
+              cantidad: nextCant,
+              outOfStock: nextOut,
+              updatedAt: serverTimestamp(),
+            });
+            opsCount += 1;
+            nextCatalogSyncs.push({
+              wineId: safeWineId,
+              stock: Math.max(0, nextCant),
+              outOfStock: nextOut,
+            });
+          }
+        }
+        for (const { movRef, exists } of movChecks) {
+          if (exists) {
+            batch.delete(movRef);
+            opsCount += 1;
+          }
+        }
+        if (opsCount > 0) {
+          await batch.commit();
+        }
+        return nextCatalogSyncs;
       }
-    }
-    for (const { movRef, exists } of movChecks) {
-      if (exists) {
-        batch.delete(movRef);
-      }
-    }
-    await batch.commit();
+    );
     if (ownerUid && catalogStockSyncs.length > 0) {
       void syncWineStockToPublishedCatalogs(ownerUid, catalogStockSyncs);
     }
@@ -3818,15 +4227,17 @@ export async function savePosConfigToFirestore(
   };
 
   try {
-    const exists = await doesDocExistCacheFirst(ref);
-    if (exists) {
-      const { ownerId: _ownerId, ...mutable } = payload;
-      await updateDoc(ref, mutable);
-    } else {
-      const batch = writeBatch(db);
-      batch.set(ref, payload);
-      await batch.commit();
-    }
+    await withServerRecheck(async (preferServer) => {
+      const snap = await readDocWithMode(ref, preferServer);
+      if (snap.exists()) {
+        const { ownerId: _ownerId, ...mutable } = payload;
+        await updateDoc(ref, mutable);
+      } else {
+        const batch = writeBatch(db);
+        batch.set(ref, payload);
+        await batch.commit();
+      }
+    });
     const saved = { ...clean, updatedAt: new Date().toISOString() };
     posConfigMemoryCache.set(safeUid, { ts: Date.now(), value: saved });
     return saved;
@@ -3844,25 +4255,20 @@ export async function incrementPosTicketNumberInFirestore(
   const cleanNum = Math.min(99_999_999, Math.max(1, Math.round(nextTicketNumber)));
   const ref = doc(db, "posConfigs", safeUid);
   try {
-    const { snap } = await readWineDocCacheFirst(ref);
-    if (snap.exists()) {
-      const existingData = snap.data() as Record<string, unknown>;
-      const existingNum = Math.max(1, Math.round(Number(existingData.nextTicketNumber) || 1));
-      const monotonicNum = Math.min(99_999_999, Math.max(existingNum, cleanNum));
-      if (monotonicNum > existingNum) {
-        await updateDoc(ref, {
-          nextTicketNumber: monotonicNum,
-          updatedAt: serverTimestamp(),
-        });
+    const resolvedNum = await withServerRecheck<number>(async (preferServer) => {
+      const snap = await readDocWithMode(ref, preferServer);
+      if (snap.exists()) {
+        const existingData = snap.data() as Record<string, unknown>;
+        const existingNum = Math.max(1, Math.round(Number(existingData.nextTicketNumber) || 1));
+        const monotonicNum = Math.min(99_999_999, Math.max(existingNum, cleanNum));
+        if (monotonicNum > existingNum) {
+          await updateDoc(ref, {
+            nextTicketNumber: monotonicNum,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return monotonicNum;
       }
-      const prevCache = posConfigMemoryCache.get(safeUid)?.value;
-      if (prevCache) {
-        posConfigMemoryCache.set(safeUid, {
-          ts: Date.now(),
-          value: { ...prevCache, nextTicketNumber: monotonicNum, updatedAt: new Date().toISOString() },
-        });
-      }
-    } else {
       const defaults = sanitizePosTicketTemplate({ nextTicketNumber: cleanNum });
       const batch = writeBatch(db);
       batch.set(ref, {
@@ -3892,6 +4298,14 @@ export async function incrementPosTicketNumberInFirestore(
       });
       await batch.commit();
       posConfigMemoryCache.set(safeUid, { ts: Date.now(), value: defaults });
+      return cleanNum;
+    });
+    const prevCache = posConfigMemoryCache.get(safeUid)?.value;
+    if (prevCache) {
+      posConfigMemoryCache.set(safeUid, {
+        ts: Date.now(),
+        value: { ...prevCache, nextTicketNumber: resolvedNum, updatedAt: new Date().toISOString() },
+      });
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -3907,25 +4321,20 @@ export async function incrementPosQuoteNumberInFirestore(
   const cleanNum = Math.min(99_999_999, Math.max(1, Math.round(nextQuoteNumber)));
   const ref = doc(db, "posConfigs", safeUid);
   try {
-    const { snap } = await readWineDocCacheFirst(ref);
-    if (snap.exists()) {
-      const existingData = snap.data() as Record<string, unknown>;
-      const existingNum = Math.max(1, Math.round(Number(existingData.nextQuoteNumber) || 1));
-      const monotonicNum = Math.min(99_999_999, Math.max(existingNum, cleanNum));
-      if (monotonicNum > existingNum) {
-        await updateDoc(ref, {
-          nextQuoteNumber: monotonicNum,
-          updatedAt: serverTimestamp(),
-        });
+    const resolvedNum = await withServerRecheck<number>(async (preferServer) => {
+      const snap = await readDocWithMode(ref, preferServer);
+      if (snap.exists()) {
+        const existingData = snap.data() as Record<string, unknown>;
+        const existingNum = Math.max(1, Math.round(Number(existingData.nextQuoteNumber) || 1));
+        const monotonicNum = Math.min(99_999_999, Math.max(existingNum, cleanNum));
+        if (monotonicNum > existingNum) {
+          await updateDoc(ref, {
+            nextQuoteNumber: monotonicNum,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return monotonicNum;
       }
-      const prevCache = posConfigMemoryCache.get(safeUid)?.value;
-      if (prevCache) {
-        posConfigMemoryCache.set(safeUid, {
-          ts: Date.now(),
-          value: { ...prevCache, nextQuoteNumber: monotonicNum, updatedAt: new Date().toISOString() },
-        });
-      }
-    } else {
       const defaults = sanitizePosTicketTemplate({ nextQuoteNumber: cleanNum });
       const batch = writeBatch(db);
       batch.set(ref, {
@@ -3955,6 +4364,14 @@ export async function incrementPosQuoteNumberInFirestore(
       });
       await batch.commit();
       posConfigMemoryCache.set(safeUid, { ts: Date.now(), value: defaults });
+      return cleanNum;
+    });
+    const prevCache = posConfigMemoryCache.get(safeUid)?.value;
+    if (prevCache) {
+      posConfigMemoryCache.set(safeUid, {
+        ts: Date.now(),
+        value: { ...prevCache, nextQuoteNumber: resolvedNum, updatedAt: new Date().toISOString() },
+      });
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -4045,15 +4462,17 @@ export async function saveErpAlertConfigToFirestore(
   };
 
   try {
-    const exists = await doesDocExistCacheFirst(ref);
-    if (exists) {
-      const { ownerId: _ownerId, ...mutable } = payload;
-      await updateDoc(ref, mutable);
-    } else {
-      const batch = writeBatch(db);
-      batch.set(ref, payload);
-      await batch.commit();
-    }
+    await withServerRecheck(async (preferServer) => {
+      const snap = await readDocWithMode(ref, preferServer);
+      if (snap.exists()) {
+        const { ownerId: _ownerId, ...mutable } = payload;
+        await updateDoc(ref, mutable);
+      } else {
+        const batch = writeBatch(db);
+        batch.set(ref, payload);
+        await batch.commit();
+      }
+    });
     const savedConfig = { ...clean, updatedAt: new Date().toISOString() };
     erpAlertConfigMemoryCache.set(safeUid, { ts: Date.now(), value: savedConfig });
     return savedConfig;
@@ -4107,7 +4526,7 @@ function sanitizeCheckStatus(val: unknown): CheckStatus | undefined {
   return undefined;
 }
 
-function clampAmount(val: unknown): number {
+export function clampAmount(val: unknown): number {
   const n = Number(val);
   if (!Number.isFinite(n) || n < 0) return 0;
   return Math.min(1_000_000_000, Math.round(n * 100) / 100);
@@ -4218,19 +4637,26 @@ export async function saveSupplierInFirestore(
   };
 
   try {
-    const exists = await doesDocExistCacheFirst(ref);
-    if (exists) {
-      await updateDoc(ref, mutable);
-    } else {
-      const batch = writeBatch(db);
-      batch.set(ref, {
-        id: safeId,
-        ownerId: uid,
-        ...mutable,
-        createdAt: serverTimestamp(),
-      });
-      await batch.commit();
-    }
+    await withServerRecheck(async (preferServer) => {
+      const snap = await readDocWithMode(ref, preferServer);
+      if (snap.exists()) {
+        const existingData = snap.data() as Record<string, unknown>;
+        const needsLegacyCreatedAt = !(existingData.createdAt instanceof Timestamp);
+        await updateDoc(ref, {
+          ...mutable,
+          ...(needsLegacyCreatedAt ? { createdAt: serverTimestamp() } : {}),
+        });
+      } else {
+        const batch = writeBatch(db);
+        batch.set(ref, {
+          id: safeId,
+          ownerId: uid,
+          ...mutable,
+          createdAt: serverTimestamp(),
+        });
+        await batch.commit();
+      }
+    });
     const nowIso = new Date().toISOString();
     return {
       id: safeId,
@@ -4710,6 +5136,11 @@ export async function savePurchaseWithStockInFirestore(
   }
 
   let stage = "read_purchase";
+  let lastPurExists = false;
+  let lastWineOpsCount = 0;
+  let lastPurDiag = "";
+  let lastWineDiags: string[] = [];
+  let lastIsolatedPur = "";
   try {
     const decisionByWine = new Map<string, PurchasePriceDecision>(
       (priceDecisions ?? []).map((d) => [d.wineId, d])
@@ -4854,170 +5285,472 @@ export async function savePurchaseWithStockInFirestore(
         nextWholesaleMarkupValue,
       });
     }
+    lastWineOpsCount = preparedOps.length;
 
-    const [purchaseExists, wineReadResults] = await Promise.all([
-      doesDocExistCacheFirst(ref),
-      Promise.all(preparedOps.map((op) => readWineDocCacheFirst(op.wineRef))),
-    ]);
+    const PURCHASE_ALLOWED_KEYS = [
+      "id", "ownerId", "supplierId", "supplierName", "purchaseDate",
+      "receiptType", "receiptNumber", "paymentTerm", "termDays", "dueDate",
+      "paymentSchedule", "items", "taxes", "netSubtotal", "taxTotal",
+      "total", "paidAmount", "paymentStatus", "stockApplied", "notes",
+      "createdAt", "updatedAt",
+    ] as const;
 
-    const batch = writeBatch(db);
-    if (purchaseExists) {
-      stage = "batch_update_purchase";
-      batch.update(ref, mutable);
-    } else {
-      stage = "batch_set_purchase";
-      batch.set(ref, {
+    const WINE_REQUIRED_KEYS = [
+      "id", "ownerId", "nombre", "bodega", "varietal", "tipo",
+      "cosecha", "region", "volumen", "precio", "precioEtiqueta",
+      "cantidad", "fuentePrecio", "productoUrl", "notas",
+      "scannedImageDataUrl", "storeImageDataUrl", "storeImageUrl",
+      "activeImage", "scannedAt", "enriched", "createdAt", "updatedAt",
+    ] as const;
+
+    const diagnosePurchaseRulesMismatch = (
+      purchaseDoc: Record<string, unknown>,
+      expectedId: string,
+      expectedUid: string,
+      existingPurchaseData?: Record<string, unknown>
+    ): string => {
+      const fails: string[] = [];
+      const validIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
+      if (!auth.currentUser?.emailVerified) fails.push("authUnverified");
+      if (!validIdRe.test(expectedId)) fails.push("badPathId");
+      if (!validIdRe.test(expectedUid)) fails.push("badUid");
+
+      const keys = Object.keys(purchaseDoc);
+      const allowedSet = new Set<string>(PURCHASE_ALLOWED_KEYS);
+      const missingKeys = PURCHASE_ALLOWED_KEYS.filter((k) => !(k in purchaseDoc));
+      const extraKeys = keys.filter((k) => !allowedSet.has(k));
+      if (missingKeys.length > 0) fails.push(`missingKeys:${missingKeys.join("|")}`);
+      if (extraKeys.length > 0) fails.push(`extraKeys:${extraKeys.join("|")}`);
+      if (purchaseDoc.id !== expectedId) fails.push("idMismatch");
+      if (!validIdRe.test(String(purchaseDoc.ownerId ?? ""))) fails.push("badOwnerId");
+      if (existingPurchaseData) {
+        if (existingPurchaseData.id !== purchaseDoc.id) fails.push("exIdMismatch");
+        if (existingPurchaseData.ownerId !== purchaseDoc.ownerId) fails.push("exOwnerMismatch");
+      }
+      const supId = purchaseDoc.supplierId;
+      if (typeof supId !== "string" || supId.length < 1 || supId.length > 128) fails.push("badSupId");
+      const supName = purchaseDoc.supplierName;
+      if (typeof supName !== "string" || supName.length < 1 || supName.length > 150) fails.push("badSupName");
+      const purDate = purchaseDoc.purchaseDate;
+      if (typeof purDate !== "string" || purDate.length < 1 || purDate.length > 32) fails.push("badPurDate");
+      if (!PURCHASE_RECEIPT_TYPES.includes(purchaseDoc.receiptType as PurchaseReceiptType)) fails.push(`badReceiptType:${String(purchaseDoc.receiptType)}`);
+      if (typeof purchaseDoc.receiptNumber !== "string" || purchaseDoc.receiptNumber.length > 64) fails.push("badReceiptNum");
+      if (!VALID_PAYMENT_TERMS.includes(purchaseDoc.paymentTerm as PaymentTermType)) fails.push(`badTerm:${String(purchaseDoc.paymentTerm)}`);
+      if (typeof purchaseDoc.termDays !== "number" || !Number.isInteger(purchaseDoc.termDays) || purchaseDoc.termDays < 0 || purchaseDoc.termDays > 3650) fails.push(`badTermDays:${String(purchaseDoc.termDays)}`);
+      if (typeof purchaseDoc.dueDate !== "string" || purchaseDoc.dueDate.length > 32) fails.push("badDueDate");
+      const sched = purchaseDoc.paymentSchedule;
+      if (!Array.isArray(sched) || sched.length > 24) {
+        fails.push("badSchedArr");
+      } else if (sched.length > 0) {
+        const s0 = sched[0] as Record<string, unknown>;
+        const sKeys = ["id", "dueDate", "amount", "note", "paid"];
+        if (!s0 || typeof s0 !== "object") fails.push("badSched0");
+        else {
+          if (sKeys.some((k) => !(k in s0)) || Object.keys(s0).some((k) => !sKeys.includes(k))) fails.push("badSched0Keys");
+          if (typeof s0.id !== "string" || s0.id.length < 1 || s0.id.length > 128) fails.push("badSched0Id");
+          if (typeof s0.dueDate !== "string" || s0.dueDate.length > 32) fails.push("badSched0Due");
+          if (typeof s0.amount !== "number" || !Number.isFinite(s0.amount) || s0.amount < 0 || s0.amount > 1e9) fails.push("badSched0Amt");
+          if (typeof s0.note !== "string" || s0.note.length > 120) fails.push("badSched0Note");
+          if (typeof s0.paid !== "boolean") fails.push("badSched0Paid");
+        }
+      }
+      const itemsArr = purchaseDoc.items;
+      if (!Array.isArray(itemsArr) || itemsArr.length < 1 || itemsArr.length > 150) {
+        fails.push("badItemsArr");
+      } else {
+        const it0 = itemsArr[0] as Record<string, unknown>;
+        const iKeys = [
+          "wineId", "nombre", "codigoBarra", "entryMode", "boxCount", "unitsPerBox",
+          "totalUnits", "priceIncludesTax", "priceInputMode", "enteredPrice",
+          "netUnitCost", "netLineTotal", "lineTotal",
+        ];
+        if (!it0 || typeof it0 !== "object") fails.push("badItem0");
+        else {
+          if (iKeys.some((k) => !(k in it0)) || Object.keys(it0).some((k) => !iKeys.includes(k))) fails.push("badItem0Keys");
+          if (typeof it0.wineId !== "string" || it0.wineId.length > 128) fails.push("badItem0WineId");
+          if (typeof it0.nombre !== "string" || it0.nombre.length < 1 || it0.nombre.length > 200) fails.push("badItem0Nombre");
+          if (typeof it0.codigoBarra !== "string" || it0.codigoBarra.length > 64) fails.push("badItem0Barcode");
+          if (it0.entryMode !== "unit" && it0.entryMode !== "box") fails.push("badItem0EntryMode");
+          if (typeof it0.boxCount !== "number" || !Number.isInteger(it0.boxCount) || it0.boxCount < 1 || it0.boxCount > 100000) fails.push("badItem0BoxCount");
+          if (typeof it0.unitsPerBox !== "number" || !Number.isInteger(it0.unitsPerBox) || it0.unitsPerBox < 1 || it0.unitsPerBox > 10000) fails.push("badItem0UnitsPerBox");
+          if (typeof it0.totalUnits !== "number" || !Number.isInteger(it0.totalUnits) || it0.totalUnits < 1 || it0.totalUnits > 1000000) fails.push("badItem0TotalUnits");
+          if (typeof it0.priceIncludesTax !== "boolean") fails.push("badItem0IncTax");
+          if (it0.priceInputMode !== "unit" && it0.priceInputMode !== "box") fails.push("badItem0PriceMode");
+          for (const nk of ["enteredPrice", "netUnitCost", "netLineTotal", "lineTotal"]) {
+            const v = it0[nk];
+            if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 1e9) fails.push(`badItem0_${nk}`);
+          }
+        }
+      }
+      const taxesArr = purchaseDoc.taxes;
+      if (!Array.isArray(taxesArr) || taxesArr.length > 25) {
+        fails.push("badTaxesArr");
+      } else if (taxesArr.length > 0) {
+        const t0 = taxesArr[0] as Record<string, unknown>;
+        const tKeys = ["id", "label", "kind", "rateOrAmount", "amount"];
+        if (!t0 || typeof t0 !== "object") fails.push("badTax0");
+        else {
+          if (tKeys.some((k) => !(k in t0)) || Object.keys(t0).some((k) => !tKeys.includes(k))) fails.push("badTax0Keys");
+          if (typeof t0.id !== "string" || t0.id.length < 1 || t0.id.length > 64) fails.push("badTax0Id");
+          if (typeof t0.label !== "string" || t0.label.length < 1 || t0.label.length > 80) fails.push("badTax0Label");
+          if (t0.kind !== "percent" && t0.kind !== "fixed") fails.push("badTax0Kind");
+          if (typeof t0.rateOrAmount !== "number" || !Number.isFinite(t0.rateOrAmount) || t0.rateOrAmount < 0 || t0.rateOrAmount > 1e9) fails.push("badTax0Rate");
+          if (typeof t0.amount !== "number" || !Number.isFinite(t0.amount) || t0.amount < 0 || t0.amount > 1e9) fails.push("badTax0Amt");
+        }
+      }
+      for (const nk of ["netSubtotal", "taxTotal", "total", "paidAmount"]) {
+        const v = purchaseDoc[nk];
+        if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 1e9) fails.push(`bad_${nk}`);
+      }
+      if (purchaseDoc.paymentStatus !== "paid" && purchaseDoc.paymentStatus !== "partial" && purchaseDoc.paymentStatus !== "pending") {
+        fails.push("badPayStatus");
+      }
+      if (typeof purchaseDoc.stockApplied !== "boolean") fails.push("badStockApplied");
+      if (typeof purchaseDoc.notes !== "string" || purchaseDoc.notes.length > 1000) fails.push("badNotes");
+      return fails.length === 0 ? "ok" : fails.join("+");
+    };
+
+    const diagnoseWineRulesMismatch = (
+      kind: "set" | "update" | "employee_stock",
+      safeWineId: string,
+      existingData: Record<string, unknown> | undefined,
+      fields: Record<string, unknown> | null,
+      expectedUid: string
+    ): string => {
+      const fails: string[] = [];
+      const validIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
+      if (!validIdRe.test(safeWineId)) fails.push("badWineId");
+      if (kind === "employee_stock") {
+        if (!existingData) fails.push("noExDoc");
+        else {
+          if (typeof existingData.id !== "string") fails.push("exNoId");
+          if (typeof existingData.ownerId !== "string") fails.push("exNoOwner");
+        }
+        return fails.length === 0 ? "ok" : fails.join("+");
+      }
+      if (kind === "update") {
+        if (!existingData) fails.push("noExDoc");
+        else {
+          if (existingData.ownerId !== expectedUid) fails.push(`exOwnerDiff:${String(existingData.ownerId)}`);
+          if (existingData.id !== safeWineId) fails.push(`exIdDiff:${String(existingData.id)}`);
+          const exExtra = Object.keys(existingData).filter((k) => !ALLOWED_WINE_DOC_KEYS.has(k));
+          if (exExtra.length > 0) fails.push(`exExtra:${exExtra.slice(0, 3).join("|")}`);
+        }
+      }
+      if (!fields) {
+        fails.push("noFields");
+        return fails.join("+");
+      }
+      for (const reqK of WINE_REQUIRED_KEYS) {
+        if (reqK === "createdAt" || reqK === "updatedAt") continue;
+        if (!(reqK in fields)) fails.push(`miss:${reqK}`);
+      }
+      const incExtra = Object.keys(fields).filter((k) => !ALLOWED_WINE_DOC_KEYS.has(k));
+      if (incExtra.length > 0) fails.push(`incExtra:${incExtra.join("|")}`);
+      if (fields.id !== safeWineId) fails.push("incIdDiff");
+      if (!validIdRe.test(String(fields.ownerId ?? ""))) fails.push("badOwnerId");
+      if (typeof fields.nombre !== "string" || fields.nombre.length < 1 || fields.nombre.length > 200) fails.push("badNombre");
+      if (typeof fields.tipo !== "string" || fields.tipo.length < 1 || fields.tipo.length > 40) fails.push("badTipo");
+      if (typeof fields.cantidad !== "number" || !Number.isInteger(fields.cantidad) || fields.cantidad < -100000 || fields.cantidad > 100000) fails.push("badCantidad");
+      if (typeof fields.unidadesPorCaja !== "number" || !Number.isInteger(fields.unidadesPorCaja) || fields.unidadesPorCaja < 1 || fields.unidadesPorCaja > 10000) fails.push("badUnidCaja");
+      if (typeof fields.scannedAt !== "string" || fields.scannedAt.length < 1 || fields.scannedAt.length > 64) fails.push("badScannedAt");
+      if (typeof fields.scannedImageDataUrl !== "string" || fields.scannedImageDataUrl.length > 180000) fails.push("badScanImg");
+      if (typeof fields.storeImageDataUrl !== "string" || fields.storeImageDataUrl.length > 180000) fails.push("badStoreImg");
+      if (Array.isArray(fields.variants) && fields.variants.length > 0) {
+        const v0 = fields.variants[0] as Record<string, unknown>;
+        if (!v0 || !validIdRe.test(String(v0.id ?? ""))) fails.push("badVar0Id");
+        if (!v0 || typeof v0.label !== "string" || v0.label.length < 1 || v0.label.length > 120) fails.push("badVar0Label");
+        if (!v0 || typeof v0.tipo !== "string" || v0.tipo.length < 1 || v0.tipo.length > 40) fails.push("badVar0Tipo");
+      }
+      if (Array.isArray(fields.priceHistory) && fields.priceHistory.length > 0) {
+        const ph0 = fields.priceHistory[0] as Record<string, unknown>;
+        if (!ph0 || !validIdRe.test(String(ph0.id ?? ""))) fails.push("badPh0Id");
+        if (!ph0 || typeof ph0.changedAt !== "string" || ph0.changedAt.length < 1 || ph0.changedAt.length > 64) fails.push("badPh0Date");
+      }
+      return fails.length === 0 ? "ok" : fails.join("+");
+    };
+
+    const executePurchaseBatch = async (
+      preferServer: boolean,
+      stockOnlyForExistingWines = false
+    ): Promise<CatalogStockSyncEntry[]> => {
+      stage = stockOnlyForExistingWines
+        ? "stock_only_read"
+        : preferServer
+          ? "server_recheck_read"
+          : "read_purchase";
+      const [purchaseSnap, wineReadResults] = await Promise.all([
+        preferServer
+          ? readWineDocPreferServer(ref)
+          : readWineDocCacheFirst(ref).then((r) => r.snap),
+        Promise.all(
+          preparedOps.map((op) =>
+            preferServer
+              ? readWineDocPreferServer(op.wineRef).then((snap) => ({ snap, fromCache: false }))
+              : readWineDocCacheFirst(op.wineRef)
+          )
+        ),
+      ]);
+
+      const purchaseExists = purchaseSnap.exists();
+      lastPurExists = purchaseExists;
+      const existingPurchaseData = purchaseExists
+        ? (purchaseSnap.data() as Record<string, unknown> | undefined)
+        : undefined;
+
+      const batch = writeBatch(db);
+      const purchaseDocForValidation: Record<string, unknown> = purchaseExists
+        ? {
+            id: existingPurchaseData?.id ?? safeId,
+            ownerId: existingPurchaseData?.ownerId ?? uid,
+            ...mutable,
+            createdAt:
+              existingPurchaseData && isFirestoreTimestampValue(existingPurchaseData.createdAt)
+                ? existingPurchaseData.createdAt
+                : new Date(),
+          }
+        : {
+            id: safeId,
+            ownerId: uid,
+            ...mutable,
+            createdAt: new Date(),
+          };
+      lastPurDiag = diagnosePurchaseRulesMismatch(
+        purchaseDocForValidation,
+        safeId,
+        uid,
+        existingPurchaseData
+      );
+
+      const purchaseCreateDoc = {
         id: safeId,
         ownerId: uid,
         ...mutable,
         createdAt: serverTimestamp(),
-      });
-    }
+      };
 
-    const catalogStockSyncs: CatalogStockSyncEntry[] = [];
-    const normalizedWrites = await Promise.all(
-      preparedOps.map(async (op, idx) => {
-        const wineSnap = wineReadResults[idx].snap;
-        const existingData = wineSnap.exists()
-          ? (wineSnap.data() as Record<string, unknown>)
-          : undefined;
-        const baseCantidad =
-          existingData &&
-          typeof existingData.cantidad === "number" &&
-          Number.isFinite(existingData.cantidad)
-            ? Math.max(0, Math.round(existingData.cantidad))
-            : Math.max(0, Math.round(op.targetWine.cantidad));
-        const nextCantidad =
-          op.delta !== 0
-            ? Math.min(100_000, Math.max(0, Math.round(baseCantidad + op.delta)))
-            : Math.min(100_000, Math.max(0, baseCantidad));
+      if (purchaseExists) {
+        stage = stockOnlyForExistingWines
+          ? "stock_only_update_purchase"
+          : preferServer
+            ? "server_recheck_update_purchase"
+            : "batch_update_purchase";
+        const needsPurchaseCreatedAtHeal =
+          !existingPurchaseData || !isFirestoreTimestampValue(existingPurchaseData.createdAt);
+        batch.update(ref, {
+          ...mutable,
+          ...(needsPurchaseCreatedAtHeal ? { createdAt: serverTimestamp() } : {}),
+        });
+      } else {
+        stage = stockOnlyForExistingWines
+          ? "stock_only_set_purchase"
+          : preferServer
+            ? "server_recheck_set_purchase"
+            : "batch_set_purchase";
+        batch.set(ref, purchaseCreateDoc);
+      }
 
-        const withHistory = op.anyPricingChanged
-          ? appendWinePriceHistoryIfChanged(
-              op.targetWine,
-              {
-                ...op.targetWine,
-                cantidad: nextCantidad,
-                outOfStock: op.delta !== 0 ? nextCantidad === 0 : Boolean(op.targetWine.outOfStock),
-                costo: op.costChanged && op.nextCost !== undefined ? op.nextCost : op.targetWine.costo ?? null,
-                precio: op.nextRetail ?? null,
-                precioMayorista: op.nextWholesale ?? null,
-              },
-              `Compra a proveedor (${mutable.supplierName})`
-            )
-          : op.targetWine;
+      const catalogStockSyncs: CatalogStockSyncEntry[] = [];
+      const normalizedWrites = await Promise.all(
+        preparedOps.map(async (op, idx) => {
+          const wineSnap = wineReadResults[idx].snap;
+          const existingData = wineSnap.exists()
+            ? (wineSnap.data() as Record<string, unknown>)
+            : undefined;
+          const baseCantidad =
+            existingData &&
+            typeof existingData.cantidad === "number" &&
+            Number.isFinite(existingData.cantidad)
+              ? Math.min(100_000, Math.max(-100_000, Math.round(existingData.cantidad)))
+              : Math.min(100_000, Math.max(-100_000, Math.round(op.targetWine.cantidad)));
+          const nextCantidad =
+            op.delta !== 0
+              ? Math.min(100_000, Math.max(0, Math.round(baseCantidad + op.delta)))
+              : Math.min(100_000, Math.max(-100_000, baseCantidad));
 
-        if (!wineSnap.exists()) {
-          const fullWine: WineItem = {
+          const withHistory = op.anyPricingChanged
+            ? appendWinePriceHistoryIfChanged(
+                op.targetWine,
+                {
+                  ...op.targetWine,
+                  cantidad: nextCantidad,
+                  outOfStock: op.delta !== 0 ? nextCantidad === 0 : Boolean(op.targetWine.outOfStock),
+                  costo: op.costChanged && op.nextCost !== undefined ? op.nextCost : op.targetWine.costo ?? null,
+                  precio: op.nextRetail ?? null,
+                  precioMayorista: op.nextWholesale ?? null,
+                },
+                `Compra a proveedor (${mutable.supplierName})`
+              )
+            : op.targetWine;
+
+          if (!wineSnap.exists()) {
+            const fullWine: WineItem = {
+              ...op.targetWine,
+              id: op.safeWineId,
+              cantidad: nextCantidad,
+              outOfStock: nextCantidad <= 0 ? true : Boolean(op.targetWine.outOfStock),
+              ...(op.costChanged && op.nextCost !== undefined ? { costo: op.nextCost } : {}),
+              ...(op.nextRetail !== undefined ? { precio: op.nextRetail } : {}),
+              ...(op.nextWholesale !== undefined ? { precioMayorista: op.nextWholesale } : {}),
+              ...(op.nextMarkupMode !== undefined ? { markupMode: op.nextMarkupMode } : {}),
+              ...(op.nextMarkupValue !== undefined ? { markupValue: op.nextMarkupValue } : {}),
+              ...(op.nextWholesaleMarkupMode !== undefined
+                ? { wholesaleMarkupMode: op.nextWholesaleMarkupMode }
+                : {}),
+              ...(op.nextWholesaleMarkupValue !== undefined
+                ? { wholesaleMarkupValue: op.nextWholesaleMarkupValue }
+                : {}),
+              ...(withHistory.priceHistory ? { priceHistory: withHistory.priceHistory } : {}),
+            };
+            const { fields } = await normalizeWinePayload(uid, fullWine);
+            return { op, kind: "set" as const, nextCantidad, fields, existingData: undefined };
+          }
+
+          const callerUid = auth.currentUser?.uid;
+          const isOwnerOfWine =
+            !existingData?.ownerId || !callerUid || existingData.ownerId === callerUid;
+          if (!isOwnerOfWine || stockOnlyForExistingWines) {
+            return { op, kind: "employee_stock" as const, nextCantidad, fields: null, existingData };
+          }
+
+          const preservedScannedImg =
+            op.targetWine.scannedImageDataUrl ||
+            (typeof existingData?.scannedImageDataUrl === "string"
+              ? existingData.scannedImageDataUrl
+              : "");
+          const preservedStoreImg =
+            op.targetWine.storeImageDataUrl ||
+            (typeof existingData?.storeImageDataUrl === "string"
+              ? existingData.storeImageDataUrl
+              : "");
+
+          const decision = decisionByWine.get(op.wineId);
+          const mergedWine: WineItem = {
             ...op.targetWine,
             id: op.safeWineId,
+            scannedImageDataUrl: preservedScannedImg,
+            storeImageDataUrl: preservedStoreImg,
             cantidad: nextCantidad,
-            outOfStock: nextCantidad === 0 ? true : Boolean(op.targetWine.outOfStock),
+            outOfStock: op.delta !== 0 ? nextCantidad <= 0 : Boolean(op.targetWine.outOfStock),
             ...(op.costChanged && op.nextCost !== undefined ? { costo: op.nextCost } : {}),
-            ...(op.nextRetail !== undefined ? { precio: op.nextRetail } : {}),
-            ...(op.nextWholesale !== undefined ? { precioMayorista: op.nextWholesale } : {}),
-            ...(op.nextMarkupMode !== undefined ? { markupMode: op.nextMarkupMode } : {}),
-            ...(op.nextMarkupValue !== undefined ? { markupValue: op.nextMarkupValue } : {}),
-            ...(op.nextWholesaleMarkupMode !== undefined
+            ...(op.retailChanged ? { precio: op.nextRetail ?? null } : {}),
+            ...(op.wholesaleChanged ? { precioMayorista: op.nextWholesale ?? null } : {}),
+            ...(decision?.updateRetail && op.nextMarkupMode ? { markupMode: op.nextMarkupMode } : {}),
+            ...(decision?.updateRetail && op.nextMarkupValue !== undefined
+              ? { markupValue: op.nextMarkupValue }
+              : {}),
+            ...(decision?.updateWholesale && op.nextWholesaleMarkupMode
               ? { wholesaleMarkupMode: op.nextWholesaleMarkupMode }
               : {}),
-            ...(op.nextWholesaleMarkupValue !== undefined
+            ...(decision?.updateWholesale && op.nextWholesaleMarkupValue !== undefined
               ? { wholesaleMarkupValue: op.nextWholesaleMarkupValue }
               : {}),
-            ...(withHistory.priceHistory ? { priceHistory: withHistory.priceHistory } : {}),
+            ...(op.anyPricingChanged && withHistory.priceHistory
+              ? { priceHistory: withHistory.priceHistory }
+              : {}),
           };
-          const { fields } = await normalizeWinePayload(uid, fullWine);
-          return { op, kind: "set" as const, nextCantidad, fields, existingData: undefined };
-        }
+          const { fields } = await normalizeWinePayload(uid, mergedWine);
+          return { op, kind: "update" as const, nextCantidad, fields, existingData };
+        })
+      );
 
-        const callerUid = auth.currentUser?.uid;
-        const isOwnerOfWine =
-          !existingData?.ownerId || !callerUid || existingData.ownerId === callerUid;
-        if (!isOwnerOfWine) {
-          return { op, kind: "employee_stock" as const, nextCantidad, fields: null, existingData };
-        }
-
-        const preservedScannedImg =
-          op.targetWine.scannedImageDataUrl ||
-          (typeof existingData?.scannedImageDataUrl === "string"
-            ? existingData.scannedImageDataUrl
-            : "");
-        const preservedStoreImg =
-          op.targetWine.storeImageDataUrl ||
-          (typeof existingData?.storeImageDataUrl === "string"
-            ? existingData.storeImageDataUrl
-            : "");
-
-        const decision = decisionByWine.get(op.wineId);
-        const mergedWine: WineItem = {
-          ...op.targetWine,
-          id: op.safeWineId,
-          scannedImageDataUrl: preservedScannedImg,
-          storeImageDataUrl: preservedStoreImg,
-          cantidad: nextCantidad,
-          outOfStock: op.delta !== 0 ? nextCantidad === 0 : Boolean(op.targetWine.outOfStock),
-          ...(op.costChanged && op.nextCost !== undefined ? { costo: op.nextCost } : {}),
-          ...(op.retailChanged ? { precio: op.nextRetail ?? null } : {}),
-          ...(op.wholesaleChanged ? { precioMayorista: op.nextWholesale ?? null } : {}),
-          ...(decision?.updateRetail && op.nextMarkupMode ? { markupMode: op.nextMarkupMode } : {}),
-          ...(decision?.updateRetail && op.nextMarkupValue !== undefined
-            ? { markupValue: op.nextMarkupValue }
-            : {}),
-          ...(decision?.updateWholesale && op.nextWholesaleMarkupMode
-            ? { wholesaleMarkupMode: op.nextWholesaleMarkupMode }
-            : {}),
-          ...(decision?.updateWholesale && op.nextWholesaleMarkupValue !== undefined
-            ? { wholesaleMarkupValue: op.nextWholesaleMarkupValue }
-            : {}),
-          ...(op.anyPricingChanged && withHistory.priceHistory
-            ? { priceHistory: withHistory.priceHistory }
-            : {}),
-        };
-        const { fields } = await normalizeWinePayload(uid, mergedWine);
-        return { op, kind: "update" as const, nextCantidad, fields, existingData };
-      })
-    );
-
-    for (const item of normalizedWrites) {
-      if (item.op.delta !== 0) {
-        catalogStockSyncs.push({
-          wineId: item.op.wineId,
-          stock: item.nextCantidad,
-          outOfStock: item.nextCantidad === 0,
-        });
-      }
-      if (item.kind === "set" && item.fields) {
-        stage = `batch_set_wine_${item.op.safeWineId}`;
-        batch.set(item.op.wineRef, {
-          ...item.fields,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } else if (item.kind === "employee_stock") {
-        stage = `batch_update_wine_${item.op.safeWineId}`;
-        batch.update(item.op.wineRef, {
-          ...(item.op.delta !== 0
-            ? { cantidad: item.nextCantidad, outOfStock: item.nextCantidad === 0 }
-            : {}),
-          updatedAt: serverTimestamp(),
-        });
-      } else if (item.kind === "update" && item.fields) {
-        stage = `batch_update_wine_${item.op.safeWineId}`;
-        const {
-          id: _id,
-          ownerId: _ownerId,
-          scannedAt: normalizedScannedAt,
-          ...mutableWineFields
-        } = item.fields;
-        batch.update(
-          item.op.wineRef,
-          buildWineUpdatePayload(item.existingData, mutableWineFields, normalizedScannedAt)
+      lastWineDiags = normalizedWrites.map((item) => {
+        const d = diagnoseWineRulesMismatch(
+          item.kind,
+          item.op.safeWineId,
+          item.existingData,
+          item.fields,
+          uid
         );
+        return `${item.op.safeWineId}:${item.kind}:${item.existingData ? "ex1" : "ex0"}:${d}`;
+      });
+
+      for (const item of normalizedWrites) {
+        if (item.op.delta !== 0) {
+          catalogStockSyncs.push({
+            wineId: item.op.wineId,
+            stock: item.nextCantidad,
+            outOfStock: item.nextCantidad === 0,
+          });
+        }
+        if (item.kind === "set" && item.fields) {
+          stage = `batch_set_wine_${item.op.safeWineId}`;
+          batch.set(item.op.wineRef, {
+            ...item.fields,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (item.kind === "employee_stock") {
+          stage = `batch_update_wine_${item.op.safeWineId}`;
+          batch.update(item.op.wineRef, {
+            cantidad: item.nextCantidad,
+            outOfStock: item.nextCantidad === 0,
+            updatedAt: serverTimestamp(),
+          });
+        } else if (item.kind === "update" && item.fields) {
+          stage = `batch_update_wine_${item.op.safeWineId}`;
+          const {
+            id: _id,
+            ownerId: _ownerId,
+            scannedAt: normalizedScannedAt,
+            ...mutableWineFields
+          } = item.fields;
+          batch.update(
+            item.op.wineRef,
+            buildWineUpdatePayload(
+              item.existingData,
+              mutableWineFields,
+              normalizedScannedAt,
+              item.op.safeWineId
+            )
+          );
+        }
+      }
+
+      stage = stockOnlyForExistingWines
+        ? "stock_only_batch_commit"
+        : preferServer
+          ? "server_recheck_batch_commit"
+          : "batch_commit";
+      try {
+        await batch.commit();
+      } catch (commitErr) {
+        // When both full and stock-only batches fail and the purchase doc itself does not exist yet,
+        // probe committing the purchase document standalone (zero stock mutation = zero double-counting risk)
+        if (stockOnlyForExistingWines && !purchaseExists && !isFirestoreOfflineError(commitErr) && !isFirestoreQuotaError(commitErr)) {
+          try {
+            const isoBatch = writeBatch(db);
+            isoBatch.set(ref, purchaseCreateDoc);
+            await isoBatch.commit();
+            lastPurExists = true;
+            lastIsolatedPur = "ok";
+          } catch (isoErr) {
+            lastIsolatedPur = isoErr instanceof Error ? isoErr.message.slice(0, 80) : "err";
+          }
+        }
+        throw commitErr;
+      }
+      return catalogStockSyncs;
+    };
+
+    let catalogStockSyncs: CatalogStockSyncEntry[] = [];
+    try {
+      catalogStockSyncs = await executePurchaseBatch(false, false);
+    } catch (firstErr) {
+      if (isFirestoreOfflineError(firstErr) || isFirestoreQuotaError(firstErr)) {
+        throw firstErr;
+      }
+      try {
+        catalogStockSyncs = await executePurchaseBatch(true, false);
+      } catch (secondErr) {
+        if (isFirestoreOfflineError(secondErr) || isFirestoreQuotaError(secondErr)) {
+          throw secondErr;
+        }
+        // Fallback: commit purchase + stock-only updates atomically (bypasses legacy extra keys on wine docs)
+        catalogStockSyncs = await executePurchaseBatch(true, true);
       }
     }
 
-    stage = "batch_commit";
-    await batch.commit();
     if (catalogStockSyncs.length > 0) {
       void syncWineStockToPublishedCatalogs(uid, catalogStockSyncs);
     }
@@ -5028,7 +5761,20 @@ export async function savePurchaseWithStockInFirestore(
       updatedAt: nowIso,
     };
   } catch (error) {
-    const diag = `stage=${stage},ownerMatch=${auth.currentUser?.uid === uid},verified=${Boolean(auth.currentUser?.emailVerified)}`;
+    const diag = [
+      `stage=${stage}`,
+      `ownerMatch=${auth.currentUser?.uid === uid}`,
+      `verified=${Boolean(auth.currentUser?.emailVerified)}`,
+      `purExists=${lastPurExists}`,
+      `purDiag=${lastPurDiag || "na"}`,
+      ...(lastIsolatedPur ? [`isoPur=${lastIsolatedPur}`] : []),
+      `items=${normalized.items.length}`,
+      `sched=${normalized.paymentSchedule.length}`,
+      `taxes=${normalized.taxes.length}`,
+      `wineOps=${lastWineOpsCount}`,
+      ...(lastWineDiags.length > 0 ? [`wineDiags=[${lastWineDiags.join(";")}]`] : []),
+      `supIdL=${normalized.supplierId.length}`,
+    ].join(",");
     const wrappedError =
       error instanceof Error
         ? new Error(`${error.message} [${diag}]`)
@@ -5070,39 +5816,61 @@ export async function deletePurchaseWithStockInFirestore(
       }
     }
 
-    const [purExists, wineReads] = await Promise.all([
-      doesDocExistCacheFirst(purRef),
-      Promise.all(decEntries.map((entry) => readWineDocCacheFirst(entry.wineRef))),
-    ]);
+    const executeDeleteBatch = async (preferServer: boolean): Promise<CatalogStockSyncEntry[]> => {
+      const [purSnap, wineReads] = await Promise.all([
+        preferServer
+          ? readWineDocPreferServer(purRef)
+          : readWineDocCacheFirst(purRef).then((r) => r.snap),
+        Promise.all(
+          decEntries.map((entry) =>
+            preferServer
+              ? readWineDocPreferServer(entry.wineRef).then((snap) => ({ snap, fromCache: false }))
+              : readWineDocCacheFirst(entry.wineRef)
+          )
+        ),
+      ]);
 
-    const batch = writeBatch(db);
-    if (purExists) {
-      batch.delete(purRef);
+      const batch = writeBatch(db);
+      if (purSnap.exists()) {
+        batch.delete(purRef);
+      }
+      const catalogStockSyncs: CatalogStockSyncEntry[] = [];
+
+      decEntries.forEach((entry, idx) => {
+        const { snap } = wineReads[idx];
+        if (!snap.exists()) return;
+        const data = snap.data() as Record<string, unknown>;
+        const baseCantidad =
+          typeof data.cantidad === "number" && Number.isFinite(data.cantidad)
+            ? Math.min(100_000, Math.max(-100_000, Math.round(data.cantidad)))
+            : Math.min(100_000, Math.max(-100_000, Math.round(entry.w.cantidad)));
+        const nextCantidad = Math.max(0, Math.round(baseCantidad - entry.qtyToRemove));
+        batch.update(entry.wineRef, {
+          cantidad: nextCantidad,
+          outOfStock: nextCantidad <= 0,
+          updatedAt: serverTimestamp(),
+        });
+        catalogStockSyncs.push({
+          wineId: entry.wineId,
+          stock: nextCantidad,
+          outOfStock: nextCantidad === 0,
+        });
+      });
+
+      await batch.commit();
+      return catalogStockSyncs;
+    };
+
+    let catalogStockSyncs: CatalogStockSyncEntry[] = [];
+    try {
+      catalogStockSyncs = await executeDeleteBatch(false);
+    } catch (firstErr) {
+      if (isFirestoreOfflineError(firstErr) || isFirestoreQuotaError(firstErr)) {
+        throw firstErr;
+      }
+      catalogStockSyncs = await executeDeleteBatch(true);
     }
-    const catalogStockSyncs: CatalogStockSyncEntry[] = [];
 
-    decEntries.forEach((entry, idx) => {
-      const { snap } = wineReads[idx];
-      if (!snap.exists()) return;
-      const data = snap.data() as Record<string, unknown>;
-      const baseCantidad =
-        typeof data.cantidad === "number" && Number.isFinite(data.cantidad)
-          ? Math.max(0, Math.round(data.cantidad))
-          : Math.max(0, Math.round(entry.w.cantidad));
-      const nextCantidad = Math.max(0, Math.round(baseCantidad - entry.qtyToRemove));
-      batch.update(entry.wineRef, {
-        cantidad: nextCantidad,
-        outOfStock: nextCantidad === 0,
-        updatedAt: serverTimestamp(),
-      });
-      catalogStockSyncs.push({
-        wineId: entry.wineId,
-        stock: nextCantidad,
-        outOfStock: nextCantidad === 0,
-      });
-    });
-
-    await batch.commit();
     if (ownerUid && catalogStockSyncs.length > 0) {
       void syncWineStockToPublishedCatalogs(ownerUid, catalogStockSyncs);
     }
@@ -5200,28 +5968,15 @@ export async function createSupplierPaymentInFirestore(
   const shouldApplyPurchaseDelta = !isCheck || resolvedCheckStatus === "cleared";
 
   try {
-    let validPurchaseId = "";
-    let purchaseRef: ReturnType<typeof doc> | null = null;
-    let purchaseSnapExists = false;
-    let serverPurchaseData: Record<string, unknown> | null = null;
-
-    if (linkedPurchase?.id) {
-      const safePurId = sanitizeFirestoreId(linkedPurchase.id, "pur");
-      purchaseRef = doc(db, "purchases", safePurId);
-      const purchaseSnap = await getDoc(purchaseRef);
-      if (purchaseSnap.exists()) {
-        purchaseSnapExists = true;
-        validPurchaseId = safePurId;
-        serverPurchaseData = purchaseSnap.data() as Record<string, unknown>;
-      }
-    }
-
+    const payRef = doc(db, "supplierPayments", safeId);
     const payload: Record<string, unknown> = {
       id: safeId,
       ownerId: uid,
       supplierId: clampString(payment.supplierId, 128) || "sup_unknown",
       supplierName: clampString(payment.supplierName, 150) || "Proveedor",
-      purchaseId: validPurchaseId || (linkedPurchase ? "" : clampString(payment.purchaseId, 128)),
+      purchaseId: linkedPurchase?.id
+        ? sanitizeFirestoreId(linkedPurchase.id, "pur")
+        : clampString(payment.purchaseId, 128),
       purchaseLabel: clampString(payment.purchaseLabel, 120),
       paymentDate: clampString(payment.paymentDate, 32) || getTodayIsoDate(),
       amount: safeAmount,
@@ -5237,44 +5992,74 @@ export async function createSupplierPaymentInFirestore(
       updatedAt: serverTimestamp(),
     };
 
-    const batch = writeBatch(db);
-    batch.set(doc(db, "supplierPayments", safeId), payload);
+    await withServerRecheck(async (preferServer) => {
+      if (preferServer) {
+        const existingPaySnap = await readWineDocPreferServer(payRef);
+        if (existingPaySnap.exists()) {
+          return;
+        }
+      }
 
-    if (shouldApplyPurchaseDelta && purchaseRef && purchaseSnapExists && linkedPurchase) {
-      const currentTotal = clampAmount(serverPurchaseData?.total ?? linkedPurchase.total);
-      const currentPaid = clampAmount(serverPurchaseData?.paidAmount ?? linkedPurchase.paidAmount);
-      const rawSchedule = Array.isArray(serverPurchaseData?.paymentSchedule)
-        ? serverPurchaseData.paymentSchedule
-        : linkedPurchase.paymentSchedule;
-      const nextPaid = Math.min(
-        currentTotal,
-        Math.round((currentPaid + safeAmount) * 100) / 100
-      );
-      const nextStatus: PurchasePaymentStatus =
-        currentTotal > 0 && nextPaid >= currentTotal - 0.01
-          ? "paid"
-          : nextPaid > 0
-            ? "partial"
-            : "pending";
-      const nextSchedule = rawSchedule.slice(0, 24).map((s, idx) => {
-        const row = (s ?? {}) as Record<string, unknown>;
-        return {
-          id: clampString(row.id, 128) || `sch_${idx + 1}`,
-          dueDate: clampString(row.dueDate, 32),
-          amount: clampAmount(row.amount),
-          note: clampString(row.note, 120),
-          paid: nextStatus === "paid" ? true : Boolean(row.paid),
-        };
-      });
-      batch.update(purchaseRef, {
-        paidAmount: nextPaid,
-        paymentStatus: nextStatus,
-        paymentSchedule: nextSchedule,
-        updatedAt: serverTimestamp(),
-      });
-    }
+      let validPurchaseId = "";
+      let purchaseRef: ReturnType<typeof doc> | null = null;
+      let purchaseSnapExists = false;
+      let serverPurchaseData: Record<string, unknown> | null = null;
 
-    await batch.commit();
+      if (linkedPurchase?.id) {
+        const safePurId = sanitizeFirestoreId(linkedPurchase.id, "pur");
+        purchaseRef = doc(db, "purchases", safePurId);
+        const purchaseSnap = await readWineDocPreferServer(purchaseRef);
+        if (purchaseSnap.exists()) {
+          purchaseSnapExists = true;
+          validPurchaseId = safePurId;
+          serverPurchaseData = purchaseSnap.data() as Record<string, unknown>;
+        }
+      }
+
+      const finalPayload = {
+        ...payload,
+        purchaseId: validPurchaseId || (linkedPurchase ? "" : clampString(payment.purchaseId, 128)),
+      };
+
+      const batch = writeBatch(db);
+      batch.set(payRef, finalPayload);
+
+      if (shouldApplyPurchaseDelta && purchaseRef && purchaseSnapExists && linkedPurchase) {
+        const currentTotal = clampAmount(serverPurchaseData?.total ?? linkedPurchase.total);
+        const currentPaid = clampAmount(serverPurchaseData?.paidAmount ?? linkedPurchase.paidAmount);
+        const rawSchedule = Array.isArray(serverPurchaseData?.paymentSchedule)
+          ? serverPurchaseData.paymentSchedule
+          : linkedPurchase.paymentSchedule;
+        const nextPaid = Math.min(
+          currentTotal,
+          Math.round((currentPaid + safeAmount) * 100) / 100
+        );
+        const nextStatus: PurchasePaymentStatus =
+          currentTotal > 0 && nextPaid >= currentTotal - 0.01
+            ? "paid"
+            : nextPaid > 0
+              ? "partial"
+              : "pending";
+        const nextSchedule = rawSchedule.slice(0, 24).map((s, idx) => {
+          const row = (s ?? {}) as Record<string, unknown>;
+          return {
+            id: clampString(row.id, 128) || `sch_${idx + 1}`,
+            dueDate: clampString(row.dueDate, 32),
+            amount: clampAmount(row.amount),
+            note: clampString(row.note, 120),
+            paid: nextStatus === "paid" ? true : Boolean(row.paid),
+          };
+        });
+        batch.update(purchaseRef, {
+          paidAmount: nextPaid,
+          paymentStatus: nextStatus,
+          paymentSchedule: nextSchedule,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+    });
     const nowIso = new Date().toISOString();
     return {
       id: safeId,
@@ -5310,12 +6095,12 @@ export async function updateSupplierPaymentCheckStatusInFirestore(
   const path = `supplierPayments/${safeId}`;
   try {
     const payRef = doc(db, "supplierPayments", safeId);
-    const paySnap = await getDoc(payRef);
+    const paySnap = await readWineDocPreferServer(payRef);
+    if (!paySnap.exists()) return;
+
     const prevPersistedStatus: CheckStatus =
-      paySnap.exists()
-        ? sanitizeCheckStatus((paySnap.data() as Record<string, unknown>).checkStatus) ??
-          "cleared"
-        : payment.checkStatus ?? "cleared";
+      sanitizeCheckStatus((paySnap.data() as Record<string, unknown>).checkStatus) ??
+      "cleared";
 
     let purchaseDelta = 0;
     if (prevPersistedStatus !== "cleared" && nextStatus === "cleared") {
@@ -5332,7 +6117,7 @@ export async function updateSupplierPaymentCheckStatusInFirestore(
     if (purchaseDelta !== 0 && targetPurchaseId) {
       const safePurId = sanitizeFirestoreId(targetPurchaseId, "pur");
       purchaseRef = doc(db, "purchases", safePurId);
-      const purSnap = await getDoc(purchaseRef);
+      const purSnap = await readWineDocPreferServer(purchaseRef);
       if (purSnap.exists()) {
         purchaseSnapExists = true;
         serverPurchaseData = purSnap.data() as Record<string, unknown>;
@@ -5341,15 +6126,13 @@ export async function updateSupplierPaymentCheckStatusInFirestore(
 
     const nowIso = new Date().toISOString();
     const batch = writeBatch(db);
-    if (paySnap.exists()) {
-      batch.update(payRef, {
-        checkStatus: nextStatus,
-        checkStatusUpdatedAt: nowIso,
-        checkRejectionReason:
-          nextStatus === "rejected" ? clampString(rejectionReason, 300) : "",
-        updatedAt: serverTimestamp(),
-      });
-    }
+    batch.update(payRef, {
+      checkStatus: nextStatus,
+      checkStatusUpdatedAt: nowIso,
+      checkRejectionReason:
+        nextStatus === "rejected" ? clampString(rejectionReason, 300) : "",
+      updatedAt: serverTimestamp(),
+    });
 
     if (purchaseRef && purchaseSnapExists && serverPurchaseData && purchaseDelta !== 0) {
       const currentTotal = clampAmount(serverPurchaseData.total ?? linkedPurchase?.total);
@@ -5401,23 +6184,28 @@ export async function deleteSupplierPaymentInFirestore(
   const path = `supplierPayments/${safeId}`;
   try {
     const payRef = doc(db, "supplierPayments", safeId);
-    const paySnap = await getDoc(payRef);
-    const persistedStatus = paySnap.exists()
-      ? sanitizeCheckStatus((paySnap.data() as Record<string, unknown>).checkStatus)
-      : payment.checkStatus;
+    const paySnap = await readWineDocPreferServer(payRef);
+    if (!paySnap.exists()) {
+      return;
+    }
+    const persistedData = paySnap.data() as Record<string, unknown>;
+    const persistedStatus = sanitizeCheckStatus(persistedData.checkStatus);
+    const persistedMethod = sanitizeSupplierPaymentMethod(persistedData.method ?? payment.method);
     const wasCreditedToPurchase =
-      payment.method !== "Cheque" ||
+      persistedMethod !== "Cheque" ||
       persistedStatus === "cleared" ||
       persistedStatus === undefined;
 
     let purchaseRef: ReturnType<typeof doc> | null = null;
     let purchaseSnapExists = false;
     let serverPurchaseData: Record<string, unknown> | null = null;
+    const targetPurchaseId =
+      clampString(persistedData.purchaseId, 128) || linkedPurchase?.id || "";
 
-    if (wasCreditedToPurchase && linkedPurchase?.id) {
-      const safePurId = sanitizeFirestoreId(linkedPurchase.id, "pur");
+    if (wasCreditedToPurchase && targetPurchaseId) {
+      const safePurId = sanitizeFirestoreId(targetPurchaseId, "pur");
       purchaseRef = doc(db, "purchases", safePurId);
-      const snap = await getDoc(purchaseRef);
+      const snap = await readWineDocPreferServer(purchaseRef);
       if (snap.exists()) {
         purchaseSnapExists = true;
         serverPurchaseData = snap.data() as Record<string, unknown>;
@@ -5425,19 +6213,18 @@ export async function deleteSupplierPaymentInFirestore(
     }
 
     const batch = writeBatch(db);
-    if (paySnap.exists()) {
-      batch.delete(payRef);
-    }
+    batch.delete(payRef);
 
-    if (wasCreditedToPurchase && purchaseRef && purchaseSnapExists && linkedPurchase) {
-      const currentTotal = clampAmount(serverPurchaseData?.total ?? linkedPurchase.total);
-      const currentPaid = clampAmount(serverPurchaseData?.paidAmount ?? linkedPurchase.paidAmount);
-      const rawSchedule = Array.isArray(serverPurchaseData?.paymentSchedule)
+    if (wasCreditedToPurchase && purchaseRef && purchaseSnapExists && serverPurchaseData) {
+      const currentTotal = clampAmount(serverPurchaseData.total ?? linkedPurchase?.total);
+      const currentPaid = clampAmount(serverPurchaseData.paidAmount ?? linkedPurchase?.paidAmount);
+      const rawSchedule = Array.isArray(serverPurchaseData.paymentSchedule)
         ? serverPurchaseData.paymentSchedule
-        : linkedPurchase.paymentSchedule;
+        : linkedPurchase?.paymentSchedule ?? [];
+      const revertAmount = clampAmount(persistedData.amount ?? payment.amount);
       const nextPaid = Math.max(
         0,
-        Math.round((currentPaid - payment.amount) * 100) / 100
+        Math.round((currentPaid - revertAmount) * 100) / 100
       );
       const nextStatus: PurchasePaymentStatus =
         currentTotal > 0 && nextPaid >= currentTotal - 0.01
@@ -5537,19 +6324,26 @@ export async function saveCustomerInFirestore(
   };
 
   try {
-    const exists = await doesDocExistCacheFirst(ref);
-    if (exists) {
-      await updateDoc(ref, mutable);
-    } else {
-      const batch = writeBatch(db);
-      batch.set(ref, {
-        id: safeId,
-        ownerId: uid,
-        ...mutable,
-        createdAt: serverTimestamp(),
-      });
-      await batch.commit();
-    }
+    await withServerRecheck(async (preferServer) => {
+      const snap = await readDocWithMode(ref, preferServer);
+      if (snap.exists()) {
+        const existingData = snap.data() as Record<string, unknown>;
+        const needsLegacyCreatedAt = !(existingData.createdAt instanceof Timestamp);
+        await updateDoc(ref, {
+          ...mutable,
+          ...(needsLegacyCreatedAt ? { createdAt: serverTimestamp() } : {}),
+        });
+      } else {
+        const batch = writeBatch(db);
+        batch.set(ref, {
+          id: safeId,
+          ownerId: uid,
+          ...mutable,
+          createdAt: serverTimestamp(),
+        });
+        await batch.commit();
+      }
+    });
     const nowIso = new Date().toISOString();
     return {
       id: safeId,
@@ -5732,8 +6526,8 @@ export async function updateCustomerDebtCheckStatusInFirestore(
   const path = `customerDebtMovements/${safeId}`;
   try {
     const movRef = doc(db, "customerDebtMovements", safeId);
-    const exists = await doesDocExistCacheFirst(movRef);
-    if (!exists) return;
+    const snap = await readWineDocPreferServer(movRef);
+    if (!snap.exists()) return;
     await updateDoc(movRef, {
       checkStatus: nextStatus,
       checkStatusUpdatedAt: new Date().toISOString(),
@@ -5879,11 +6673,14 @@ export function computeCreditNoteStockRestorations(
   for (const [wineId, addQty] of addQtyByWine.entries()) {
     const existing = byId.get(wineId);
     if (!existing) continue;
-    const nextCantidad = Math.min(100_000, Math.max(0, existing.cantidad + addQty));
+    const nextCantidad = Math.min(
+      100_000,
+      Math.max(-100_000, Math.round(existing.cantidad) + addQty)
+    );
     updates.push({
       wineId,
       nextCantidad,
-      nextOutOfStock: nextCantidad === 0,
+      nextOutOfStock: nextCantidad <= 0,
       delta: addQty,
     });
   }
@@ -5917,8 +6714,8 @@ export async function createCreditNoteWithStockReturnInFirestore(
   const safeNoteNumber = Math.min(99_999_999, Math.max(1, Math.round(note.noteNumber || 1)));
 
   try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, "creditNotes", safeId), {
+    const cnRef = doc(db, "creditNotes", safeId);
+    const cnPayload = {
       id: safeId,
       ownerId: uid,
       noteNumber: safeNoteNumber,
@@ -5938,71 +6735,93 @@ export async function createCreditNoteWithStockReturnInFirestore(
       status: "emitted",
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
 
-    const catalogStockSyncs: CatalogStockSyncEntry[] = [];
-    const wineReads = await Promise.all(
-      stockRestorations.map(async (st) => {
-        const safeWineId = sanitizeFirestoreId(st.wineId, "wine");
-        const wineRef = doc(db, "wines", safeWineId);
-        const { snap } = await readWineDocCacheFirst(wineRef);
-        return { st, safeWineId, wineRef, snap };
-      })
-    );
-    for (const { st, safeWineId, wineRef, snap } of wineReads) {
-      if (snap.exists()) {
-        const currentCantidad = Math.max(
-          0,
-          Math.round(Number((snap.data() as Record<string, unknown>).cantidad) || 0)
+    const catalogStockSyncs = await withServerRecheck<CatalogStockSyncEntry[]>(
+      async (preferServer) => {
+        if (preferServer) {
+          const existingCnSnap = await readWineDocPreferServer(cnRef);
+          if (existingCnSnap.exists()) {
+            return [];
+          }
+        }
+
+        const batch = writeBatch(db);
+        batch.set(cnRef, cnPayload);
+
+        const nextCatalogSyncs: CatalogStockSyncEntry[] = [];
+        const wineReads = await Promise.all(
+          stockRestorations.map(async (st) => {
+            const safeWineId = sanitizeFirestoreId(st.wineId, "wine");
+            const wineRef = doc(db, "wines", safeWineId);
+            const snap = await readDocWithMode(wineRef, preferServer);
+            return { st, safeWineId, wineRef, snap };
+          })
         );
-        const nextCant =
-          typeof st.delta === "number" && Number.isFinite(st.delta)
-            ? Math.min(100_000, Math.max(0, Math.round(currentCantidad + st.delta)))
-            : Math.max(
-                Math.min(100_000, Math.max(0, Math.round(st.nextCantidad))),
-                currentCantidad
-              );
-        const nextOut = nextCant === 0;
-        batch.update(wineRef, {
-          cantidad: nextCant,
-          outOfStock: nextOut,
-          updatedAt: serverTimestamp(),
-        });
-        catalogStockSyncs.push({
-          wineId: safeWineId,
-          stock: nextCant,
-          outOfStock: nextOut,
-        });
+        for (const { st, safeWineId, wineRef, snap } of wineReads) {
+          if (snap.exists()) {
+            const currentCantidad = Math.min(
+              100_000,
+              Math.max(
+                -100_000,
+                Math.round(Number((snap.data() as Record<string, unknown>).cantidad) || 0)
+              )
+            );
+            const nextCant =
+              typeof st.delta === "number" && Number.isFinite(st.delta)
+                ? Math.min(100_000, Math.max(-100_000, Math.round(currentCantidad + st.delta)))
+                : Math.max(
+                    Math.min(100_000, Math.max(-100_000, Math.round(st.nextCantidad))),
+                    currentCantidad
+                  );
+            const nextOut = nextCant <= 0;
+            batch.update(wineRef, {
+              cantidad: nextCant,
+              outOfStock: nextOut,
+              updatedAt: serverTimestamp(),
+            });
+            nextCatalogSyncs.push({
+              wineId: safeWineId,
+              stock: Math.max(0, nextCant),
+              outOfStock: nextOut,
+            });
+          }
+        }
+
+        if (note.creditToAccount && safeCustomerId && safeTotal > 0) {
+          const movId = sanitizeFirestoreId(`cdm_${safeId}`, "cdm");
+          const movRef = doc(db, "customerDebtMovements", movId);
+          const movSnap = preferServer ? await readWineDocPreferServer(movRef) : null;
+          if (!movSnap || !movSnap.exists()) {
+            const ncLabel = `NC #${String(safeNoteNumber).padStart(5, "0")}`;
+            const ticketLabel = `Ticket #${String(note.saleTicketNumber || 1).padStart(5, "0")}`;
+            batch.set(movRef, {
+              id: movId,
+              ownerId: uid,
+              customerId: safeCustomerId,
+              customerName: safeCustomerName,
+              kind: "payment",
+              saleId: clampString(note.saleId, 128),
+              ticketLabel: `${ncLabel} (${ticketLabel})`,
+              movementDate: clampString(note.movementDate, 32) || getTodayIsoDate(),
+              dueDate: "",
+              amount: safeTotal,
+              paymentMethod: "Nota de Credito",
+              reference: ncLabel,
+              notes: clampString(
+                note.notes || `Nota de Crédito ${ncLabel} sobre ${ticketLabel}`,
+                500
+              ),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+
+        await batch.commit();
+        return nextCatalogSyncs;
       }
-    }
-
-    if (note.creditToAccount && safeCustomerId && safeTotal > 0) {
-      const movId = sanitizeFirestoreId(`cdm_${safeId}`, "cdm");
-      const ncLabel = `NC #${String(safeNoteNumber).padStart(5, "0")}`;
-      const ticketLabel = `Ticket #${String(note.saleTicketNumber || 1).padStart(5, "0")}`;
-      batch.set(doc(db, "customerDebtMovements", movId), {
-        id: movId,
-        ownerId: uid,
-        customerId: safeCustomerId,
-        customerName: safeCustomerName,
-        kind: "payment",
-        saleId: clampString(note.saleId, 128),
-        ticketLabel: `${ncLabel} (${ticketLabel})`,
-        movementDate: clampString(note.movementDate, 32) || getTodayIsoDate(),
-        dueDate: "",
-        amount: safeTotal,
-        paymentMethod: "Nota de Credito",
-        reference: ncLabel,
-        notes: clampString(
-          note.notes || `Nota de Crédito ${ncLabel} sobre ${ticketLabel}`,
-          500
-        ),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    await batch.commit();
+    );
     if (catalogStockSyncs.length > 0) {
       void syncWineStockToPublishedCatalogs(uid, catalogStockSyncs);
     }
@@ -6426,18 +7245,32 @@ export async function confirmWebOrderWithStockInFirestore(
 
   const safeOrderId = sanitizeFirestoreId(order.id, "ped");
   const path = `pedidos_web/${safeOrderId}`;
+  const orderRef = doc(db, "pedidos_web", safeOrderId);
   try {
+    const orderSnap = await readWineDocPreferServer(orderRef);
+    if (!orderSnap.exists()) {
+      throw new Error("El pedido web ya no existe.");
+    }
+    const serverStatus = sanitizeWebOrderStatus(
+      (orderSnap.data() as Record<string, unknown>).status
+    );
+    if (serverStatus !== "Pendiente") {
+      throw new Error(
+        `Este pedido ya fue procesado en otro dispositivo (estado actual: ${serverStatus}).`
+      );
+    }
+
     const wineReads = await Promise.all(
       stockUpdates.map(async (st) => {
         const safeWineId = sanitizeFirestoreId(st.wineId, "wine");
         const wineRef = doc(db, "wines", safeWineId);
-        const { snap } = await readWineDocCacheFirst(wineRef);
+        const snap = await readWineDocPreferServer(wineRef);
         return { st, wineRef, snap };
       })
     );
     const resolvedUpdates: PosStockDecrementUpdate[] = [];
     const batch = writeBatch(db);
-    batch.update(doc(db, "pedidos_web", safeOrderId), {
+    batch.update(orderRef, {
       status: "Confirmado",
       stockDeducted: true,
       updatedAt: serverTimestamp(),
@@ -6474,6 +7307,9 @@ export async function confirmWebOrderWithStockInFirestore(
     }
     return resolvedUpdates.length > 0 ? resolvedUpdates : stockUpdates;
   } catch (error) {
+    if (error instanceof Error && (error.message.includes("ya no existe") || error.message.includes("otro dispositivo"))) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -6486,58 +7322,72 @@ export async function cancelWebOrderWithStockInFirestore(
     throw new Error("No se puede cancelar un pedido ya completado o cancelado.");
   }
 
-  const stockRestorations: PosStockDecrementUpdate[] = [];
-  if (order.stockDeducted) {
-    const restoreByWine = new Map<string, { wine: WineItem; qty: number }>();
-    for (const item of order.items) {
-      if (Array.isArray(item.comboComponents) && item.comboComponents.length > 0) {
-        for (const comp of item.comboComponents) {
-          const wine = findMatchingWineForOrderItem(wines, comp.wineId);
+  const safeOrderId = sanitizeFirestoreId(order.id, "ped");
+  const path = `pedidos_web/${safeOrderId}`;
+  const orderRef = doc(db, "pedidos_web", safeOrderId);
+  try {
+    const orderSnap = await readWineDocPreferServer(orderRef);
+    if (!orderSnap.exists()) {
+      throw new Error("El pedido web ya no existe.");
+    }
+    const serverOrderData = orderSnap.data() as Record<string, unknown>;
+    const serverStatus = sanitizeWebOrderStatus(serverOrderData.status);
+    if (serverStatus === "Completado" || serverStatus === "Cancelado") {
+      throw new Error(
+        `El pedido ya fue cerrado en otro dispositivo (estado actual: ${serverStatus}).`
+      );
+    }
+    const shouldRestoreStock = Boolean(serverOrderData.stockDeducted);
+
+    const stockRestorations: PosStockDecrementUpdate[] = [];
+    if (shouldRestoreStock) {
+      const restoreByWine = new Map<string, { wine: WineItem; qty: number }>();
+      for (const item of order.items) {
+        if (Array.isArray(item.comboComponents) && item.comboComponents.length > 0) {
+          for (const comp of item.comboComponents) {
+            const wine = findMatchingWineForOrderItem(wines, comp.wineId);
+            if (!wine) continue;
+            const prev = restoreByWine.get(wine.id);
+            restoreByWine.set(wine.id, {
+              wine,
+              qty: (prev?.qty ?? 0) + comp.qty * item.qty,
+            });
+          }
+        } else {
+          const wine = findMatchingWineForOrderItem(wines, item.wineId);
           if (!wine) continue;
           const prev = restoreByWine.get(wine.id);
           restoreByWine.set(wine.id, {
             wine,
-            qty: (prev?.qty ?? 0) + comp.qty * item.qty,
+            qty: (prev?.qty ?? 0) + item.qty,
           });
         }
-      } else {
-        const wine = findMatchingWineForOrderItem(wines, item.wineId);
-        if (!wine) continue;
-        const prev = restoreByWine.get(wine.id);
-        restoreByWine.set(wine.id, {
-          wine,
-          qty: (prev?.qty ?? 0) + item.qty,
+      }
+      for (const { wine, qty } of restoreByWine.values()) {
+        const nextCantidad = Math.min(
+          100_000,
+          Math.max(0, Math.round(Number(wine.cantidad) || 0) + qty)
+        );
+        stockRestorations.push({
+          wineId: wine.id,
+          nextCantidad,
+          nextOutOfStock: nextCantidad === 0,
+          delta: qty,
         });
       }
     }
-    for (const { wine, qty } of restoreByWine.values()) {
-      const nextCantidad = Math.min(
-        100_000,
-        Math.max(0, Math.round(Number(wine.cantidad) || 0) + qty)
-      );
-      stockRestorations.push({
-        wineId: wine.id,
-        nextCantidad,
-        nextOutOfStock: nextCantidad === 0,
-        delta: qty,
-      });
-    }
-  }
 
-  const safeOrderId = sanitizeFirestoreId(order.id, "ped");
-  const path = `pedidos_web/${safeOrderId}`;
-  try {
     const wineReads = await Promise.all(
       stockRestorations.map(async (st) => {
         const safeWineId = sanitizeFirestoreId(st.wineId, "wine");
         const wineRef = doc(db, "wines", safeWineId);
-        const { snap } = await readWineDocCacheFirst(wineRef);
+        const snap = await readWineDocPreferServer(wineRef);
         return { st, wineRef, snap };
       })
     );
     const resolvedRestorations: PosStockDecrementUpdate[] = [];
     const batch = writeBatch(db);
-    batch.update(doc(db, "pedidos_web", safeOrderId), {
+    batch.update(orderRef, {
       status: "Cancelado",
       stockDeducted: false,
       updatedAt: serverTimestamp(),
@@ -6573,6 +7423,9 @@ export async function cancelWebOrderWithStockInFirestore(
     }
     return resolvedRestorations.length > 0 ? resolvedRestorations : stockRestorations;
   } catch (error) {
+    if (error instanceof Error && (error.message.includes("ya no existe") || error.message.includes("otro dispositivo"))) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -6805,19 +7658,26 @@ export async function savePromotionInFirestore(
   };
 
   try {
-    const exists = await doesDocExistCacheFirst(ref);
-    if (exists) {
-      await updateDoc(ref, mutable);
-    } else {
-      const batch = writeBatch(db);
-      batch.set(ref, {
-        id: safeId,
-        ownerId: uid,
-        ...mutable,
-        createdAt: serverTimestamp(),
-      });
-      await batch.commit();
-    }
+    await withServerRecheck(async (preferServer) => {
+      const snap = await readDocWithMode(ref, preferServer);
+      if (snap.exists()) {
+        const existingData = snap.data() as Record<string, unknown>;
+        const needsLegacyCreatedAt = !(existingData.createdAt instanceof Timestamp);
+        await updateDoc(ref, {
+          ...mutable,
+          ...(needsLegacyCreatedAt ? { createdAt: serverTimestamp() } : {}),
+        });
+      } else {
+        const batch = writeBatch(db);
+        batch.set(ref, {
+          id: safeId,
+          ownerId: uid,
+          ...mutable,
+          createdAt: serverTimestamp(),
+        });
+        await batch.commit();
+      }
+    });
     const nowIso = new Date().toISOString();
     return {
       ...normalized,
@@ -7275,28 +8135,44 @@ export async function saveQuoteInFirestore(
   };
 
   try {
-    const exists = await doesDocExistCacheFirst(ref);
-    if (exists) {
-      await updateDoc(ref, mutable);
-    } else {
-      const createStatus: QuoteStatus =
-        normalized.status === "draft" ||
-        normalized.status === "pending" ||
-        normalized.status === "confirmed"
-          ? normalized.status
-          : "pending";
-      const batch = writeBatch(db);
-      batch.set(ref, {
-        id: safeId,
-        ownerId: uid,
-        quoteNumber: normalized.quoteNumber,
-        ...mutable,
-        status: createStatus,
-        createdAt: serverTimestamp(),
-      });
-      await batch.commit();
-    }
-    return normalized;
+    const persistedQuote = await withServerRecheck<QuoteRecord | null>(
+      async (preferServer) => {
+        const snap = await readDocWithMode(ref, preferServer);
+        if (snap.exists()) {
+          const existingData = snap.data() as Record<string, unknown>;
+          if (
+            existingData.status === "invoiced" ||
+            existingData.status === "cancelled"
+          ) {
+            return docToQuoteRecord(snap.id, existingData);
+          }
+          const needsLegacyCreatedAt = !(existingData.createdAt instanceof Timestamp);
+          await updateDoc(ref, {
+            ...mutable,
+            ...(needsLegacyCreatedAt ? { createdAt: serverTimestamp() } : {}),
+          });
+        } else {
+          const createStatus: QuoteStatus =
+            normalized.status === "draft" ||
+            normalized.status === "pending" ||
+            normalized.status === "confirmed"
+              ? normalized.status
+              : "pending";
+          const batch = writeBatch(db);
+          batch.set(ref, {
+            id: safeId,
+            ownerId: uid,
+            quoteNumber: normalized.quoteNumber,
+            ...mutable,
+            status: createStatus,
+            createdAt: serverTimestamp(),
+          });
+          await batch.commit();
+        }
+        return null;
+      }
+    );
+    return persistedQuote ?? normalized;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -7314,8 +8190,9 @@ export async function markQuoteInvoicedInFirestore(
     Math.max(0, Math.round(Number(posTicketNumber) || 0))
   );
   const path = `quotes/${safeQuoteId}`;
+  const ref = doc(db, "quotes", safeQuoteId);
   try {
-    await updateDoc(doc(db, "quotes", safeQuoteId), {
+    await updateDoc(ref, {
       status: "invoiced",
       invoicedAt: new Date().toISOString().slice(0, 40),
       posSaleId: safeSaleId,
@@ -7323,6 +8200,20 @@ export async function markQuoteInvoicedInFirestore(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (!isFirestoreOfflineError(error) && !isFirestoreQuotaError(error)) {
+      try {
+        const snap = await readWineDocPreferServer(ref);
+        if (
+          !snap.exists() ||
+          snap.data()?.status === "invoiced" ||
+          snap.data()?.status === "cancelled"
+        ) {
+          return;
+        }
+      } catch {
+        // Fall through to structured error handler
+      }
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -7343,7 +8234,7 @@ export async function deleteQuoteInFirestore(quoteId: string): Promise<void> {
 // Shared Cash Register Shifts & Arqueos (Caja Compartida)
 // ============================================================
 
-function sanitizeCashMovementForFirestore(raw: unknown): CashMovement | null {
+export function sanitizeCashMovementForFirestore(raw: unknown): CashMovement | null {
   if (!raw || typeof raw !== "object") return null;
   const row = raw as Record<string, unknown>;
   const amount = clampAmount(row.amount);
@@ -7361,7 +8252,7 @@ function sanitizeCashMovementForFirestore(raw: unknown): CashMovement | null {
   };
 }
 
-function sanitizeCashShiftSummaryForFirestore(raw: unknown): CashShiftPaymentSummary {
+export function sanitizeCashShiftSummaryForFirestore(raw: unknown): CashShiftPaymentSummary {
   const row = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   return {
     cash: clampAmount(row.cash),
@@ -7377,7 +8268,7 @@ function sanitizeCashShiftSummaryForFirestore(raw: unknown): CashShiftPaymentSum
   };
 }
 
-function sanitizeDenominationBreakdownForFirestore(
+export function sanitizeDenominationBreakdownForFirestore(
   raw: unknown
 ): CashDenominationBreakdown | undefined {
   if (!raw || typeof raw !== "object") return undefined;
@@ -7409,7 +8300,7 @@ function sanitizeDenominationBreakdownForFirestore(
   return hasAny ? out : undefined;
 }
 
-function docToCashShift(docId: string, data: Record<string, unknown>): CashShift {
+export function docToCashShift(docId: string, data: Record<string, unknown>): CashShift {
   const createdAt = timestampToIso(data.createdAt);
   const movementsRaw = Array.isArray(data.movements) ? data.movements : [];
   const movements = movementsRaw
@@ -7532,74 +8423,83 @@ export async function saveCashShiftInFirestore(
       : null;
 
   try {
-    const { snap } = await readWineDocCacheFirst(ref);
-    if (snap.exists()) {
-      const existingData = snap.data() as Record<string, unknown>;
-      // Closed arqueos are terminal audit records; treat duplicate retry as already synced
-      if (existingData.status === "closed") {
-        return docToCashShift(snap.id, existingData);
-      }
+    const persistedShift = await withServerRecheck<CashShift | null>(
+      async (preferServer) => {
+        const snap = await readDocWithMode(ref, preferServer);
+        if (snap.exists()) {
+          const existingData = snap.data() as Record<string, unknown>;
+          // Closed arqueos are terminal audit records; treat duplicate retry as already synced
+          if (existingData.status === "closed") {
+            return docToCashShift(snap.id, existingData);
+          }
 
-      if (safeStatus === "open") {
-        await updateDoc(ref, {
+          if (safeStatus === "open") {
+            await updateDoc(ref, {
+              movements: safeMovements,
+              summary: safeSummary,
+              expectedCash: safeExpected,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await updateDoc(ref, {
+              status: "closed",
+              closedAt: safeClosedAt,
+              movements: safeMovements,
+              summary: safeSummary,
+              expectedCash: safeExpected,
+              countedCash: safeCounted ?? 0,
+              difference: safeDiff ?? 0,
+              ...(safeDenoms ? { denominationBreakdown: safeDenoms } : {}),
+              ...(shift.closingNotes ? { closingNotes: clampString(shift.closingNotes, 500) } : {}),
+              ...(shift.closedByUid ? { closedByUid: clampString(shift.closedByUid, 128) } : {}),
+              ...(shift.closedByName ? { closedByName: clampString(shift.closedByName, 120) } : {}),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          return null;
+        }
+
+        const batch = writeBatch(db);
+        const baseDoc: Record<string, unknown> = {
+          id: safeId,
+          ownerId: safeUid,
+          shiftName: clampString(shift.shiftName, 120) || "Turno General",
+          operatorName: clampString(shift.operatorName, 120) || "Cajero",
+          openedAt: clampString(shift.openedAt, 64) || new Date().toISOString(),
+          closedAt: null,
+          status: "open",
+          openingCash: clampAmount(shift.openingCash),
           movements: safeMovements,
           summary: safeSummary,
           expectedCash: safeExpected,
+          countedCash: null,
+          difference: null,
+          ...(shift.openingNotes ? { openingNotes: clampString(shift.openingNotes, 500) } : {}),
+          ...(shift.openedByUid ? { openedByUid: clampString(shift.openedByUid, 128) } : {}),
+          createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        });
-      } else {
-        await updateDoc(ref, {
-          status: "closed",
-          closedAt: safeClosedAt,
-          movements: safeMovements,
-          summary: safeSummary,
-          expectedCash: safeExpected,
-          countedCash: safeCounted ?? 0,
-          difference: safeDiff ?? 0,
-          ...(safeDenoms ? { denominationBreakdown: safeDenoms } : {}),
-          ...(shift.closingNotes ? { closingNotes: clampString(shift.closingNotes, 500) } : {}),
-          ...(shift.closedByUid ? { closedByUid: clampString(shift.closedByUid, 128) } : {}),
-          ...(shift.closedByName ? { closedByName: clampString(shift.closedByName, 120) } : {}),
-          updatedAt: serverTimestamp(),
-        });
-      }
-    } else {
-      const batch = writeBatch(db);
-      const baseDoc: Record<string, unknown> = {
-        id: safeId,
-        ownerId: safeUid,
-        shiftName: clampString(shift.shiftName, 120) || "Turno General",
-        operatorName: clampString(shift.operatorName, 120) || "Cajero",
-        openedAt: clampString(shift.openedAt, 64) || new Date().toISOString(),
-        closedAt: null,
-        status: "open",
-        openingCash: clampAmount(shift.openingCash),
-        movements: safeMovements,
-        summary: safeSummary,
-        expectedCash: safeExpected,
-        countedCash: null,
-        difference: null,
-        ...(shift.openingNotes ? { openingNotes: clampString(shift.openingNotes, 500) } : {}),
-        ...(shift.openedByUid ? { openedByUid: clampString(shift.openedByUid, 128) } : {}),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      batch.set(ref, baseDoc);
-      await batch.commit();
+        };
+        batch.set(ref, baseDoc);
+        await batch.commit();
 
-      if (safeStatus === "closed") {
-        await updateDoc(ref, {
-          status: "closed",
-          closedAt: safeClosedAt,
-          countedCash: safeCounted ?? 0,
-          difference: safeDiff ?? 0,
-          ...(safeDenoms ? { denominationBreakdown: safeDenoms } : {}),
-          ...(shift.closingNotes ? { closingNotes: clampString(shift.closingNotes, 500) } : {}),
-          ...(shift.closedByUid ? { closedByUid: clampString(shift.closedByUid, 128) } : {}),
-          ...(shift.closedByName ? { closedByName: clampString(shift.closedByName, 120) } : {}),
-          updatedAt: serverTimestamp(),
-        });
+        if (safeStatus === "closed") {
+          await updateDoc(ref, {
+            status: "closed",
+            closedAt: safeClosedAt,
+            countedCash: safeCounted ?? 0,
+            difference: safeDiff ?? 0,
+            ...(safeDenoms ? { denominationBreakdown: safeDenoms } : {}),
+            ...(shift.closingNotes ? { closingNotes: clampString(shift.closingNotes, 500) } : {}),
+            ...(shift.closedByUid ? { closedByUid: clampString(shift.closedByUid, 128) } : {}),
+            ...(shift.closedByName ? { closedByName: clampString(shift.closedByName, 120) } : {}),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return null;
       }
+    );
+    if (persistedShift) {
+      return persistedShift;
     }
 
     return {

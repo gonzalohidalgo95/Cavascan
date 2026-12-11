@@ -2,78 +2,104 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Check,
   CheckSquare,
+  Flag,
   Globe,
   RefreshCw,
   Search,
   ShieldCheck,
-  UploadCloud,
   Wine,
   X,
 } from "lucide-react";
 import type { WineItem } from "../types/wine";
-import { formatARS } from "../lib/storage";
-import { formatFirestoreUserError } from "../lib/firebase";
+import type { CatalogoGlobalDoc } from "../types/globalCatalog";
+import { formatFirestoreUserError, isVerifiedNonAnonymousUser, auth } from "../lib/firebase";
+import { findStrictInventoryDuplicate } from "../lib/globalCatalog";
 import {
-  buildWineItemFromGlobalProduct,
-  findStrictInventoryDuplicate,
-  getAllCachedGlobalCatalogProducts,
-  listGlobalCatalogWineries,
-  searchGlobalCatalogInMemory,
-  upsertGlobalCatalogBatchBackground,
-  wineItemToGlobalCandidate,
-  type GlobalCatalogProduct,
-  type GlobalCatalogWinerySummary,
-} from "../lib/globalCatalog";
+  getGlobalCatalogV2SyncMeta,
+  reportGlobalCatalogArticle,
+  searchGlobalCatalogMiniSearch,
+  syncGlobalCatalogIncremental,
+} from "../lib/globalCatalogV2";
 
 interface GlobalCatalogModalProps {
   mode?: "import" | "pick";
   wines: WineItem[];
   userUid: string | null;
-  isSuperAdmin: boolean;
   onImportWines?: (items: WineItem[]) => Promise<number> | number;
-  onPickProduct?: (
-    product: GlobalCatalogProduct,
-    priceMode: "data_only" | "with_reference_price"
-  ) => void;
+  onPickProduct?: (product: CatalogoGlobalDoc) => void;
   onClose: () => void;
+}
+
+export function buildWineItemFromCatalogoGlobal(
+  gp: CatalogoGlobalDoc,
+  initialQuantity = 1
+): WineItem {
+  const nowIso = new Date().toISOString();
+  const safeQty = Math.min(100_000, Math.max(0, Math.round(initialQuantity) || 0));
+  const hasHttpImg = Boolean(gp.imagenPath && gp.imagenPath.startsWith("http"));
+  return {
+    id: `gl_${gp.articleId}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    globalId: gp.articleId,
+    nombre: gp.nombre,
+    bodega: gp.marca || "",
+    tipo: gp.categoria,
+    varietal: gp.varietal || "",
+    cosecha: "",
+    region: gp.region || "",
+    volumen: gp.volumen || "750 ml",
+    precioSugeridoBodega: null,
+    precio: null,
+    precioMayorista: null,
+    precioEtiqueta: null,
+    cantidad: safeQty,
+    stockMinimo: null,
+    outOfStock: safeQty === 0,
+    fuentePrecio: "",
+    productoUrl: "",
+    notas: "",
+    codigoBarra: gp.eanUnidad || "",
+    codigoBarraCaja: gp.eanCaja || "",
+    unidadesPorCaja: gp.unidadesPorCaja || 6,
+    imagenPath: gp.imagenPath || "",
+    scannedImageDataUrl: "",
+    storeImageDataUrl: "",
+    storeImageUrl: hasHttpImg ? gp.imagenPath : "",
+    activeImage: "store",
+    scannedAt: nowIso,
+    updatedAt: nowIso,
+    enriched: Boolean(gp.imagenPath),
+  };
 }
 
 export default function GlobalCatalogModal({
   mode = "import",
   wines,
   userUid,
-  isSuperAdmin,
   onImportWines,
   onPickProduct,
   onClose,
 }: GlobalCatalogModalProps) {
   const [searchQuery, setSearchQuery] = useState("");
-  const [selectedWineryNorm, setSelectedWineryNorm] = useState("");
-  const [wineries, setWineries] = useState<GlobalCatalogWinerySummary[]>([]);
-  const [allCatalogProducts, setAllCatalogProducts] = useState<GlobalCatalogProduct[]>([]);
+  const [selectedMarca, setSelectedMarca] = useState("");
+  const [allCatalogProducts, setAllCatalogProducts] = useState<CatalogoGlobalDoc[]>([]);
   const [loadingCatalog, setLoadingCatalog] = useState(false);
-  const [loadingWineries, setLoadingWineries] = useState(false);
+  const [syncMeta, setSyncMeta] = useState(() => getGlobalCatalogV2SyncMeta());
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
-  const [priceMode, setPriceMode] = useState<"data_only" | "with_reference_price">(
-    "data_only"
-  );
   const [initialQtyStr, setInitialQtyStr] = useState("1");
   const [importing, setImporting] = useState(false);
-  const [syncingMaster, setSyncingMaster] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [reportingArticle, setReportingArticle] = useState<CatalogoGlobalDoc | null>(null);
+  const [reportMotivo, setReportMotivo] = useState("");
+  const [sendingReport, setSendingReport] = useState(false);
 
   const loadCatalogInMemory = useCallback(async (force = false) => {
     setLoadingCatalog(true);
-    setLoadingWineries(true);
     setErrorMsg(null);
     try {
-      const [procs, wineryList] = await Promise.all([
-        getAllCachedGlobalCatalogProducts(force),
-        listGlobalCatalogWineries(force),
-      ]);
-      setAllCatalogProducts(procs);
-      setWineries(wineryList);
+      const docs = await syncGlobalCatalogIncremental(force);
+      setAllCatalogProducts(docs);
+      setSyncMeta(getGlobalCatalogV2SyncMeta());
     } catch (err) {
       setErrorMsg(
         formatFirestoreUserError(
@@ -83,7 +109,6 @@ export default function GlobalCatalogModal({
       );
     } finally {
       setLoadingCatalog(false);
-      setLoadingWineries(false);
     }
   }, []);
 
@@ -91,24 +116,33 @@ export default function GlobalCatalogModal({
     void loadCatalogInMemory(false);
   }, [loadCatalogInMemory]);
 
-  // Instant in-memory search derivation
+  const marcas = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of allCatalogProducts) {
+      const m = (item.marca || "").trim();
+      if (!m) continue;
+      counts.set(m, (counts.get(m) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([marca, count]) => ({ marca, count }))
+      .sort((a, b) => a.marca.localeCompare(b.marca, "es"));
+  }, [allCatalogProducts]);
+
   const results = useMemo(() => {
-    return searchGlobalCatalogInMemory(
-      allCatalogProducts,
-      searchQuery,
-      selectedWineryNorm
-    );
-  }, [allCatalogProducts, searchQuery, selectedWineryNorm]);
+    const base = searchGlobalCatalogMiniSearch(allCatalogProducts, searchQuery);
+    if (!selectedMarca) return base;
+    return base.filter((it) => it.marca === selectedMarca);
+  }, [allCatalogProducts, searchQuery, selectedMarca]);
 
   const annotatedResults = useMemo(() => {
     return results.map((gp) => {
       const dup = findStrictInventoryDuplicate(
         {
           nombre: gp.nombre,
-          bodega: gp.bodega,
+          bodega: gp.marca,
           varietal: gp.varietal,
           volumen: gp.volumen,
-          codigoBarra: gp.codigoBarra,
+          codigoBarra: gp.eanUnidad,
         },
         wines
       );
@@ -117,7 +151,7 @@ export default function GlobalCatalogModal({
   }, [results, wines]);
 
   const selectableNonDuplicates = useMemo(
-    () => annotatedResults.filter((r) => !r.duplicateWine).map((r) => r.gp.id),
+    () => annotatedResults.filter((r) => !r.duplicateWine).map((r) => r.gp.articleId),
     [annotatedResults]
   );
 
@@ -130,18 +164,6 @@ export default function GlobalCatalogModal({
     });
   };
 
-  const handleSelectVisibleNonDuplicates = () => {
-    setSelectedIds(new Set(selectableNonDuplicates));
-  };
-
-  const handleSelectEntireWinery = () => {
-    setSelectedIds(new Set(selectableNonDuplicates));
-  };
-
-  const handleClearSelection = () => {
-    setSelectedIds(new Set());
-  };
-
   const handleConfirmImport = async () => {
     if (!onImportWines || selectedIds.size === 0 || importing) return;
     setImporting(true);
@@ -152,8 +174,8 @@ export default function GlobalCatalogModal({
         Math.max(0, Math.round(Number(initialQtyStr) || 0))
       );
       const toImport = annotatedResults
-        .filter((r) => selectedIds.has(r.gp.id) && !r.duplicateWine)
-        .map((r) => buildWineItemFromGlobalProduct(r.gp, priceMode, qty));
+        .filter((r) => selectedIds.has(r.gp.articleId) && !r.duplicateWine)
+        .map((r) => buildWineItemFromCatalogoGlobal(r.gp, qty));
       if (toImport.length === 0) {
         setImporting(false);
         return;
@@ -161,7 +183,7 @@ export default function GlobalCatalogModal({
       const importedCount = await onImportWines(toImport);
       setSelectedIds(new Set());
       setStatusMessage(
-        `Se importaron ${importedCount} producto(s) simultáneamente al inventario. Ya podés actualizar precios y datos individualmente.`
+        `Se importaron ${importedCount} producto(s) al inventario. Completá precio, costo y stock en tu comercio.`
       );
     } catch (err) {
       setErrorMsg(
@@ -174,31 +196,29 @@ export default function GlobalCatalogModal({
     }
   };
 
-  const handleSyncSuperAdminMaster = async () => {
-    if (!isSuperAdmin || !userUid || syncingMaster) return;
-    setSyncingMaster(true);
+  const handleSubmitReport = async () => {
+    if (!reportingArticle || !userUid || sendingReport) return;
+    if (!isVerifiedNonAnonymousUser(auth.currentUser)) {
+      setErrorMsg("Necesitás verificar tu correo para enviar reportes a la Base Global.");
+      return;
+    }
+    setSendingReport(true);
     setErrorMsg(null);
-    setStatusMessage(null);
     try {
-      const candidates = wines.map(wineItemToGlobalCandidate);
-      const res = await upsertGlobalCatalogBatchBackground(candidates, {
+      await reportGlobalCatalogArticle({
+        articleId: reportingArticle.articleId,
+        motivo: reportMotivo,
         uid: userUid,
-        isSuperAdmin: true,
-        sourceType: "super_admin",
       });
-      setStatusMessage(
-        `Base Global actualizada: ${res.saved} producto(s) verificados publicados.`
-      );
-      await loadCatalogInMemory(true);
+      setStatusMessage(`Reporte enviado para "${reportingArticle.nombre}".`);
+      setReportingArticle(null);
+      setReportMotivo("");
     } catch (err) {
       setErrorMsg(
-        formatFirestoreUserError(
-          err,
-          "No se pudo publicar el inventario a la Base Global."
-        )
+        formatFirestoreUserError(err, "No se pudo registrar el reporte.")
       );
     } finally {
-      setSyncingMaster(false);
+      setSendingReport(false);
     }
   };
 
@@ -220,12 +240,10 @@ export default function GlobalCatalogModal({
               <h2 className="text-lg font-semibold text-[#171412] truncate">
                 {mode === "pick"
                   ? "Autocompletar desde Base Global"
-                  : "Base Global de Productos"}
+                  : "Base Global Compartida (Solo datos descriptivos)"}
               </h2>
               <p className="text-xs text-[#6E655F] truncate">
-                {mode === "pick"
-                  ? "Buscá por nombre, bodega o código de barras para completar la ficha con 1 clic."
-                  : "Buscá por producto o bodega, seleccioná múltiples o bodegas completas (hasta 100+ simultáneos), importá y completá precios o datos faltantes uno por uno."}
+                Búsqueda local con MiniSearch + sincronización incremental en IndexedDB ({syncMeta.count} artículos). Sin precios ni stock de otros comercios.
               </p>
             </div>
           </div>
@@ -249,7 +267,7 @@ export default function GlobalCatalogModal({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Búsqueda instantánea en memoria (producto, bodega, varietal o EAN)..."
+                placeholder="Buscar por nombre, marca/bodega, varietal, región o EAN..."
                 className="w-full min-h-[42px] pl-9 pr-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
               />
               {searchQuery && (
@@ -264,19 +282,15 @@ export default function GlobalCatalogModal({
             </div>
 
             <select
-              value={selectedWineryNorm}
-              onChange={(e) => setSelectedWineryNorm(e.target.value)}
-              aria-label="Filtrar por bodega"
+              value={selectedMarca}
+              onChange={(e) => setSelectedMarca(e.target.value)}
+              aria-label="Filtrar por marca o bodega"
               className="min-h-[42px] sm:w-64 px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
             >
-              <option value="">
-                {loadingWineries
-                  ? "Cargando bodegas..."
-                  : `Todas las bodegas (${wineries.length})`}
-              </option>
-              {wineries.map((w) => (
-                <option key={w.bodegaNorm} value={w.bodegaNorm}>
-                  {w.bodega} ({w.count})
+              <option value="">Todas las marcas ({marcas.length})</option>
+              {marcas.map((m) => (
+                <option key={m.marca} value={m.marca}>
+                  {m.marca} ({m.count})
                 </option>
               ))}
             </select>
@@ -285,7 +299,6 @@ export default function GlobalCatalogModal({
               type="button"
               onClick={() => void loadCatalogInMemory(true)}
               disabled={loadingCatalog}
-              title="Actualizar catálogo global"
               className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8] disabled:opacity-50 inline-flex items-center justify-center gap-1.5 shrink-0"
             >
               <RefreshCw
@@ -293,104 +306,86 @@ export default function GlobalCatalogModal({
                   loadingCatalog ? "animate-spin text-[#7A1C2E]" : ""
                 }`}
               />
-              <span className="hidden sm:inline">Actualizar</span>
+              <span className="hidden sm:inline">Sincronizar delta</span>
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-1">
-                <button
-                  type="button"
-                  onClick={() => setPriceMode("data_only")}
-                  className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold transition-colors ${
-                    priceMode === "data_only"
-                      ? "bg-[#171412] text-white"
-                      : "text-[#6E655F] hover:text-[#171412]"
-                  }`}
-                >
-                  Solo datos del producto
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPriceMode("with_reference_price")}
-                  className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold transition-colors ${
-                    priceMode === "with_reference_price"
-                      ? "bg-[#7A1C2E] text-white"
-                      : "text-[#6E655F] hover:text-[#171412]"
-                  }`}
-                >
-                  Incluir precio ref. / sugerido
-                </button>
-              </div>
+          {mode === "import" && (
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <label className="inline-flex items-center gap-1.5 text-xs text-[#6E655F]">
+                <span>Stock inicial privado al importar:</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  value={initialQtyStr}
+                  onChange={(e) => setInitialQtyStr(e.target.value)}
+                  className="w-16 min-h-[32px] px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono font-semibold text-[#171412] text-center"
+                />
+              </label>
 
-              {mode === "import" && (
-                <label className="inline-flex items-center gap-1.5 text-xs text-[#6E655F]">
-                  <span>Stock inicial:</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={10000}
-                    value={initialQtyStr}
-                    onChange={(e) => setInitialQtyStr(e.target.value)}
-                    className="w-16 min-h-[32px] px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono font-semibold text-[#171412] text-center"
-                  />
-                </label>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {mode === "import" && selectableNonDuplicates.length > 0 && (
-                <>
+              <div className="flex flex-wrap items-center gap-2">
+                {selectableNonDuplicates.length > 0 && (
                   <button
                     type="button"
-                    onClick={handleSelectVisibleNonDuplicates}
+                    onClick={() => setSelectedIds(new Set(selectableNonDuplicates))}
                     className="min-h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[11px] font-semibold text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-1"
                   >
                     <CheckSquare className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                    <span>Seleccionar todos ({selectableNonDuplicates.length})</span>
+                    <span>Seleccionar nuevos ({selectableNonDuplicates.length})</span>
                   </button>
+                )}
 
-                  {selectedWineryNorm && (
-                    <button
-                      type="button"
-                      onClick={handleSelectEntireWinery}
-                      className="min-h-[32px] px-2.5 rounded-lg border border-[#7A1C2E]/30 bg-[#7A1C2E]/10 text-[11px] font-semibold text-[#7A1C2E] hover:bg-[#7A1C2E]/20 inline-flex items-center gap-1"
-                    >
-                      <CheckSquare className="w-3.5 h-3.5" />
-                      <span>Seleccionar bodega completa</span>
-                    </button>
-                  )}
+                {selectedIds.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds(new Set())}
+                    className="min-h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[11px] font-medium text-[#6E655F] hover:text-[#171412]"
+                  >
+                    Limpiar ({selectedIds.size})
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
-                  {selectedIds.size > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleClearSelection}
-                      className="min-h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[11px] font-medium text-[#6E655F] hover:text-[#171412]"
-                    >
-                      Limpiar ({selectedIds.size})
-                    </button>
-                  )}
-                </>
-              )}
-
-              {isSuperAdmin && mode === "import" && (
+          {reportingArticle && (
+            <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-[#92400E]">
+                  Reportar error descriptivo en: {reportingArticle.nombre}
+                </p>
                 <button
                   type="button"
-                  disabled={syncingMaster || wines.length === 0}
-                  onClick={() => void handleSyncSuperAdminMaster()}
-                  className="min-h-[32px] px-3 rounded-lg bg-[#1E6B43] text-white text-[11px] font-semibold hover:bg-[#175535] disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+                  onClick={() => {
+                    setReportingArticle(null);
+                    setReportMotivo("");
+                  }}
+                  className="text-xs font-semibold text-[#92400E]"
                 >
-                  {syncingMaster ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <UploadCloud className="w-3.5 h-3.5" />
-                  )}
-                  <span>Publicar mi inventario ({wines.length})</span>
+                  Cancelar
                 </button>
-              )}
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={reportMotivo}
+                  onChange={(e) => setReportMotivo(e.target.value)}
+                  placeholder="Describí el error (ej: EAN incorrecto, volumen real 1000 ml, marca mal escrita)..."
+                  className="flex-1 min-h-[36px] px-3 rounded-lg border border-[#FDE68A] bg-white text-xs text-[#171412]"
+                />
+                <button
+                  type="button"
+                  disabled={sendingReport || reportMotivo.trim().length < 3}
+                  onClick={() => void handleSubmitReport()}
+                  className="min-h-[36px] px-3 rounded-lg bg-[#7A1C2E] text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  {sendingReport ? "Enviando..." : "Enviar reporte"}
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
           {statusMessage && (
             <div className="rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] px-3 py-2 text-xs font-medium text-[#1E6B43] flex items-center justify-between gap-2">
@@ -417,35 +412,33 @@ export default function GlobalCatalogModal({
           {loadingCatalog && allCatalogProducts.length === 0 ? (
             <div className="py-12 flex flex-col items-center justify-center gap-2 text-xs text-[#6E655F]">
               <RefreshCw className="w-6 h-6 animate-spin text-[#7A1C2E]" />
-              <span>Cargando Base Global en memoria...</span>
+              <span>Sincronizando Base Global desde Firestore / IndexedDB...</span>
             </div>
           ) : annotatedResults.length === 0 ? (
             <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 text-center flex flex-col items-center gap-2">
               <Globe className="w-8 h-8 text-[#C8B9AA]" />
               <p className="text-sm font-semibold text-[#171412]">
-                No se encontraron productos con ese criterio
+                No se encontraron productos aprobados con ese criterio
               </p>
               <p className="text-xs text-[#6E655F] max-w-md">
-                Probá cambiando el filtro de bodega o el término de búsqueda. La indexación en memoria permite filtrar instantáneamente.
+                Podés crear el artículo en tu inventario; si tenés activa la opción compartirEnGlobal, se enviará como propuesta moderada.
               </p>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {annotatedResults.map(({ gp, duplicateWine }) => {
-                const isSelected = selectedIds.has(gp.id);
-                const thumb = gp.imageDataUrl || gp.imageUrl;
-                const refPrice = gp.precioReferencia ?? gp.precioSugeridoBodega;
+                const isSelected = selectedIds.has(gp.articleId);
                 const disabledDuplicate = mode === "import" && Boolean(duplicateWine);
 
                 return (
                   <div
-                    key={gp.id}
+                    key={gp.articleId}
                     onClick={() => {
                       if (mode === "pick" && onPickProduct) {
-                        onPickProduct(gp, priceMode);
+                        onPickProduct(gp);
                         return;
                       }
-                      if (!disabledDuplicate) toggleSelected(gp.id);
+                      if (!disabledDuplicate) toggleSelected(gp.articleId);
                     }}
                     className={`rounded-xl border p-3 flex items-center gap-3 transition-colors ${
                       disabledDuplicate
@@ -466,9 +459,9 @@ export default function GlobalCatalogModal({
                     )}
 
                     <div className="w-12 h-14 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] overflow-hidden flex items-center justify-center shrink-0">
-                      {thumb ? (
+                      {gp.imagenPath && gp.imagenPath.startsWith("http") ? (
                         <img
-                          src={thumb}
+                          src={gp.imagenPath}
                           alt={gp.nombre}
                           referrerPolicy="no-referrer"
                           className="w-full h-full object-contain"
@@ -483,15 +476,13 @@ export default function GlobalCatalogModal({
                         <p className="text-xs sm:text-sm font-semibold text-[#171412] truncate">
                           {gp.nombre}
                         </p>
-                        {gp.verifiedBySuperAdmin && (
-                          <span
-                            title="Verificado por administración"
-                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#ECFDF5] text-[#1E6B43] text-[10px] font-semibold"
-                          >
-                            <ShieldCheck className="w-3 h-3" />
-                            <span>Verificado</span>
-                          </span>
-                        )}
+                        <span
+                          title={`${gp.confirmaciones} confirmación(es)`}
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#ECFDF5] text-[#1E6B43] text-[10px] font-semibold"
+                        >
+                          <ShieldCheck className="w-3 h-3" />
+                          <span>Aprobado ({gp.confirmaciones})</span>
+                        </span>
                         {duplicateWine && (
                           <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] text-[10px] font-semibold">
                             Ya en inventario
@@ -500,21 +491,35 @@ export default function GlobalCatalogModal({
                       </div>
 
                       <p className="text-[11px] text-[#6E655F] truncate mt-0.5">
-                        {[gp.bodega, gp.varietal, gp.tipo, gp.volumen]
+                        {[gp.marca, gp.varietal, gp.categoria, gp.volumen, gp.region]
                           .filter(Boolean)
                           .join(" · ")}
                       </p>
 
-                      <div className="flex flex-wrap items-center gap-2 mt-1">
-                        {gp.codigoBarra && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 mt-1">
+                        {gp.eanUnidad ? (
                           <span className="text-[10px] font-mono text-[#6E655F] bg-[#FAF8F5] border border-[#E6DFD5] rounded px-1.5 py-0.5">
-                            {gp.codigoBarra}
+                            EAN: {gp.eanUnidad}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-mono text-[#8C7E72]">
+                            ID: {gp.articleId.slice(0, 12)}
                           </span>
                         )}
-                        {refPrice !== null && (
-                          <span className="text-[11px] font-mono tabular-nums font-semibold text-[#7A1C2E]">
-                            Ref. {formatARS(refPrice)}
-                          </span>
+
+                        {userUid && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setReportingArticle(gp);
+                            }}
+                            title="Reportar error en este artículo global"
+                            className="inline-flex items-center gap-1 text-[10px] font-medium text-[#6E655F] hover:text-[#7A1C2E]"
+                          >
+                            <Flag className="w-3 h-3" />
+                            <span>Reportar error</span>
+                          </button>
                         )}
                       </div>
                     </div>

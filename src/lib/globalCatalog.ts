@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   orderBy,
@@ -101,24 +102,27 @@ export function normalizeGlobalText(value: string | undefined | null): string {
     .trim();
 }
 
-export function normalizeVolumeKey(value: string | undefined | null): string {
+export function normalizeVolumeKey(
+  value: string | undefined | null,
+  fallbackKey = "750ml"
+): string {
   let clean = (value || "")
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .trim();
-  if (!clean) return "750ml";
+  if (!clean) return fallbackKey;
   // Strip pack prefixes like "6 x 750 cc" or "12x750ml"
   clean = clean.replace(/^\d+\s*[x*]\s*/i, "");
   clean = clean.replace(/\s+/g, "");
-  if (!clean) return "750ml";
+  if (!clean) return fallbackKey;
   if (clean === "0.75l" || clean === "0,75l" || clean === "750cc" || clean === "750") return "750ml";
   if (clean === "1.5l" || clean === "1,5l" || clean === "1500cc" || clean === "1500") return "1500ml";
   if (clean === "1l" || clean === "1000cc" || clean === "1000") return "1000ml";
   if (clean === "375cc" || clean === "375") return "375ml";
   if (clean === "500cc" || clean === "500") return "500ml";
   if (clean === "700cc" || clean === "700") return "700ml";
-  return clean.replace(/[^a-z0-9]/g, "") || "750ml";
+  return clean.replace(/[^a-z0-9]/g, "") || fallbackKey;
 }
 
 const DUP_STOP_WORDS = new Set([
@@ -277,6 +281,11 @@ export function buildGlobalSearchTokens(fields: {
   return Array.from(tokens).slice(0, 40);
 }
 
+function extractSupplierCodeFromNotas(notas: string | undefined): string {
+  const m = (notas || "").match(/Cód\.\s*Prov:\s*([a-zA-Z0-9._\-/]+)/i);
+  return m?.[1]?.trim().toLowerCase() || "";
+}
+
 export function findStrictInventoryDuplicate(
   candidate: {
     nombre?: string;
@@ -285,6 +294,7 @@ export function findStrictInventoryDuplicate(
     tipo?: string;
     volumen?: string;
     codigoBarra?: string;
+    codigoProveedor?: string;
   },
   existingWines: WineItem[]
 ): WineItem | null {
@@ -298,11 +308,17 @@ export function findStrictInventoryDuplicate(
     if (byBarcode) return byBarcode;
   }
 
+  const candProvCode = (candidate.codigoProveedor || "").trim().toLowerCase();
   const candName = normalizeGlobalText(candidate.nombre);
   if (!candName) return null;
   const candBodega = normalizeGlobalText(candidate.bodega);
   const candVarietal = normalizeGlobalText(candidate.varietal);
-  const candVol = normalizeVolumeKey(candidate.volumen);
+  const candTipoNorm = normalizeGlobalText(candidate.tipo);
+  const isWineType =
+    !candTipoNorm ||
+    ["tinto", "blanco", "rosado", "espumante", "dulce", "vermut"].includes(candTipoNorm);
+  const fallbackVolKey = isWineType ? "750ml" : "unidad";
+  const candVol = normalizeVolumeKey(candidate.volumen, fallbackVolKey);
   const candMod = extractStrictModifiers(
     `${candidate.nombre || ""} ${candidate.varietal || ""}`
   );
@@ -322,7 +338,18 @@ export function findStrictInventoryDuplicate(
 
     if (!haveCompatibleCategories(candidate.tipo, w.tipo)) continue;
 
-    const wVol = normalizeVolumeKey(w.volumen);
+    // Distinct internal supplier SKUs on otherwise similar POS rows mean distinct SKUs
+    const wProvCode = extractSupplierCodeFromNotas(w.notas);
+    if (candProvCode && wProvCode) {
+      if (candProvCode === wProvCode && normalizeVolumeKey(w.volumen, fallbackVolKey) === candVol) {
+        return w;
+      }
+      if (candProvCode !== wProvCode) {
+        continue;
+      }
+    }
+
+    const wVol = normalizeVolumeKey(w.volumen, fallbackVolKey);
     if (candVol !== wVol) continue;
 
     const wMod = extractStrictModifiers(`${w.nombre || ""} ${w.varietal || ""}`);
@@ -356,6 +383,8 @@ export function findStrictInventoryDuplicate(
     // 2. Resilient token/signature match across OCR runs (handles winery prefix added/dropped or "100%" variations)
     const wNameTokens = stripWineryFromNameTokens(w.nombre, w.bodega);
     if (candNameTokens.length === 0 || wNameTokens.length === 0) continue;
+    // Prevent aggressive clustering of short single-word POS items from non-wine apps
+    if (!isWineType && (candNameTokens.length < 2 || wNameTokens.length < 2)) continue;
 
     const wAllTokens = Array.from(
       new Set(tokenizeIdentityWords(`${w.bodega || ""} ${w.nombre || ""} ${w.varietal || ""}`))
@@ -388,7 +417,7 @@ export function findStrictInventoryDuplicate(
       const intersection = candAllTokens.filter((t) => wAllSet.has(t)).length;
       const union = new Set([...candAllTokens, ...wAllTokens]).size;
       const jaccard = union > 0 ? intersection / union : 0;
-      if (jaccard >= 0.65) {
+      if (jaccard >= 0.72) {
         return w;
       }
     }
@@ -1181,7 +1210,7 @@ export async function upsertGlobalCatalogBatchBackground(
         let exists = false;
 
         try {
-          const snap = await getDoc(ref);
+          const snap = await getDocFromServer(ref).catch(() => getDoc(ref));
           if (snap.exists()) {
             exists = true;
             const d = snap.data() as Record<string, unknown>;
@@ -1251,7 +1280,10 @@ export async function upsertGlobalCatalogBatchBackground(
               : options.sourceType,
           verifiedBySuperAdmin: options.isSuperAdmin,
           updatedByUid: options.uid,
-          createdAt: exists && existingCreatedAt ? existingCreatedAt : serverTimestamp(),
+          createdAt:
+            exists && existingCreatedAt instanceof Timestamp
+              ? existingCreatedAt
+              : serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
 

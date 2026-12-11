@@ -31,7 +31,9 @@ import {
   X,
 } from "lucide-react";
 import { calculateShiftLiveMetrics, loadActiveShift } from "../lib/cashShiftStore";
+import { calculateArcaShiftLiveMetrics } from "../lib/arcaCashShiftStore";
 import type { CashShift } from "../types/cashShift";
+import type { ArcaInvoiceRecord, LedgerViewMode } from "../types/arca";
 import {
   computeDashboardSalesSummary,
   computeDailySalesSeries,
@@ -91,7 +93,10 @@ interface DashboardViewProps {
   canViewCost: boolean;
   wines: WineItem[];
   posSales: PosSale[];
+  arcaInvoices?: ArcaInvoiceRecord[];
+  ledgerMode?: LedgerViewMode;
   activeShift?: CashShift | null;
+  activeArcaShift?: CashShift | null;
   purchases: PurchaseRecord[];
   webOrders: WebOrder[];
   promotions: PromotionRule[];
@@ -103,6 +108,7 @@ interface DashboardViewProps {
   onOpenExport: () => void;
   onTriggerSystemPrint: (sale: PosSale) => void;
   disablePhotoPurchaseImport?: boolean;
+  lowStockThreshold?: number;
 }
 
 function getGreetingByHour(hour: number): string {
@@ -205,7 +211,10 @@ export default function DashboardView({
   canViewCost,
   wines,
   posSales,
+  arcaInvoices = [],
+  ledgerMode = "fiscal",
   activeShift: controlledActiveShift,
+  activeArcaShift = null,
   purchases,
   webOrders,
   promotions,
@@ -217,6 +226,7 @@ export default function DashboardView({
   onOpenExport,
   onTriggerSystemPrint,
   disablePhotoPurchaseImport,
+  lowStockThreshold = 3,
 }: DashboardViewProps) {
   const [salesChartDays, setSalesChartDays] = useState<7 | 14 | 30>(14);
   const [hoveredSalesIdx, setHoveredSalesIdx] = useState<number | null>(null);
@@ -240,57 +250,123 @@ export default function DashboardView({
     loadActiveShift(tenantUid)
   );
   const isControlledShift = controlledActiveShift !== undefined;
-  const activeShift = isControlledShift ? controlledActiveShift : localActiveShift;
+  const nonFiscalActiveShift = isControlledShift
+    ? controlledActiveShift
+    : localActiveShift;
   useEffect(() => {
     if (!isControlledShift) {
       setLocalActiveShift(loadActiveShift(tenantUid));
     }
   }, [isControlledShift, tenantUid, posSales.length]);
 
+  const fiscalInvoiceMap = useMemo(() => {
+    const map = new Map<string, ArcaInvoiceRecord>();
+    for (const inv of arcaInvoices) {
+      if (inv.status === "authorized") {
+        map.set(inv.id, inv);
+      }
+    }
+    return map;
+  }, [arcaInvoices]);
+
+  const fiscalProjectedSales = useMemo<PosSale[]>(() => {
+    return arcaInvoices
+      .filter((inv) => inv.status === "authorized")
+      .map((inv) => {
+        const sign = inv.isCreditNote ? -1 : 1;
+        return {
+          id: inv.id,
+          ticketNumber: inv.cbteNumero,
+          customerId: inv.customerId,
+          customerName: inv.customerName,
+          notes: inv.notes || "",
+          items: inv.items,
+          subtotal: sign * inv.subtotal,
+          adjustmentAmount: sign * inv.adjustmentAmount,
+          adjustmentLabel: inv.adjustmentLabel || "",
+          total: sign * inv.total,
+          paymentMethod: inv.paymentMethod,
+          payments: inv.isCreditNote ? [] : inv.payments || [],
+          cashTendered: inv.cashTendered ?? null,
+          changeDue: inv.changeDue ?? null,
+          stockUpdated: Boolean(inv.stockUpdated),
+          priceTier: inv.priceTier,
+          soldByUid: inv.issuedByUid,
+          soldByName: inv.issuedByName,
+          soldByRole: inv.issuedByRole,
+          status: "completed",
+          createdAt: inv.createdAt,
+          updatedAt: inv.updatedAt,
+        };
+      });
+  }, [arcaInvoices]);
+
+  const effectiveSales = useMemo(() => {
+    if (ledgerMode === "fiscal") return fiscalProjectedSales;
+    if (ledgerMode === "non_fiscal") return posSales;
+    return [...posSales, ...fiscalProjectedSales];
+  }, [fiscalProjectedSales, ledgerMode, posSales]);
+
+  const activeShift =
+    ledgerMode === "fiscal"
+      ? activeArcaShift
+      : ledgerMode === "non_fiscal"
+        ? nonFiscalActiveShift
+        : activeArcaShift ?? nonFiscalActiveShift;
+
   const activeShiftMetrics = useMemo(() => {
     if (!activeShift) return null;
+    if (ledgerMode === "fiscal" || (ledgerMode === "combined" && activeShift === activeArcaShift)) {
+      return calculateArcaShiftLiveMetrics(activeShift, arcaInvoices);
+    }
     return calculateShiftLiveMetrics(activeShift, posSales);
-  }, [activeShift, posSales]);
+  }, [activeArcaShift, activeShift, arcaInvoices, ledgerMode, posSales]);
 
-  const now = useMemo(() => new Date(), [posSales.length, purchases.length]);
+  const now = useMemo(
+    () => new Date(),
+    [effectiveSales.length, purchases.length]
+  );
 
   const salesSummary = useMemo(
-    () => computeDashboardSalesSummary(posSales, wines, now),
-    [now, posSales, wines]
+    () => computeDashboardSalesSummary(effectiveSales, wines, now),
+    [effectiveSales, now, wines]
   );
 
   const dailySales = useMemo(
-    () => computeDailySalesSeries(posSales, salesChartDays, now),
-    [now, posSales, salesChartDays]
+    () => computeDailySalesSeries(effectiveSales, salesChartDays, now),
+    [effectiveSales, now, salesChartDays]
   );
 
   const paymentBreakdown = useMemo(
-    () => computePaymentBreakdown(posSales, paymentPeriod, now),
-    [now, paymentPeriod, posSales]
+    () => computePaymentBreakdown(effectiveSales, paymentPeriod, now),
+    [effectiveSales, now, paymentPeriod]
   );
 
   const comparisonReport = useMemo(
     () =>
       computePurchasesVsSalesComparison(
-        posSales,
+        effectiveSales,
         purchases,
         compPreset,
         customCompStart,
         customCompEnd,
         now
       ),
-    [compPreset, customCompEnd, customCompStart, now, posSales, purchases]
+    [compPreset, customCompEnd, customCompStart, effectiveSales, now, purchases]
   );
 
   const topProducts = useMemo(
-    () => computeTopProducts(posSales, wines, topPeriod, 5, now),
-    [now, posSales, topPeriod, wines]
+    () => computeTopProducts(effectiveSales, wines, topPeriod, 5, now),
+    [effectiveSales, now, topPeriod, wines]
   );
 
-  const stockHealth = useMemo(() => computeStockHealth(wines, 3), [wines]);
+  const stockHealth = useMemo(
+    () => computeStockHealth(wines, lowStockThreshold),
+    [lowStockThreshold, wines]
+  );
 
   const recentSales = useMemo(() => {
-    return posSales
+    return effectiveSales
       .filter((s) => s.status !== "voided")
       .slice()
       .sort(
@@ -298,7 +374,7 @@ export default function DashboardView({
           new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
       )
       .slice(0, 5);
-  }, [posSales]);
+  }, [effectiveSales]);
 
   const pendingWebOrdersCount = useMemo(
     () => webOrders.filter((o) => o.status === "Pendiente").length,
@@ -1795,39 +1871,53 @@ export default function DashboardView({
               </div>
             ) : (
               <div className="flex flex-col divide-y divide-[#E6DFD5]/70">
-                {recentSales.map((sale) => (
-                  <button
-                    key={sale.id}
-                    type="button"
-                    onClick={() => setPreviewSale(sale)}
-                    className="py-2.5 first:pt-0 last:pb-0 w-full text-left flex items-center justify-between gap-3 hover:bg-[#FAF8F5] rounded-lg px-1.5 -mx-1.5 transition-colors"
-                  >
-                    <div className="min-w-0 flex flex-col">
-                      <div className="flex items-center gap-1.5 text-xs font-semibold text-[#171412]">
-                        <span className="font-mono tabular-nums text-[#7A1C2E]">
-                          #{formatTicketNumber(sale.ticketNumber)}
-                        </span>
-                        <span>·</span>
-                        <span className="truncate">
-                          {sale.customerName || "Consumidor Final"}
+                {recentSales.map((sale) => {
+                  const fiscalInv = fiscalInvoiceMap.get(sale.id);
+                  return (
+                    <button
+                      key={sale.id}
+                      type="button"
+                      onClick={() => setPreviewSale(sale)}
+                      className="py-2.5 first:pt-0 last:pb-0 w-full text-left flex items-center justify-between gap-3 hover:bg-[#FAF8F5] rounded-lg px-1.5 -mx-1.5 transition-colors"
+                    >
+                      <div className="min-w-0 flex flex-col">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-[#171412]">
+                          {fiscalInv ? (
+                            <span className="font-mono tabular-nums text-emerald-700">
+                              AFIP {fiscalInv.cbteLetra} {fiscalInv.cbteFormatted}
+                            </span>
+                          ) : (
+                            <span className="font-mono tabular-nums text-[#7A1C2E]">
+                              #{formatTicketNumber(sale.ticketNumber)}
+                            </span>
+                          )}
+                          <span>·</span>
+                          <span className="truncate">
+                            {sale.customerName || "Consumidor Final"}
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-[#6E655F] font-mono tabular-nums truncate">
+                          {new Date(sale.createdAt).toLocaleString("es-AR", {
+                            day: "2-digit",
+                            month: "2-digit",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}{" "}
+                          · {sale.paymentMethod}
+                          {fiscalInv?.cae ? ` · CAE ${fiscalInv.cae}` : ""}
+                          {sale.soldByName ? ` · Cobró: ${sale.soldByName}` : ""}
                         </span>
                       </div>
-                      <span className="text-[11px] text-[#6E655F] font-mono tabular-nums truncate">
-                        {new Date(sale.createdAt).toLocaleString("es-AR", {
-                          day: "2-digit",
-                          month: "2-digit",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}{" "}
-                        · {sale.paymentMethod}
-                        {sale.soldByName ? ` · Cobró: ${sale.soldByName}` : ""}
+                      <span
+                        className={`text-xs font-bold font-mono tabular-nums shrink-0 ${
+                          sale.total < 0 ? "text-amber-700" : "text-[#171412]"
+                        }`}
+                      >
+                        {formatARS(sale.total)}
                       </span>
-                    </div>
-                    <span className="text-xs font-bold font-mono tabular-nums text-[#171412] shrink-0">
-                      {formatARS(sale.total)}
-                    </span>
-                  </button>
-                ))}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1845,62 +1935,76 @@ export default function DashboardView({
         </article>
       </section>
 
-      {/* MODAL VISTA PREVIA DE TICKET RECIENTE */}
-      {previewSale && (
-        <div
-          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="bg-[#FAF8F5] border border-[#E6DFD5] rounded-2xl max-w-md w-full max-h-[90vh] overflow-y-auto p-5 flex flex-col gap-4 shadow-xl">
-            <div className="flex items-center justify-between border-b border-[#E6DFD5] pb-3">
-              <div>
-                <h3 className="text-base font-bold text-[#171412]">
-                  Ticket #{formatTicketNumber(previewSale.ticketNumber)}
-                </h3>
-                <p className="text-xs text-[#6E655F] font-mono">
-                  {new Date(previewSale.createdAt).toLocaleString("es-AR")}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPreviewSale(null)}
-                aria-label="Cerrar vista previa"
-                className="p-1.5 rounded-lg text-[#6E655F] hover:text-[#171412] hover:bg-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="bg-white border border-[#E6DFD5] rounded-xl p-3 flex justify-center overflow-x-auto">
-              <ThermalReceiptPreview sale={previewSale} template={posConfig} />
-            </div>
-
-            <div className="flex items-center justify-end gap-2">
-              {!isEmployee && (
+      {/* MODAL VISTA PREVIA DE TICKET / COMPROBANTE RECIENTE */}
+      {previewSale && (() => {
+        const matchedFiscalInv = fiscalInvoiceMap.get(previewSale.id);
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className="bg-[#FAF8F5] border border-[#E6DFD5] rounded-2xl max-w-md w-full max-h-[90vh] overflow-y-auto p-5 flex flex-col gap-4 shadow-xl">
+              <div className="flex items-center justify-between border-b border-[#E6DFD5] pb-3">
+                <div>
+                  <h3 className="text-base font-bold text-[#171412]">
+                    {matchedFiscalInv
+                      ? `${matchedFiscalInv.isCreditNote ? "NC" : "Factura"} ${matchedFiscalInv.cbteLetra} ${matchedFiscalInv.cbteFormatted}`
+                      : `Ticket #${formatTicketNumber(previewSale.ticketNumber)}`}
+                  </h3>
+                  <p className="text-xs text-[#6E655F] font-mono">
+                    {new Date(previewSale.createdAt).toLocaleString("es-AR")}
+                  </p>
+                </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    setPreviewSale(null);
-                    onNavigate("sales");
-                  }}
-                  className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8]"
+                  onClick={() => setPreviewSale(null)}
+                  aria-label="Cerrar vista previa"
+                  className="p-1.5 rounded-lg text-[#6E655F] hover:text-[#171412] hover:bg-white"
                 >
-                  Ir a Ventas
+                  <X className="w-4 h-4" />
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onTriggerSystemPrint(previewSale)}
-                className="min-h-[40px] px-4 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] inline-flex items-center gap-1.5"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>Imprimir ticket</span>
-              </button>
+              </div>
+
+              <div className="bg-white border border-[#E6DFD5] rounded-xl p-3 flex justify-center overflow-x-auto">
+                {matchedFiscalInv ? (
+                  <ThermalReceiptPreview
+                    arcaInvoice={matchedFiscalInv}
+                    template={posConfig}
+                  />
+                ) : (
+                  <ThermalReceiptPreview sale={previewSale} template={posConfig} />
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2">
+                {!isEmployee && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPreviewSale(null);
+                      onNavigate("sales");
+                    }}
+                    className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8]"
+                  >
+                    Ir a Ventas
+                  </button>
+                )}
+                {!matchedFiscalInv && (
+                  <button
+                    type="button"
+                    onClick={() => onTriggerSystemPrint(previewSale)}
+                    className="min-h-[40px] px-4 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] inline-flex items-center gap-1.5"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Imprimir ticket</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

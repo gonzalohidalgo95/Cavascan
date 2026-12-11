@@ -1,11 +1,11 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   AlertCircle,
   ArrowRight,
   BellRing,
   Check,
   CheckCircle2,
-  CreditCard,
+  Copy,
   Globe,
   HardDrive,
   Landmark,
@@ -14,22 +14,26 @@ import {
   RefreshCw,
   ShieldCheck,
   ShoppingBag,
-  Sparkles,
   Store,
   Users,
   WifiOff,
   X,
 } from "lucide-react";
-import { createPlanRequest } from "../lib/saasStore";
+import { createPlanRequest, subscribeSaasGlobalConfig } from "../lib/saasStore";
 import { formatARS } from "../lib/storage";
 import {
   SAAS_PLANS,
-  type PaymentGatewayChoice,
   type PlanRequest,
+  type SaasGlobalConfig,
   type SaasPlanDefinition,
   type SaasPlanId,
 } from "../types/saas";
-import { formatFirestoreUserError } from "../lib/firebase";
+import {
+  formatFirestoreUserError,
+  registerWithEmailPassword,
+  requestPasswordReset,
+  signInWithEmailPassword,
+} from "../lib/firebase";
 import heroCellarImg from "../assets/images/cellar_welcome_hero_1794509464952.jpg";
 
 interface LandingPageViewProps {
@@ -70,12 +74,46 @@ export default function LandingPageView({
   const [storeName, setStoreName] = useState("");
   const [contactEmail, setContactEmail] = useState("");
   const [whatsapp, setWhatsapp] = useState("");
-  const [paymentGateway, setPaymentGateway] =
-    useState<PaymentGatewayChoice>("mercadopago");
+  const [transferSenderName, setTransferSenderName] = useState("");
+  const [transferReference, setTransferReference] = useState("");
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [createdRequest, setCreatedRequest] = useState<PlanRequest | null>(null);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [globalConfig, setGlobalConfig] = useState<SaasGlobalConfig | null>(null);
+  const [emailModalOpen, setEmailModalOpen] = useState(false);
+  const [emailAuthMode, setEmailAuthMode] = useState<"login" | "register" | "reset">("login");
+  const [emailInput, setEmailInput] = useState("");
+  const [passwordInput, setPasswordInput] = useState("");
+  const [emailAuthLoading, setEmailAuthLoading] = useState(false);
+  const [emailAuthError, setEmailAuthError] = useState<string | null>(null);
+  const [emailAuthNotice, setEmailAuthNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const unsub = subscribeSaasGlobalConfig(
+      (cfg) => setGlobalConfig(cfg),
+      () => undefined
+    );
+    return () => unsub();
+  }, []);
+
+  const hasBankTransferDetails = Boolean(
+    globalConfig?.bankTransferCbu ||
+      globalConfig?.bankTransferAlias ||
+      globalConfig?.bankTransferHolder ||
+      globalConfig?.bankTransferBank
+  );
+
+  const handleCopyField = (key: string, value: string | undefined) => {
+    if (!value || typeof navigator === "undefined" || !navigator.clipboard) return;
+    navigator.clipboard.writeText(value).then(() => {
+      setCopiedField(key);
+      window.setTimeout(() => {
+        setCopiedField((prev) => (prev === key ? null : prev));
+      }, 1800);
+    }).catch(() => undefined);
+  };
 
   const openCheckoutForPlan = (planId: Exclude<SaasPlanId, "trial">) => {
     const found = SAAS_PLANS.find((p) => p.id === planId) ?? SAAS_PLANS[1];
@@ -95,7 +133,9 @@ export default function LandingPageView({
         storeName,
         contactEmail,
         whatsapp,
-        paymentGateway,
+        paymentGateway: "transferencia",
+        transferSenderName,
+        transferReference,
         notes,
       });
       setCreatedRequest(req);
@@ -108,6 +148,43 @@ export default function LandingPageView({
       );
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleEmailAuthSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (emailAuthLoading) return;
+    setEmailAuthError(null);
+    setEmailAuthNotice(null);
+    const cleanEmail = emailInput.trim();
+    if (!cleanEmail || !cleanEmail.includes("@")) {
+      setEmailAuthError("Ingresá un correo electrónico válido.");
+      return;
+    }
+    setEmailAuthLoading(true);
+    try {
+      if (emailAuthMode === "reset") {
+        await requestPasswordReset(cleanEmail);
+        setEmailAuthNotice("Te enviamos un correo para restablecer tu contraseña.");
+      } else if (emailAuthMode === "register") {
+        if (passwordInput.length < 6) {
+          setEmailAuthError("La contraseña debe tener al menos 6 caracteres.");
+          return;
+        }
+        await registerWithEmailPassword(cleanEmail, passwordInput);
+        setEmailAuthNotice(
+          "Cuenta creada. Revisá tu casilla para verificar el correo antes de enviar artículos a la Base Global."
+        );
+      } else {
+        await signInWithEmailPassword(cleanEmail, passwordInput);
+        setEmailModalOpen(false);
+      }
+    } catch (err) {
+      setEmailAuthError(
+        formatFirestoreUserError(err, "No se pudo completar la autenticación. Revisá tus datos.")
+      );
+    } finally {
+      setEmailAuthLoading(false);
     }
   };
 
@@ -200,7 +277,7 @@ export default function LandingPageView({
                 onClick={() => openCheckoutForPlan("comercio")}
                 className="min-h-[48px] px-6 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors"
               >
-                <CreditCard className="w-4 h-4" />
+                <Landmark className="w-4 h-4" />
                 <span>Comprar / Contratar ahora</span>
               </button>
               <button
@@ -214,7 +291,19 @@ export default function LandingPageView({
                 ) : (
                   <LogIn className="w-4 h-4 text-[#7A1C2E]" />
                 )}
-                <span>Ingresar con Google (Prueba gratuita)</span>
+                <span>Ingresar con Google</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEmailAuthError(null);
+                  setEmailAuthNotice(null);
+                  setEmailModalOpen(true);
+                }}
+                disabled={signingIn}
+                className="min-h-[48px] px-5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-[#171412] text-sm font-semibold inline-flex items-center gap-2 transition-colors disabled:opacity-60"
+              >
+                <span>Ingresar con Email</span>
               </button>
             </div>
 
@@ -351,7 +440,7 @@ export default function LandingPageView({
               </h2>
             </div>
             <p className="text-xs sm:text-sm text-[#6E655F] max-w-sm">
-              Pagos habilitados con Mercado Pago, Stripe o transferencia bancaria. Activación rápida y respaldo en la nube.
+              Pago mensual por transferencia bancaria con verificación rápida y respaldo en la nube.
             </p>
           </div>
 
@@ -508,19 +597,41 @@ export default function LandingPageView({
                     <strong className="text-[#171412]">
                       {createdRequest.contactEmail}
                     </strong>{" "}
-                    para crear automáticamente tu comercio con prueba inmediata.
+                    para vincular tu comercio automáticamente.
                   </p>
                   <p className="text-[#6E655F]">
-                    2. Medio de pago elegido:{" "}
-                    <strong className="text-[#171412]">
-                      {createdRequest.paymentGateway === "mercadopago"
-                        ? "Mercado Pago"
-                        : createdRequest.paymentGateway === "stripe"
-                          ? "Stripe (Tarjeta)"
-                          : "Transferencia Bancaria"}
-                    </strong>
-                    . Un asesor verificará el alta y habilitará tus límites completos desde el Panel Maestro.
+                    2. Medio de pago:{" "}
+                    <strong className="text-[#171412]">Transferencia Bancaria</strong>{" "}
+                    ({formatARS(createdRequest.monthlyPriceArs)} / mes).
+                    {createdRequest.transferReference && (
+                      <>
+                        {" "}Comprobante informado:{" "}
+                        <span className="font-mono font-semibold text-[#171412]">
+                          {createdRequest.transferReference}
+                        </span>.
+                      </>
+                    )}
+                    {" "}Apenas verifiquemos la transferencia, habilitaremos tus límites completos desde el Panel Maestro.
                   </p>
+                  {hasBankTransferDetails && globalConfig && (
+                    <div className="mt-1 pt-2.5 border-t border-[#E6DFD5] text-xs space-y-1 text-[#171412]">
+                      {globalConfig.bankTransferBank && (
+                        <p>Banco / Billetera: <strong>{globalConfig.bankTransferBank}</strong></p>
+                      )}
+                      {globalConfig.bankTransferHolder && (
+                        <p>Titular: <strong>{globalConfig.bankTransferHolder}</strong>{globalConfig.bankTransferCuit ? ` · CUIT ${globalConfig.bankTransferCuit}` : ""}</p>
+                      )}
+                      {globalConfig.bankTransferCbu && (
+                        <p className="font-mono">CBU/CVU: <strong>{globalConfig.bankTransferCbu}</strong></p>
+                      )}
+                      {globalConfig.bankTransferAlias && (
+                        <p className="font-mono">Alias: <strong>{globalConfig.bankTransferAlias}</strong></p>
+                      )}
+                      {globalConfig.bankTransferWhatsapp && (
+                        <p>WhatsApp comprobantes: <strong>{globalConfig.bankTransferWhatsapp}</strong></p>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
@@ -617,45 +728,110 @@ export default function LandingPageView({
                   />
                 </div>
 
-                <div>
-                  <label className="text-xs font-semibold text-[#171412] block mb-1.5">
-                    Pasarela de pago preferida
-                  </label>
-                  <div className="grid grid-cols-3 gap-2">
-                    {[
-                      {
-                        id: "mercadopago" as const,
-                        label: "Mercado Pago",
-                        icon: Sparkles,
-                      },
-                      {
-                        id: "stripe" as const,
-                        label: "Stripe / Tarjeta",
-                        icon: CreditCard,
-                      },
-                      {
-                        id: "transferencia" as const,
-                        label: "Transferencia",
-                        icon: Landmark,
-                      },
-                    ].map((gw) => {
-                      const GwIcon = gw.icon;
-                      return (
-                        <button
-                          key={gw.id}
-                          type="button"
-                          onClick={() => setPaymentGateway(gw.id)}
-                          className={`min-h-[44px] px-2.5 py-2 rounded-xl border text-xs font-medium flex flex-col items-center justify-center gap-1 transition-colors ${
-                            paymentGateway === gw.id
-                              ? "border-[#7A1C2E] bg-[#7A1C2E] text-white"
-                              : "border-[#E6DFD5] bg-[#FAF8F5] text-[#171412] hover:bg-[#F2EEE8]"
-                          }`}
-                        >
-                          <GwIcon className="w-3.5 h-3.5" />
-                          <span>{gw.label}</span>
-                        </button>
-                      );
-                    })}
+                {/* Bank Transfer Instructions & Receipt Info */}
+                <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5">
+                      <Landmark className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                      Pago por Transferencia Bancaria
+                    </span>
+                    <span className="text-xs font-mono font-bold text-[#7A1C2E] tabular-nums">
+                      {formatARS(checkoutPlan.monthlyPriceArs)}
+                    </span>
+                  </div>
+
+                  {hasBankTransferDetails && globalConfig ? (
+                    <div className="grid grid-cols-1 gap-1.5 text-xs text-[#171412] bg-white border border-[#E6DFD5] rounded-xl p-3">
+                      {globalConfig.bankTransferBank && (
+                        <p>
+                          <span className="text-[#6E655F]">Banco / Billetera:</span>{" "}
+                          <strong>{globalConfig.bankTransferBank}</strong>
+                        </p>
+                      )}
+                      {globalConfig.bankTransferHolder && (
+                        <p>
+                          <span className="text-[#6E655F]">Titular:</span>{" "}
+                          <strong>{globalConfig.bankTransferHolder}</strong>
+                          {globalConfig.bankTransferCuit ? ` · CUIT ${globalConfig.bankTransferCuit}` : ""}
+                        </p>
+                      )}
+                      {globalConfig.bankTransferCbu && (
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="truncate">
+                            <span className="text-[#6E655F]">CBU / CVU:</span>{" "}
+                            <strong className="font-mono">{globalConfig.bankTransferCbu}</strong>
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyField("cbu", globalConfig.bankTransferCbu)}
+                            className="px-2 py-1 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
+                          >
+                            {copiedField === "cbu" ? <Check className="w-3 h-3 text-[#1E6B43]" /> : <Copy className="w-3 h-3" />}
+                            <span>{copiedField === "cbu" ? "Copiado" : "Copiar"}</span>
+                          </button>
+                        </div>
+                      )}
+                      {globalConfig.bankTransferAlias && (
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="truncate">
+                            <span className="text-[#6E655F]">Alias:</span>{" "}
+                            <strong className="font-mono">{globalConfig.bankTransferAlias}</strong>
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyField("alias", globalConfig.bankTransferAlias)}
+                            className="px-2 py-1 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
+                          >
+                            {copiedField === "alias" ? <Check className="w-3 h-3 text-[#1E6B43]" /> : <Copy className="w-3 h-3" />}
+                            <span>{copiedField === "alias" ? "Copiado" : "Copiar"}</span>
+                          </button>
+                        </div>
+                      )}
+                      {globalConfig.bankTransferWhatsapp && (
+                        <p>
+                          <span className="text-[#6E655F]">WhatsApp comprobantes:</span>{" "}
+                          <strong className="font-mono">{globalConfig.bankTransferWhatsapp}</strong>
+                        </p>
+                      )}
+                      {globalConfig.bankTransferInstructions && (
+                        <p className="text-[11px] text-[#6E655F] pt-1 border-t border-[#F2EEE8]">
+                          {globalConfig.bankTransferInstructions}
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[#6E655F]">
+                      Registrá tu solicitud para recibir los datos bancarios por WhatsApp y activar tu comercio apenas acreditada la transferencia.
+                    </p>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    <div>
+                      <label className="text-[11px] font-semibold text-[#171412] block mb-1">
+                        Titular que transfiere (opcional)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={120}
+                        value={transferSenderName}
+                        onChange={(e) => setTransferSenderName(e.target.value)}
+                        placeholder="Nombre o razón social"
+                        className="w-full min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs focus:outline-none focus:border-[#7A1C2E]"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-semibold text-[#171412] block mb-1">
+                        N° comprobante / operación (opcional)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={120}
+                        value={transferReference}
+                        onChange={(e) => setTransferReference(e.target.value)}
+                        placeholder="Ej: 000459128 o Mercado Pago"
+                        className="w-full min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-white text-xs focus:outline-none focus:border-[#7A1C2E]"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -704,6 +880,157 @@ export default function LandingPageView({
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {emailModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Acceso con correo y contraseña"
+        >
+          <div className="bg-white w-full max-w-md rounded-2xl border border-[#E6DFD5] shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[#E6DFD5] flex items-center justify-between">
+              <div>
+                <h2 className="font-serif text-lg font-semibold text-[#171412]">
+                  {emailAuthMode === "register"
+                    ? "Crear cuenta con Email"
+                    : emailAuthMode === "reset"
+                      ? "Recuperar contraseña"
+                      : "Ingresar con Email"}
+                </h2>
+                <p className="text-xs text-[#6E655F]">
+                  Acceso seguro con correo verificado (sin usuarios anónimos).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEmailModalOpen(false)}
+                className="p-2 rounded-lg text-[#6E655F] hover:bg-[#F2EEE8]"
+                aria-label="Cerrar"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleEmailAuthSubmit} className="p-5 flex flex-col gap-3.5">
+              <div className="flex items-center gap-1.5 bg-[#FAF8F5] p-1 rounded-xl border border-[#E6DFD5]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEmailAuthMode("login");
+                    setEmailAuthError(null);
+                  }}
+                  className={`flex-1 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    emailAuthMode === "login"
+                      ? "bg-[#7A1C2E] text-white"
+                      : "text-[#6E655F] hover:text-[#171412]"
+                  }`}
+                >
+                  Ingresar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEmailAuthMode("register");
+                    setEmailAuthError(null);
+                  }}
+                  className={`flex-1 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    emailAuthMode === "register"
+                      ? "bg-[#7A1C2E] text-white"
+                      : "text-[#6E655F] hover:text-[#171412]"
+                  }`}
+                >
+                  Registrarme
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEmailAuthMode("reset");
+                    setEmailAuthError(null);
+                  }}
+                  className={`flex-1 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    emailAuthMode === "reset"
+                      ? "bg-[#7A1C2E] text-white"
+                      : "text-[#6E655F] hover:text-[#171412]"
+                  }`}
+                >
+                  Olvidé clave
+                </button>
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-[#171412] block mb-1">
+                  Correo electrónico
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  placeholder="comercio@ejemplo.com"
+                  className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm focus:outline-none focus:border-[#7A1C2E]"
+                />
+              </div>
+
+              {emailAuthMode !== "reset" && (
+                <div>
+                  <label className="text-xs font-semibold text-[#171412] block mb-1">
+                    Contraseña
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    placeholder="Mínimo 6 caracteres"
+                    className="w-full min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm focus:outline-none focus:border-[#7A1C2E]"
+                  />
+                </div>
+              )}
+
+              {emailAuthError && (
+                <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-3 py-2 text-xs text-[#B91C1C]">
+                  {emailAuthError}
+                </div>
+              )}
+
+              {emailAuthNotice && (
+                <div className="rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] px-3 py-2 text-xs text-[#065F46]">
+                  {emailAuthNotice}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEmailModalOpen(false);
+                    onSignIn();
+                  }}
+                  className="text-xs font-semibold text-[#7A1C2E] hover:underline"
+                >
+                  Usar cuenta de Google
+                </button>
+                <button
+                  type="submit"
+                  disabled={emailAuthLoading}
+                  className="min-h-[42px] px-5 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60"
+                >
+                  {emailAuthLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {emailAuthMode === "register"
+                      ? "Crear cuenta"
+                      : emailAuthMode === "reset"
+                        ? "Enviar enlace"
+                        : "Ingresar"}
+                  </span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

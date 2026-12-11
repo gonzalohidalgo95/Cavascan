@@ -1,6 +1,20 @@
 import { initializeApp } from "firebase/app";
-import { initializeAppCheck, ReCaptchaV3Provider } from "firebase/app-check";
-import { getAuth, GoogleAuthProvider, type User } from "firebase/auth";
+import {
+  getToken as getAppCheckToken,
+  initializeAppCheck,
+  ReCaptchaEnterpriseProvider,
+  ReCaptchaV3Provider,
+  type AppCheck,
+} from "firebase/app-check";
+import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  GoogleAuthProvider,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  type User,
+} from "firebase/auth";
 import {
   clearIndexedDbPersistence,
   disableNetwork,
@@ -27,19 +41,73 @@ import {
   type QuerySnapshot,
   type Unsubscribe,
 } from "firebase/firestore";
-import firebaseConfig from "../../firebase-applet-config.json";
+import { getStorage, type FirebaseStorage } from "firebase/storage";
+import rawAppletConfig from "../../firebase-applet-config.json";
+
+const firebaseConfig = {
+  apiKey: (import.meta.env.VITE_FIREBASE_API_KEY || rawAppletConfig.apiKey || "").trim(),
+  authDomain: (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || rawAppletConfig.authDomain || "").trim(),
+  projectId: (import.meta.env.VITE_FIREBASE_PROJECT_ID || rawAppletConfig.projectId || "").trim(),
+  storageBucket: (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || rawAppletConfig.storageBucket || "").trim(),
+  messagingSenderId: (
+    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID ||
+    rawAppletConfig.messagingSenderId ||
+    ""
+  ).trim(),
+  appId: (import.meta.env.VITE_FIREBASE_APP_ID || rawAppletConfig.appId || "").trim(),
+  firestoreDatabaseId: (
+    import.meta.env.VITE_FIREBASE_DATABASE_ID ||
+    rawAppletConfig.firestoreDatabaseId ||
+    ""
+  ).trim(),
+  recaptchaSiteKey: (
+    import.meta.env.VITE_FIREBASE_APPCHECK_SITE_KEY ||
+    rawAppletConfig.recaptchaSiteKey ||
+    ""
+  ).trim(),
+};
 
 const app = initializeApp(firebaseConfig);
 
-const appCheckSiteKey = (import.meta.env.VITE_FIREBASE_APPCHECK_SITE_KEY || "").trim();
-if (typeof window !== "undefined" && appCheckSiteKey) {
+let appCheckInstance: AppCheck | null = null;
+if (typeof window !== "undefined") {
+  const debugTokenEnv = (import.meta.env.VITE_FIREBASE_APPCHECK_DEBUG_TOKEN || "").trim();
+  const isLocalDev =
+    import.meta.env.DEV ||
+    window.location.hostname === "localhost" ||
+    window.location.hostname === "127.0.0.1";
+
+  if (debugTokenEnv || isLocalDev) {
+    (self as unknown as { FIREBASE_APPCHECK_DEBUG_TOKEN?: boolean | string }).FIREBASE_APPCHECK_DEBUG_TOKEN =
+      debugTokenEnv && debugTokenEnv !== "true" ? debugTokenEnv : true;
+  }
+
+  const appCheckSiteKey = firebaseConfig.recaptchaSiteKey;
+  if (appCheckSiteKey) {
+    try {
+      const providerMode = (import.meta.env.VITE_FIREBASE_APPCHECK_PROVIDER || "").trim().toLowerCase();
+      const provider =
+        providerMode === "enterprise"
+          ? new ReCaptchaEnterpriseProvider(appCheckSiteKey)
+          : new ReCaptchaV3Provider(appCheckSiteKey);
+
+      appCheckInstance = initializeAppCheck(app, {
+        provider,
+        isTokenAutoRefreshEnabled: true,
+      });
+    } catch {
+      // Non-blocking in restricted iframes / test environments
+    }
+  }
+}
+
+export async function getAppCheckTokenSafe(): Promise<string | null> {
+  if (!appCheckInstance) return null;
   try {
-    initializeAppCheck(app, {
-      provider: new ReCaptchaV3Provider(appCheckSiteKey),
-      isTokenAutoRefreshEnabled: true,
-    });
+    const res = await getAppCheckToken(appCheckInstance, false);
+    return res?.token || null;
   } catch {
-    // Non-blocking: continue if App Check fails to initialize in restricted environments
+    return null;
   }
 }
 
@@ -76,8 +144,57 @@ function createFirestoreInstance(): Firestore {
 
 export const db: Firestore = createFirestoreInstance();
 export const auth = getAuth(app);
+export const storage: FirebaseStorage = getStorage(
+  app,
+  firebaseConfig.storageBucket ? `gs://${firebaseConfig.storageBucket}` : undefined
+);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });
+
+export async function signInWithEmailPassword(
+  email: string,
+  password: string
+): Promise<User> {
+  const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+  return cred.user;
+}
+
+export async function registerWithEmailPassword(
+  email: string,
+  password: string
+): Promise<User> {
+  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  if (cred.user && !cred.user.emailVerified) {
+    await sendEmailVerification(cred.user);
+  }
+  return cred.user;
+}
+
+export async function resendCurrentUserVerification(): Promise<void> {
+  if (!auth.currentUser) throw new Error("No hay sesión iniciada.");
+  await sendEmailVerification(auth.currentUser);
+}
+
+export async function requestPasswordReset(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
+}
+
+export function isVerifiedNonAnonymousUser(user: User | null): boolean {
+  return Boolean(user && !user.isAnonymous && user.emailVerified);
+}
+
+export async function fetchIsSuperAdminClaim(
+  user: User | null,
+  forceRefresh = false
+): Promise<boolean> {
+  if (!user || user.isAnonymous || !user.emailVerified) return false;
+  try {
+    const tokenResult = await user.getIdTokenResult(forceRefresh);
+    return tokenResult.claims?.role === "superadmin";
+  } catch {
+    return false;
+  }
+}
 
 export enum OperationType {
   CREATE = "create",

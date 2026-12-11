@@ -22,6 +22,15 @@ import {
 
 const MAX_CONCURRENT_SCANS = 2;
 const MAX_KEPT_JOBS = 40;
+const NON_RETRYABLE_AI_CODES = new Set([
+  "QUOTA_EXCEEDED_MONTHLY",
+  "TENANT_INACTIVE",
+  "TENANT_EXPIRED",
+  "FEATURE_DISABLED",
+  "MODULE_DISABLED",
+  "EMPLOYEE_PAUSED",
+  "PERMISSION_DENIED",
+]);
 
 interface QueuedTask {
   jobId: string;
@@ -47,6 +56,7 @@ interface UseBackgroundScanQueueOptions {
     updater: (latest: WineItem) => WineItem
   ) => WineItem | null;
   onRateLimit?: () => void;
+  onQuotaOrAccessBlock?: (message: string, code?: string) => void;
 }
 
 export function useBackgroundScanQueue({
@@ -56,6 +66,7 @@ export function useBackgroundScanQueue({
   onMergeIntoExisting,
   onUpdateWineById,
   onRateLimit,
+  onQuotaOrAccessBlock,
 }: UseBackgroundScanQueueOptions) {
   const [jobs, setJobs] = useState<BackgroundScanJob[]>([]);
   const jobsRef = useRef<BackgroundScanJob[]>([]);
@@ -63,6 +74,7 @@ export function useBackgroundScanQueue({
 
   const pendingTasksRef = useRef<QueuedTask[]>([]);
   const activeWorkersRef = useRef(0);
+  const rateLimitCooldownUntilRef = useRef<number>(0);
   const resolvingJobIdsRef = useRef<Set<string>>(new Set());
   const taskParamsMapRef = useRef<
     Map<string, { autoEnrich: boolean; groupDuplicates: boolean }>
@@ -228,30 +240,86 @@ export function useBackgroundScanQueue({
       void (async () => {
         try {
           let payload = (await getCachedScanByImage(task.dataUrl)) as
-            | (ScanApiResponse & { error?: string })
+            | (ScanApiResponse & { error?: string; code?: string })
             | null;
 
           if (!payload) {
-            const res = await authFetch("/api/wine/scan", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                imageBase64: task.dataUrl,
-                mimeType: task.mimeType,
-              }),
-            });
+            const maxScanRetries = 2;
+            let lastStatus = 0;
+            let lastPayload: (ScanApiResponse & { error?: string; code?: string }) | null = null;
 
-            payload = (await res.json()) as ScanApiResponse & {
-              error?: string;
-            };
+            for (let attempt = 0; attempt <= maxScanRetries; attempt++) {
+              const waitBeforeSend = rateLimitCooldownUntilRef.current - Date.now();
+              if (waitBeforeSend > 0) {
+                await new Promise((r) => setTimeout(r, waitBeforeSend));
+              }
 
-            if (!res.ok) {
-              if (res.status === 429) {
+              const res = await authFetch("/api/wine/scan", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  imageBase64: task.dataUrl,
+                  mimeType: task.mimeType,
+                }),
+              });
+
+              lastStatus = res.status;
+              lastPayload = (await res.json().catch(() => ({}))) as ScanApiResponse & {
+                error?: string;
+                code?: string;
+              };
+
+              if (res.ok) {
+                payload = lastPayload;
+                break;
+              }
+
+              const errCode = lastPayload?.code || "";
+              if (res.status === 403 || NON_RETRYABLE_AI_CODES.has(errCode)) {
+                break;
+              }
+
+              if ((res.status === 429 || res.status === 503) && attempt < maxScanRetries) {
+                const retryHeader = res.headers.get("Retry-After");
+                const parsedSec = retryHeader ? parseInt(retryHeader, 10) : NaN;
+                const waitSec =
+                  Number.isFinite(parsedSec) && parsedSec > 0 && parsedSec <= 15
+                    ? parsedSec
+                    : 3.5 + attempt * 2;
+                const waitMs = waitSec * 1000;
+                rateLimitCooldownUntilRef.current = Math.max(
+                  rateLimitCooldownUntilRef.current,
+                  Date.now() + waitMs
+                );
+                await new Promise((r) => setTimeout(r, waitMs));
+                continue;
+              }
+
+              break;
+            }
+
+            if (!payload) {
+              const errCode = lastPayload?.code || "";
+              const errMsg = lastPayload?.error || "Error al procesar la imagen.";
+              if (lastStatus === 403 || NON_RETRYABLE_AI_CODES.has(errCode)) {
+                const dropped = pendingTasksRef.current.splice(0, pendingTasksRef.current.length);
+                for (const queuedTask of dropped) {
+                  updateJob(queuedTask.jobId, {
+                    status: "error",
+                    errorMessage: errMsg,
+                  });
+                }
+                if (onQuotaOrAccessBlock) {
+                  onQuotaOrAccessBlock(errMsg, errCode);
+                } else {
+                  onRateLimit?.();
+                }
+              } else if (lastStatus === 429) {
                 onRateLimit?.();
               }
               updateJob(task.jobId, {
                 status: "error",
-                errorMessage: payload.error || "Error al procesar la imagen.",
+                errorMessage: errMsg,
               });
               return;
             }
@@ -450,6 +518,7 @@ export function useBackgroundScanQueue({
     enrichWineInBackground,
     getWines,
     onMergeIntoExisting,
+    onQuotaOrAccessBlock,
     onRateLimit,
     onWineScanned,
     updateJob,

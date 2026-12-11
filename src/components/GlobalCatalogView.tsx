@@ -3,29 +3,28 @@ import {
   ArrowRight,
   Check,
   CheckSquare,
+  Flag,
   Globe,
   RefreshCw,
   Search,
   ShieldCheck,
-  UploadCloud,
   Wine,
 } from "lucide-react";
 import type { WineItem } from "../types/wine";
-import { formatARS } from "../lib/storage";
-import { formatFirestoreUserError } from "../lib/firebase";
+import type { CatalogoGlobalDoc } from "../types/globalCatalog";
 import {
-  buildWineItemFromGlobalProduct,
-  findStrictInventoryDuplicate,
-  getAllCachedGlobalCatalogProducts,
-  getGlobalCatalogSyncMeta,
-  listGlobalCatalogWineries,
-  loadNextGlobalCatalogPage,
-  searchGlobalCatalogInMemory,
-  upsertGlobalCatalogBatchBackground,
-  wineItemToGlobalCandidate,
-  type GlobalCatalogProduct,
-  type GlobalCatalogWinerySummary,
-} from "../lib/globalCatalog";
+  auth,
+  formatFirestoreUserError,
+  isVerifiedNonAnonymousUser,
+} from "../lib/firebase";
+import { findStrictInventoryDuplicate } from "../lib/globalCatalog";
+import {
+  getGlobalCatalogV2SyncMeta,
+  reportGlobalCatalogArticle,
+  searchGlobalCatalogMiniSearch,
+  syncGlobalCatalogIncremental,
+} from "../lib/globalCatalogV2";
+import { buildWineItemFromCatalogoGlobal } from "./GlobalCatalogModal";
 
 export interface GlobalCatalogImportResult {
   importedCount: number;
@@ -35,7 +34,6 @@ export interface GlobalCatalogImportResult {
 interface GlobalCatalogViewProps {
   wines: WineItem[];
   userUid: string | null;
-  isSuperAdmin: boolean;
   onImportWines: (
     items: WineItem[]
   ) => Promise<GlobalCatalogImportResult | number> | GlobalCatalogImportResult | number;
@@ -45,41 +43,31 @@ interface GlobalCatalogViewProps {
 export default function GlobalCatalogView({
   wines,
   userUid,
-  isSuperAdmin,
   onImportWines,
   onGoToPendingPricing,
 }: GlobalCatalogViewProps) {
   const [searchQuery, setSearchQuery] = useState("");
-  const [selectedWineryNorm, setSelectedWineryNorm] = useState("");
-  const [wineries, setWineries] = useState<GlobalCatalogWinerySummary[]>([]);
-  const [allCatalogProducts, setAllCatalogProducts] = useState<GlobalCatalogProduct[]>([]);
+  const [selectedMarca, setSelectedMarca] = useState("");
+  const [allCatalogProducts, setAllCatalogProducts] = useState<CatalogoGlobalDoc[]>([]);
   const [loadingCatalog, setLoadingCatalog] = useState(false);
-  const [loadingWineries, setLoadingWineries] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [syncMeta, setSyncMeta] = useState(() => getGlobalCatalogSyncMeta());
+  const [syncMeta, setSyncMeta] = useState(() => getGlobalCatalogV2SyncMeta());
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
-  const [priceMode, setPriceMode] = useState<"data_only" | "with_reference_price">(
-    "data_only"
-  );
   const [initialQtyStr, setInitialQtyStr] = useState("1");
   const [importing, setImporting] = useState(false);
-  const [syncingMaster, setSyncingMaster] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastImportedIds, setLastImportedIds] = useState<string[]>([]);
+  const [reportingArticle, setReportingArticle] = useState<CatalogoGlobalDoc | null>(null);
+  const [reportMotivo, setReportMotivo] = useState("");
+  const [sendingReport, setSendingReport] = useState(false);
 
   const loadCatalogInMemory = useCallback(async (force = false) => {
     setLoadingCatalog(true);
-    setLoadingWineries(true);
     setErrorMsg(null);
     try {
-      const [procs, wineryList] = await Promise.all([
-        getAllCachedGlobalCatalogProducts(force),
-        listGlobalCatalogWineries(force),
-      ]);
-      setAllCatalogProducts(procs);
-      setWineries(wineryList);
-      setSyncMeta(getGlobalCatalogSyncMeta());
+      const docs = await syncGlobalCatalogIncremental(force);
+      setAllCatalogProducts(docs);
+      setSyncMeta(getGlobalCatalogV2SyncMeta());
     } catch (err) {
       setErrorMsg(
         formatFirestoreUserError(
@@ -89,53 +77,40 @@ export default function GlobalCatalogView({
       );
     } finally {
       setLoadingCatalog(false);
-      setLoadingWineries(false);
     }
   }, []);
-
-  const handleLoadMorePage = async () => {
-    if (loadingMore || !syncMeta.hasMore) return;
-    setLoadingMore(true);
-    setErrorMsg(null);
-    try {
-      const pageRes = await loadNextGlobalCatalogPage();
-      setAllCatalogProducts(pageRes.items);
-      const wineryList = await listGlobalCatalogWineries(false);
-      setWineries(wineryList);
-      setSyncMeta(getGlobalCatalogSyncMeta());
-    } catch (err) {
-      setErrorMsg(
-        formatFirestoreUserError(
-          err,
-          "No se pudieron cargar más productos de la Base Global."
-        )
-      );
-    } finally {
-      setLoadingMore(false);
-    }
-  };
 
   useEffect(() => {
     void loadCatalogInMemory(false);
   }, [loadCatalogInMemory]);
 
+  const marcas = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of allCatalogProducts) {
+      const m = (item.marca || "").trim();
+      if (!m) continue;
+      counts.set(m, (counts.get(m) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([marca, count]) => ({ marca, count }))
+      .sort((a, b) => a.marca.localeCompare(b.marca, "es"));
+  }, [allCatalogProducts]);
+
   const results = useMemo(() => {
-    return searchGlobalCatalogInMemory(
-      allCatalogProducts,
-      searchQuery,
-      selectedWineryNorm
-    );
-  }, [allCatalogProducts, searchQuery, selectedWineryNorm]);
+    const base = searchGlobalCatalogMiniSearch(allCatalogProducts, searchQuery);
+    if (!selectedMarca) return base;
+    return base.filter((it) => it.marca === selectedMarca);
+  }, [allCatalogProducts, searchQuery, selectedMarca]);
 
   const annotatedResults = useMemo(() => {
     return results.map((gp) => {
       const dup = findStrictInventoryDuplicate(
         {
           nombre: gp.nombre,
-          bodega: gp.bodega,
+          bodega: gp.marca,
           varietal: gp.varietal,
           volumen: gp.volumen,
-          codigoBarra: gp.codigoBarra,
+          codigoBarra: gp.eanUnidad,
         },
         wines
       );
@@ -144,7 +119,7 @@ export default function GlobalCatalogView({
   }, [results, wines]);
 
   const selectableNonDuplicates = useMemo(
-    () => annotatedResults.filter((r) => !r.duplicateWine).map((r) => r.gp.id),
+    () => annotatedResults.filter((r) => !r.duplicateWine).map((r) => r.gp.articleId),
     [annotatedResults]
   );
 
@@ -157,18 +132,6 @@ export default function GlobalCatalogView({
     });
   };
 
-  const handleSelectVisibleNonDuplicates = () => {
-    setSelectedIds(new Set(selectableNonDuplicates));
-  };
-
-  const handleSelectEntireWinery = () => {
-    setSelectedIds(new Set(selectableNonDuplicates));
-  };
-
-  const handleClearSelection = () => {
-    setSelectedIds(new Set());
-  };
-
   const handleConfirmImport = async () => {
     if (!onImportWines || selectedIds.size === 0 || importing) return;
     setImporting(true);
@@ -179,8 +142,8 @@ export default function GlobalCatalogView({
         Math.max(0, Math.round(Number(initialQtyStr) || 0))
       );
       const toImport = annotatedResults
-        .filter((r) => selectedIds.has(r.gp.id) && !r.duplicateWine)
-        .map((r) => buildWineItemFromGlobalProduct(r.gp, priceMode, qty));
+        .filter((r) => selectedIds.has(r.gp.articleId) && !r.duplicateWine)
+        .map((r) => buildWineItemFromCatalogoGlobal(r.gp, qty));
       if (toImport.length === 0) {
         setImporting(false);
         return;
@@ -195,7 +158,7 @@ export default function GlobalCatalogView({
       setSelectedIds(new Set());
       setLastImportedIds(importedIds);
       setStatusMessage(
-        `Se importaron ${importedCount} producto(s) simultáneamente a tu inventario. Ya podés completar precios y datos uno por uno.`
+        `Se importaron ${importedCount} producto(s) al inventario. Completá precios, costos y stock propios en cada ficha.`
       );
     } catch (err) {
       setErrorMsg(
@@ -208,32 +171,29 @@ export default function GlobalCatalogView({
     }
   };
 
-  const handleSyncSuperAdminMaster = async () => {
-    if (!isSuperAdmin || !userUid || syncingMaster) return;
-    setSyncingMaster(true);
+  const handleSubmitReport = async () => {
+    if (!reportingArticle || !userUid || sendingReport) return;
+    if (!isVerifiedNonAnonymousUser(auth.currentUser)) {
+      setErrorMsg("Necesitás verificar tu correo electrónico para reportar artículos.");
+      return;
+    }
+    setSendingReport(true);
     setErrorMsg(null);
-    setStatusMessage(null);
-    setLastImportedIds([]);
     try {
-      const candidates = wines.map(wineItemToGlobalCandidate);
-      const res = await upsertGlobalCatalogBatchBackground(candidates, {
+      await reportGlobalCatalogArticle({
+        articleId: reportingArticle.articleId,
+        motivo: reportMotivo,
         uid: userUid,
-        isSuperAdmin: true,
-        sourceType: "super_admin",
       });
-      setStatusMessage(
-        `Base Global actualizada: ${res.saved} producto(s) verificados publicados.`
-      );
-      await loadCatalogInMemory(true);
+      setStatusMessage(`Reporte enviado para "${reportingArticle.nombre}".`);
+      setReportingArticle(null);
+      setReportMotivo("");
     } catch (err) {
       setErrorMsg(
-        formatFirestoreUserError(
-          err,
-          "No se pudo publicar el inventario a la Base Global."
-        )
+        formatFirestoreUserError(err, "No se pudo enviar el reporte.")
       );
     } finally {
-      setSyncingMaster(false);
+      setSendingReport(false);
     }
   };
 
@@ -250,51 +210,30 @@ export default function GlobalCatalogView({
               Base Global de Productos (Catálogo Compartido)
             </h1>
             <p className="text-xs text-[#6E655F] mt-0.5">
-              Buscá por artículo o bodega, seleccioná productos individuales o bodegas completas (hasta 100+ simultáneos), importá y completá precios o datos faltantes uno por uno.
+              Contiene únicamente ficha descriptiva aprobada (sin precios, costos, stock ni cosecha). Sincronizado incrementalmente en IndexedDB e indexado localmente con MiniSearch.
             </p>
             <p className="text-[11px] font-mono tabular-nums text-[#8C7E72] mt-1">
-              {allCatalogProducts.length} producto(s) disponibles en catálogo
-              {syncMeta.source === "indexeddb" || syncMeta.source === "memory"
-                ? " · Caché local rápida"
-                : syncMeta.source === "delta"
-                  ? " · Sincronización delta al día"
-                  : " · Sincronizado desde la nube"}
-              {syncMeta.hasMore ? " · Hay más páginas disponibles" : ""}
+              {allCatalogProducts.length} producto(s) aprobados en copia local
+              {syncMeta.lastSyncIso
+                ? ` · Última sincronización: ${new Date(syncMeta.lastSyncIso).toLocaleString("es-AR")}`
+                : ""}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void loadCatalogInMemory(true)}
-            disabled={loadingCatalog}
-            className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white text-xs font-semibold text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-1.5"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${
-                loadingCatalog ? "animate-spin text-[#7A1C2E]" : ""
-              }`}
-            />
-            <span>Actualizar catálogo</span>
-          </button>
-
-          {isSuperAdmin && (
-            <button
-              type="button"
-              disabled={syncingMaster || wines.length === 0}
-              onClick={() => void handleSyncSuperAdminMaster()}
-              className="min-h-[40px] px-4 rounded-xl bg-[#1E6B43] text-white text-xs font-semibold hover:bg-[#175535] disabled:opacity-50 inline-flex items-center gap-1.5 shadow-xs"
-            >
-              {syncingMaster ? (
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <UploadCloud className="w-3.5 h-3.5" />
-              )}
-              <span>Publicar mi inventario ({wines.length})</span>
-            </button>
-          )}
-        </div>
+        <button
+          type="button"
+          onClick={() => void loadCatalogInMemory(true)}
+          disabled={loadingCatalog}
+          className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white text-xs font-semibold text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-1.5"
+        >
+          <RefreshCw
+            className={`w-3.5 h-3.5 ${
+              loadingCatalog ? "animate-spin text-[#7A1C2E]" : ""
+            }`}
+          />
+          <span>Sincronizar novedades</span>
+        </button>
       </div>
 
       {/* Search & Filters Bar */}
@@ -306,7 +245,7 @@ export default function GlobalCatalogView({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Búsqueda instantánea en memoria por producto, bodega, varietal, tipo o EAN..."
+              placeholder="Búsqueda local con MiniSearch por producto, marca, varietal, región o EAN..."
               className="w-full min-h-[44px] pl-9 pr-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
             />
             {searchQuery && (
@@ -321,91 +260,49 @@ export default function GlobalCatalogView({
           </div>
 
           <select
-            value={selectedWineryNorm}
-            onChange={(e) => setSelectedWineryNorm(e.target.value)}
-            aria-label="Filtrar por bodega"
+            value={selectedMarca}
+            onChange={(e) => setSelectedMarca(e.target.value)}
+            aria-label="Filtrar por marca o bodega"
             className="min-h-[44px] sm:w-72 px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
           >
-            <option value="">
-              {loadingWineries
-                ? "Cargando bodegas..."
-                : `Todas las bodegas (${wineries.length})`}
-            </option>
-            {wineries.map((w) => (
-              <option key={w.bodegaNorm} value={w.bodegaNorm}>
-                {w.bodega} ({w.count})
+            <option value="">Todas las marcas ({marcas.length})</option>
+            {marcas.map((m) => (
+              <option key={m.marca} value={m.marca}>
+                {m.marca} ({m.count})
               </option>
             ))}
           </select>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#F2EEE8]">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="inline-flex rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-1">
-              <button
-                type="button"
-                onClick={() => setPriceMode("data_only")}
-                className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold transition-colors ${
-                  priceMode === "data_only"
-                    ? "bg-[#171412] text-white"
-                    : "text-[#6E655F] hover:text-[#171412]"
-                }`}
-              >
-                Solo datos del producto
-              </button>
-              <button
-                type="button"
-                onClick={() => setPriceMode("with_reference_price")}
-                className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold transition-colors ${
-                  priceMode === "with_reference_price"
-                    ? "bg-[#7A1C2E] text-white"
-                    : "text-[#6E655F] hover:text-[#171412]"
-                }`}
-              >
-                Incluir precio ref. / sugerido
-              </button>
-            </div>
-
-            <label className="inline-flex items-center gap-2 text-xs text-[#6E655F]">
-              <span>Stock inicial:</span>
-              <input
-                type="number"
-                min={0}
-                max={10000}
-                value={initialQtyStr}
-                onChange={(e) => setInitialQtyStr(e.target.value)}
-                className="w-20 min-h-[34px] px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono font-semibold text-[#171412] text-center"
-              />
-            </label>
-          </div>
+          <label className="inline-flex items-center gap-2 text-xs text-[#6E655F]">
+            <span>Stock inicial privado al importar:</span>
+            <input
+              type="number"
+              min={0}
+              max={10000}
+              value={initialQtyStr}
+              onChange={(e) => setInitialQtyStr(e.target.value)}
+              className="w-20 min-h-[34px] px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono font-semibold text-[#171412] text-center"
+            />
+          </label>
 
           <div className="flex flex-wrap items-center gap-2">
             {selectableNonDuplicates.length > 0 && (
               <>
                 <button
                   type="button"
-                  onClick={handleSelectVisibleNonDuplicates}
+                  onClick={() => setSelectedIds(new Set(selectableNonDuplicates))}
                   className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs font-semibold text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-1.5"
                 >
                   <CheckSquare className="w-3.5 h-3.5 text-[#7A1C2E]" />
                   <span>Seleccionar nuevos ({selectableNonDuplicates.length})</span>
                 </button>
 
-                {selectedWineryNorm && (
-                  <button
-                    type="button"
-                    onClick={handleSelectEntireWinery}
-                    className="min-h-[34px] px-3 rounded-lg border border-[#7A1C2E]/30 bg-[#7A1C2E]/10 text-xs font-semibold text-[#7A1C2E] hover:bg-[#7A1C2E]/20 inline-flex items-center gap-1.5"
-                  >
-                    <CheckSquare className="w-3.5 h-3.5" />
-                    <span>Seleccionar bodega completa</span>
-                  </button>
-                )}
-
                 {selectedIds.size > 0 && (
                   <button
                     type="button"
-                    onClick={handleClearSelection}
+                    onClick={() => setSelectedIds(new Set())}
                     className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs font-medium text-[#6E655F] hover:text-[#171412]"
                   >
                     Limpiar selección ({selectedIds.size})
@@ -431,6 +328,44 @@ export default function GlobalCatalogView({
             )}
           </div>
         </div>
+
+        {reportingArticle && (
+          <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3 flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-[#92400E]">
+                Reportar error en ficha global: {reportingArticle.nombre}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setReportingArticle(null);
+                  setReportMotivo("");
+                }}
+                className="text-xs font-semibold text-[#92400E]"
+              >
+                Cancelar
+              </button>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                maxLength={500}
+                value={reportMotivo}
+                onChange={(e) => setReportMotivo(e.target.value)}
+                placeholder="Detalle del error (ej: EAN equivocado, marca o volumen incorrecto)..."
+                className="flex-1 min-h-[36px] px-3 rounded-lg border border-[#FDE68A] bg-white text-xs text-[#171412]"
+              />
+              <button
+                type="button"
+                disabled={sendingReport || reportMotivo.trim().length < 3}
+                onClick={() => void handleSubmitReport()}
+                className="min-h-[36px] px-3.5 rounded-lg bg-[#7A1C2E] text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {sendingReport ? "Enviando..." : "Enviar reporte"}
+              </button>
+            </div>
+          </div>
+        )}
 
         {statusMessage && (
           <div className="rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] px-3.5 py-2.5 text-xs font-medium text-[#1E6B43] flex flex-wrap items-center justify-between gap-2.5">
@@ -472,31 +407,29 @@ export default function GlobalCatalogView({
         {loadingCatalog && allCatalogProducts.length === 0 ? (
           <div className="py-20 flex flex-col items-center justify-center gap-3 text-xs text-[#6E655F]">
             <RefreshCw className="w-7 h-7 animate-spin text-[#7A1C2E]" />
-            <span>Cargando y sincronizando Base Global en memoria...</span>
+            <span>Sincronizando Base Global incremental...</span>
           </div>
         ) : annotatedResults.length === 0 ? (
           <div className="bg-white border border-[#E6DFD5] rounded-2xl p-12 text-center flex flex-col items-center gap-2">
             <Globe className="w-10 h-10 text-[#C8B9AA]" />
             <p className="text-sm font-semibold text-[#171412]">
-              No se encontraron productos con ese criterio
+              No se encontraron productos aprobados con ese criterio
             </p>
             <p className="text-xs text-[#6E655F] max-w-md">
-              Probá cambiando el filtro de bodega o el término de búsqueda. La indexación en memoria permite filtrar instantáneamente.
+              La búsqueda usa la copia local en IndexedDB sin consumir lecturas repetidas en Firestore.
             </p>
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
             {annotatedResults.map(({ gp, duplicateWine }) => {
-              const isSelected = selectedIds.has(gp.id);
-              const thumb = gp.imageDataUrl || gp.imageUrl;
-              const refPrice = gp.precioReferencia ?? gp.precioSugeridoBodega;
+              const isSelected = selectedIds.has(gp.articleId);
               const disabledDuplicate = Boolean(duplicateWine);
 
               return (
                 <div
-                  key={gp.id}
+                  key={gp.articleId}
                   onClick={() => {
-                    if (!disabledDuplicate) toggleSelected(gp.id);
+                    if (!disabledDuplicate) toggleSelected(gp.articleId);
                   }}
                   className={`rounded-2xl border p-4 flex items-center gap-3.5 transition-colors cursor-pointer ${
                     disabledDuplicate
@@ -515,9 +448,9 @@ export default function GlobalCatalogView({
                   />
 
                   <div className="w-14 h-16 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] overflow-hidden flex items-center justify-center shrink-0">
-                    {thumb ? (
+                    {gp.imagenPath && gp.imagenPath.startsWith("http") ? (
                       <img
-                        src={thumb}
+                        src={gp.imagenPath}
                         alt={gp.nombre}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-contain"
@@ -532,15 +465,13 @@ export default function GlobalCatalogView({
                       <p className="text-xs sm:text-sm font-semibold text-[#171412] truncate">
                         {gp.nombre}
                       </p>
-                      {gp.verifiedBySuperAdmin && (
-                        <span
-                          title="Verificado por administración"
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#ECFDF5] text-[#1E6B43] text-[10px] font-semibold"
-                        >
-                          <ShieldCheck className="w-3 h-3" />
-                          <span>Verificado</span>
-                        </span>
-                      )}
+                      <span
+                        title={`${gp.confirmaciones} confirmación(es)`}
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#ECFDF5] text-[#1E6B43] text-[10px] font-semibold"
+                      >
+                        <ShieldCheck className="w-3 h-3" />
+                        <span>Aprobado ({gp.confirmaciones})</span>
+                      </span>
                       {duplicateWine && (
                         <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] text-[10px] font-semibold">
                           Ya en inventario
@@ -549,45 +480,40 @@ export default function GlobalCatalogView({
                     </div>
 
                     <p className="text-[11px] text-[#6E655F] truncate mt-0.5">
-                      {[gp.bodega, gp.varietal, gp.tipo, gp.volumen]
+                      {[gp.marca, gp.varietal, gp.categoria, gp.volumen, gp.region]
                         .filter(Boolean)
                         .join(" · ")}
                     </p>
 
-                    <div className="flex flex-wrap items-center gap-2 mt-1.5">
-                      {gp.codigoBarra && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 mt-1.5">
+                      {gp.eanUnidad ? (
                         <span className="text-[10px] font-mono text-[#6E655F] bg-[#FAF8F5] border border-[#E6DFD5] rounded px-1.5 py-0.5">
-                          {gp.codigoBarra}
+                          EAN: {gp.eanUnidad}
+                        </span>
+                      ) : (
+                        <span className="text-[10px] font-mono text-[#8C7E72]">
+                          {gp.articleId.slice(0, 12)}
                         </span>
                       )}
-                      {refPrice !== null && (
-                        <span className="text-[11px] font-mono tabular-nums font-semibold text-[#7A1C2E]">
-                          Ref. {formatARS(refPrice)}
-                        </span>
+
+                      {userUid && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setReportingArticle(gp);
+                          }}
+                          className="inline-flex items-center gap-1 text-[10px] font-medium text-[#6E655F] hover:text-[#7A1C2E]"
+                        >
+                          <Flag className="w-3 h-3" />
+                          <span>Reportar error</span>
+                        </button>
                       )}
                     </div>
                   </div>
                 </div>
               );
             })}
-          </div>
-        )}
-
-        {syncMeta.hasMore && (
-          <div className="mt-5 flex justify-center">
-            <button
-              type="button"
-              disabled={loadingMore}
-              onClick={() => void handleLoadMorePage()}
-              className="min-h-[42px] px-5 rounded-xl border border-[#7A1C2E]/35 bg-white hover:bg-[#FAF8F5] text-xs font-semibold text-[#7A1C2E] inline-flex items-center gap-2 shadow-xs disabled:opacity-50"
-            >
-              {loadingMore && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-              <span>
-                {loadingMore
-                  ? "Cargando más productos..."
-                  : `Cargar más productos de Base Global (${allCatalogProducts.length} cargados)`}
-              </span>
-            </button>
           </div>
         )}
       </div>

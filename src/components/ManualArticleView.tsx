@@ -29,6 +29,12 @@ import type { Supplier } from "../types/erp";
 import { generateInternalSku, normalizeBarcode } from "../lib/barcodeUtils";
 import { compressDataUrlForFirestore } from "../lib/firestoreStore";
 import { findStrictInventoryDuplicate } from "../lib/globalCatalog";
+import { autocompleteFromGlobalCatalog } from "../lib/globalCatalogV2";
+import {
+  classifyEanOrSku,
+  normalizeVolumenCanonico,
+} from "../lib/catalogIdentity";
+import { validateAndUploadImageToStorage } from "../lib/storageUpload";
 import { formatARS, getDisplayImage } from "../lib/storage";
 import ArticlePricingEditor, {
   type ArticlePricingValues,
@@ -52,7 +58,6 @@ export default function ManualArticleView({
   wines,
   suppliers = [],
   userUid = null,
-  isSuperAdmin = false,
   disableGlobalCatalog = false,
   onCreateWine,
   onOpenWineDetail,
@@ -83,6 +88,10 @@ export default function ManualArticleView({
   const [unidadesPorCajaStr, setUnidadesPorCajaStr] = useState("6");
   const [notas, setNotas] = useState("");
   const [imageDataUrl, setImageDataUrl] = useState("");
+  const [imagenPath, setImagenPath] = useState("");
+  const [linkedGlobalId, setLinkedGlobalId] = useState("");
+  const [autocompletingGlobal, setAutocompletingGlobal] = useState(false);
+  const [uploadingImage, setUploadingImage] = useState(false);
   const [selectedSupplierIds, setSelectedSupplierIds] = useState<string[]>([]);
   const [showExtraSupplierPicker, setShowExtraSupplierPicker] = useState(false);
   const [extraCustomCategories, setExtraCustomCategories] = useState<string[]>([]);
@@ -99,6 +108,11 @@ export default function ManualArticleView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraDirectInputRef = useRef<HTMLInputElement | null>(null);
   const nombreInputRef = useRef<HTMLInputElement | null>(null);
+
+  const codeClassification = useMemo(
+    () => classifyEanOrSku(codigoBarra),
+    [codigoBarra]
+  );
 
   const duplicateWarning = useMemo(() => {
     if (!nombre.trim() && !codigoBarra.trim()) return null;
@@ -175,6 +189,8 @@ export default function ManualArticleView({
     setUnidadesPorCajaStr("6");
     setNotas("");
     setImageDataUrl("");
+    setImagenPath("");
+    setLinkedGlobalId("");
     setSelectedSupplierIds([]);
     setShowExtraSupplierPicker(false);
   };
@@ -182,6 +198,31 @@ export default function ManualArticleView({
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      setNotice({ type: "err", text: "La imagen no debe superar los 2 MB." });
+      e.target.value = "";
+      return;
+    }
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type.toLowerCase())) {
+      setNotice({ type: "err", text: "Formato inválido. Usá JPEG, PNG o WEBP." });
+      e.target.value = "";
+      return;
+    }
+
+    if (userUid) {
+      setUploadingImage(true);
+      try {
+        const ext = file.type === "image/png" ? "png" : file.type === "image/webp" ? "webp" : "jpg";
+        const path = `comercios/${userUid}/articulos/art_${Date.now()}.${ext}`;
+        const uploaded = await validateAndUploadImageToStorage(file, path);
+        setImagenPath(uploaded.downloadUrl);
+      } catch {
+        // Fallback to compressed preview if Storage bucket isn't enabled yet
+      } finally {
+        setUploadingImage(false);
+      }
+    }
+
     const reader = new FileReader();
     reader.onload = async () => {
       const raw = typeof reader.result === "string" ? reader.result : "";
@@ -191,6 +232,47 @@ export default function ManualArticleView({
     };
     reader.readAsDataURL(file);
     e.target.value = "";
+  };
+
+  const handleQuickAutocompleteGlobal = async () => {
+    if (disableGlobalCatalog || autocompletingGlobal) return;
+    if (!codigoBarra.trim() && !nombre.trim()) {
+      setShowGlobalPicker(true);
+      return;
+    }
+    setAutocompletingGlobal(true);
+    setNotice(null);
+    try {
+      const lookup = await autocompleteFromGlobalCatalog({
+        eanOrSku: codigoBarra.trim(),
+        nombre: nombre.trim(),
+        marca: bodega.trim(),
+        volumen: volumen.trim(),
+      });
+      if (lookup.exactMatch) {
+        const gp = lookup.exactMatch;
+        setLinkedGlobalId(gp.articleId);
+        setTipo(gp.categoria);
+        setNombre(gp.nombre);
+        setBodega(gp.marca || bodega);
+        setVarietal(gp.varietal || varietal);
+        setRegion(gp.region || region);
+        setVolumen(gp.volumen || "750 ml");
+        setHasEditedVolumen(true);
+        if (gp.eanUnidad) setCodigoBarra(gp.eanUnidad);
+        if (gp.eanCaja) setCodigoBarraCaja(gp.eanCaja);
+        setUnidadesPorCajaStr(String(gp.unidadesPorCaja || 6));
+        if (gp.imagenPath) setImagenPath(gp.imagenPath);
+        setNotice({
+          type: "ok",
+          text: `Ficha vinculada desde Base Global («${gp.nombre}»). Tus precios y stock siguen siendo privados.`,
+        });
+      } else {
+        setShowGlobalPicker(true);
+      }
+    } finally {
+      setAutocompletingGlobal(false);
+    }
   };
 
   const handleGenerateSku = () => {
@@ -226,15 +308,22 @@ export default function ManualArticleView({
       selectedSupplierIds.includes(s.id)
     );
 
+    const codeInfo = classifyEanOrSku(codigoBarra);
+    const canonicalVolumen = normalizeVolumenCanonico(
+      volumen.trim() || profile.defaultVolume,
+      profile.defaultVolume
+    );
+
     const draftWine: WineItem = {
       id: `wine_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      ...(linkedGlobalId ? { globalId: linkedGlobalId } : {}),
       nombre: cleanName,
       bodega: bodega.trim(),
       varietal: profile.showVarietal ? varietal.trim() : "",
       tipo,
       cosecha: profile.showCosecha ? cosecha.trim() : "",
       region: profile.showRegion ? region.trim() : "",
-      volumen: volumen.trim() || profile.defaultVolume,
+      volumen: canonicalVolumen,
       costo: pricing.costo,
       markupMode: pricing.markupMode,
       markupValue: pricing.markupValue,
@@ -248,20 +337,23 @@ export default function ManualArticleView({
       fuentePrecio: parsedPrecio !== null ? "Manual" : "",
       productoUrl: "",
       notas: notas.trim(),
+      ...(imagenPath ? { imagenPath } : {}),
       scannedImageDataUrl: imageDataUrl,
       storeImageDataUrl: "",
-      storeImageUrl: "",
-      activeImage: "scanned",
+      storeImageUrl: imagenPath.startsWith("http") ? imagenPath : "",
+      activeImage: imagenPath.startsWith("http") && !imageDataUrl ? "store" : "scanned",
       scannedAt: nowIso,
       updatedAt: nowIso,
-      enriched: false,
+      enriched: Boolean(imagenPath),
       outOfStock: parsedCantidad === 0,
-      ...(codigoBarra.trim()
-        ? { codigoBarra: normalizeBarcode(codigoBarra.trim()) }
-        : {}),
+      ...(codeInfo.kind === "ean"
+        ? { codigoBarra: codeInfo.ean, sku: "" }
+        : codeInfo.kind === "sku"
+          ? { codigoBarra: codeInfo.sku, sku: codeInfo.sku }
+          : {}),
       ...(codigoBarraCaja.trim()
         ? {
-            codigoBarraCaja: normalizeBarcode(codigoBarraCaja.trim()),
+            codigoBarraCaja: codigoBarraCaja.trim().replace(/\s+/g, "").slice(0, 64),
             unidadesPorCaja: Math.max(1, Math.round(Number(unidadesPorCajaStr) || 6)),
           }
         : {}),
@@ -319,10 +411,15 @@ export default function ManualArticleView({
           {!disableGlobalCatalog && (
             <button
               type="button"
-              onClick={() => setShowGlobalPicker(true)}
-              className="min-h-[40px] px-3.5 rounded-xl border border-[#7A1C2E]/30 bg-[#7A1C2E]/[0.06] text-xs font-semibold text-[#7A1C2E] hover:bg-[#7A1C2E]/10 inline-flex items-center gap-1.5 whitespace-nowrap"
+              disabled={autocompletingGlobal}
+              onClick={() => void handleQuickAutocompleteGlobal()}
+              className="min-h-[40px] px-3.5 rounded-xl border border-[#7A1C2E]/30 bg-[#7A1C2E]/[0.06] text-xs font-semibold text-[#7A1C2E] hover:bg-[#7A1C2E]/10 inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
             >
-              <Globe className="w-4 h-4" />
+              {autocompletingGlobal ? (
+                <RefreshCw className="w-4 h-4 animate-spin" />
+              ) : (
+                <Globe className="w-4 h-4" />
+              )}
               <span>Autocompletar desde Base Global</span>
             </button>
           )}
@@ -584,7 +681,7 @@ export default function ManualArticleView({
 
             <div className="flex flex-col gap-1 sm:col-span-2">
               <span className="text-xs font-medium text-[#6E655F]">
-                Código de barras / SKU alfanumérico (Unidad - POS y Compras)
+                EAN o SKU (Campo único — conserva ceros a la izquierda)
               </span>
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative flex-1 min-w-[200px]">
@@ -594,7 +691,7 @@ export default function ManualArticleView({
                     maxLength={64}
                     value={codigoBarra}
                     onChange={(e) => setCodigoBarra(e.target.value)}
-                    placeholder="Escaneá EAN-13 o ingresá SKU"
+                    placeholder="Escaneá EAN-8 / EAN-13 o ingresá SKU privado"
                     className="w-full min-h-[40px] pl-9 pr-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono text-[#171412]"
                   />
                 </div>
@@ -615,6 +712,16 @@ export default function ManualArticleView({
                   <span>Generar SKU</span>
                 </button>
               </div>
+              {codeClassification.kind === "ean" && (
+                <span className="text-[11px] font-medium text-[#1E6B43]">
+                  EAN válido ({codeClassification.ean.length} dígitos, dígito verificador correcto · clave global).
+                </span>
+              )}
+              {codeClassification.kind === "sku" && (
+                <span className={`text-[11px] font-medium ${codeClassification.warning ? "text-[#92400E]" : "text-[#6E655F]"}`}>
+                  {codeClassification.warning || "SKU privado del comercio (no se envía como EAN a la Base Global)."}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-col gap-1 sm:col-span-2">
@@ -902,11 +1009,14 @@ export default function ManualArticleView({
                   {/* Tertiary: Gallery / Disk upload */}
                   <button
                     type="button"
+                    disabled={uploadingImage}
                     onClick={() => fileInputRef.current?.click()}
-                    className="min-h-[42px] px-2.5 py-2 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    className="min-h-[42px] px-2.5 py-2 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
                   >
                     <ImagePlus className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
-                    <span className="truncate">Subir de archivo</span>
+                    <span className="truncate">
+                      {uploadingImage ? "Subiendo..." : "Subir de archivo"}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -999,36 +1109,25 @@ export default function ManualArticleView({
           mode="pick"
           wines={wines}
           userUid={userUid}
-          isSuperAdmin={isSuperAdmin}
-          onPickProduct={(gp, pickedPriceMode) => {
-            setTipo(gp.tipo);
+          onPickProduct={(gp) => {
+            setLinkedGlobalId(gp.articleId);
+            setTipo(gp.categoria);
             setNombre(gp.nombre);
-            setBodega(gp.bodega);
+            setBodega(gp.marca);
             setVarietal(gp.varietal);
-            setCosecha(gp.cosecha);
             setRegion(gp.region);
             setVolumen(gp.volumen || "750 ml");
             setHasEditedVolumen(true);
-            setCodigoBarra(gp.codigoBarra || "");
-            setCodigoBarraCaja(gp.codigoBarraCaja || "");
+            setCodigoBarra(gp.eanUnidad || "");
+            setCodigoBarraCaja(gp.eanCaja || "");
             setUnidadesPorCajaStr(String(gp.unidadesPorCaja || 6));
-            if (gp.imageDataUrl) {
-              setImageDataUrl(gp.imageDataUrl);
+            if (gp.imagenPath) {
+              setImagenPath(gp.imagenPath);
             }
-            const refPrice =
-              pickedPriceMode === "with_reference_price"
-                ? gp.precioReferencia ?? gp.precioSugeridoBodega ?? null
-                : null;
-            setPricing((prev) => ({
-              ...prev,
-              precio: refPrice ?? prev.precio,
-              precioSugeridoBodega:
-                gp.precioSugeridoBodega ?? prev.precioSugeridoBodega,
-            }));
             setShowGlobalPicker(false);
             setNotice({
               type: "ok",
-              text: `Datos cargados desde Base Global para «${gp.nombre}». Completá costo/stock y guardá.`,
+              text: `Ficha descriptiva cargada desde Base Global para «${gp.nombre}». Completá cosecha, costo, precios y stock.`,
             });
           }}
           onClose={() => setShowGlobalPicker(false)}

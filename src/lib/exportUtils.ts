@@ -1,7 +1,7 @@
 import ExcelJS from "exceljs";
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
-import type { WineItem } from "../types/wine";
+import { WINE_CATEGORIES, type WineItem } from "../types/wine";
 import { formatARS, getDisplayImage } from "./storage";
 
 function getDateSlug(): string {
@@ -1015,4 +1015,367 @@ export async function exportPriceTagsToPDF(
   }
 
   doc.save(`Hermelinda_Etiquetas_A4_${getDateSlug()}.pdf`);
+}
+
+export async function downloadMultiCategoryImportTemplate(): Promise<void> {
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = "CavaScan";
+  workbook.created = new Date();
+
+  const templateColumns: Array<Partial<ExcelJS.Column> & { header: string; key: string; width: number }> = [
+    { header: "Nombre / Descripción *", key: "nombre", width: 34 },
+    { header: "Marca / Bodega", key: "bodega", width: 22 },
+    { header: "Rubro / Tipo *", key: "tipo", width: 18 },
+    { header: "Varietal / Subtipo", key: "varietal", width: 20 },
+    { header: "Presentación / Volumen", key: "volumen", width: 18 },
+    { header: "Unidades por Caja", key: "unidadesPorCaja", width: 16 },
+    { header: "Código de Barras (EAN)", key: "codigoBarra", width: 22 },
+    { header: "Código Interno / SKU", key: "codigoProveedor", width: 18 },
+    { header: "Stock Actual", key: "cantidad", width: 14 },
+    { header: "Costo Unitario (ARS)", key: "costo", width: 19 },
+    { header: "Costo Caja (ARS)", key: "costoCaja", width: 18 },
+    { header: "Precio Minorista (ARS)", key: "precio", width: 21 },
+    { header: "Precio Mayorista (ARS)", key: "precioMayorista", width: 21 },
+    { header: "Precio Sugerido", key: "precioSugeridoBodega", width: 17 },
+    { header: "Año / Cosecha", key: "cosecha", width: 13 },
+    { header: "Región / Origen", key: "region", width: 20 },
+    { header: "Notas", key: "notas", width: 30 },
+  ];
+
+  // Sheet 1: Clean ready-to-fill data sheet
+  const articlesSheet = workbook.addWorksheet("Artículos", {
+    views: [{ state: "frozen", ySplit: 1 }],
+  });
+  articlesSheet.columns = templateColumns;
+  articlesSheet.autoFilter = "A1:Q1";
+
+  const headerRow = articlesSheet.getRow(1);
+  headerRow.height = 28;
+  headerRow.eachCell((cell) => {
+    cell.font = { bold: true, color: { argb: "FFFFFFFF" }, size: 10.5 };
+    cell.fill = {
+      type: "pattern",
+      pattern: "solid",
+      fgColor: { argb: "FF7A1C2E" },
+    };
+    cell.alignment = { vertical: "middle", horizontal: "left", wrapText: true };
+    cell.border = {
+      bottom: { style: "medium", color: { argb: "FFE6DFD5" } },
+    };
+  });
+
+  // Format columns so EAN/SKU never convert to scientific notation and numbers display cleanly
+  articlesSheet.getColumn("codigoBarra").numFmt = "@";
+  articlesSheet.getColumn("codigoProveedor").numFmt = "@";
+  articlesSheet.getColumn("cosecha").numFmt = "@";
+  articlesSheet.getColumn("unidadesPorCaja").numFmt = "0";
+  articlesSheet.getColumn("cantidad").numFmt = "#,##0";
+  articlesSheet.getColumn("costo").numFmt = "#,##0";
+  articlesSheet.getColumn("costoCaja").numFmt = "#,##0";
+  articlesSheet.getColumn("precio").numFmt = "#,##0";
+  articlesSheet.getColumn("precioMayorista").numFmt = "#,##0";
+  articlesSheet.getColumn("precioSugeridoBodega").numFmt = "#,##0";
+
+  // Pre-seed empty row validation across 2,000 rows referencing Guía y Columnas!$E$2:$E$<N>
+  const categoryListLastRow = 1 + WINE_CATEGORIES.length;
+  const categoryFormula = `'Guía y Columnas'!$E$2:$E$${categoryListLastRow}`;
+  for (let rowIdx = 2; rowIdx <= 2001; rowIdx++) {
+    articlesSheet.getCell(`C${rowIdx}`).dataValidation = {
+      type: "list",
+      allowBlank: true,
+      formulae: [categoryFormula],
+      showErrorMessage: false,
+    };
+  }
+
+  // Sheet 2: Realistic multi-category sample rows (never imported automatically unless chosen)
+  const examplesSheet = workbook.addWorksheet("Ejemplos Multi-Rubro", {
+    views: [{ state: "frozen", ySplit: 1 }],
+  });
+  examplesSheet.columns = templateColumns;
+  const exHeader = examplesSheet.getRow(1);
+  exHeader.height = 26;
+  exHeader.eachCell((cell) => {
+    cell.font = { bold: true, color: { argb: "FFFFFFFF" }, size: 10 };
+    cell.fill = {
+      type: "pattern",
+      pattern: "solid",
+      fgColor: { argb: "FF5C1523" },
+    };
+    cell.alignment = { vertical: "middle", horizontal: "left" };
+  });
+
+  const sampleRows = [
+    {
+      nombre: "DV Catena Malbec - Malbec",
+      bodega: "Catena Zapata",
+      tipo: "Tinto",
+      varietal: "Malbec",
+      volumen: "750 ml",
+      unidadesPorCaja: 6,
+      codigoBarra: "7794450001234",
+      codigoProveedor: "CAT-001",
+      cantidad: 24,
+      costo: 16500,
+      costoCaja: 99000,
+      precio: 24900,
+      precioMayorista: 21500,
+      precioSugeridoBodega: 26500,
+      cosecha: "2021",
+      region: "Mendoza",
+      notas: "Ejemplo vino tinto",
+    },
+    {
+      nombre: "Chandon Extra Brut",
+      bodega: "Chandon",
+      tipo: "Espumante",
+      varietal: "Chardonnay / Pinot Noir",
+      volumen: "750 ml",
+      unidadesPorCaja: 6,
+      codigoBarra: "7790975000412",
+      codigoProveedor: "CHA-012",
+      cantidad: 18,
+      costo: 11200,
+      costoCaja: 67200,
+      precio: 16900,
+      precioMayorista: 14500,
+      precioSugeridoBodega: "",
+      cosecha: "NV",
+      region: "Mendoza",
+      notas: "Ejemplo espumante",
+    },
+    {
+      nombre: "Cerveza Patagonia 24.7 IPA Pack x24",
+      bodega: "Patagonia",
+      tipo: "Cerveza",
+      varietal: "Session IPA",
+      volumen: "410 ml",
+      unidadesPorCaja: 24,
+      codigoBarra: "7792798010247",
+      codigoProveedor: "PAT-247",
+      cantidad: 48,
+      costo: 1850,
+      costoCaja: 44400,
+      precio: 2900,
+      precioMayorista: 2450,
+      precioSugeridoBodega: "",
+      cosecha: "",
+      region: "Río Negro",
+      notas: "Ejemplo cerveza por pack",
+    },
+    {
+      nombre: "Beefeater London Dry Gin",
+      bodega: "Beefeater",
+      tipo: "Gin",
+      varietal: "London Dry",
+      volumen: "700 ml",
+      unidadesPorCaja: 6,
+      codigoBarra: "5000299223017",
+      codigoProveedor: "GIN-BEE",
+      cantidad: 12,
+      costo: 21000,
+      costoCaja: 126000,
+      precio: 31500,
+      precioMayorista: 27900,
+      precioSugeridoBodega: "",
+      cosecha: "",
+      region: "Reino Unido",
+      notas: "Ejemplo destilado",
+    },
+    {
+      nombre: "Agua Tónica Paso de los Toros",
+      bodega: "PepsiCo",
+      tipo: "Gaseosas",
+      varietal: "Tónica",
+      volumen: "1.5 L",
+      unidadesPorCaja: 6,
+      codigoBarra: "7791813420150",
+      codigoProveedor: "GAS-TON",
+      cantidad: 30,
+      costo: 1400,
+      costoCaja: 8400,
+      precio: 2300,
+      precioMayorista: 1950,
+      precioSugeridoBodega: "",
+      cosecha: "",
+      region: "Argentina",
+      notas: "Ejemplo bebida sin alcohol",
+    },
+    {
+      nombre: "Aceite de Oliva Extra Virgen Laur Blend",
+      bodega: "Olivícola Laur",
+      tipo: "Conservas",
+      varietal: "Extra Virgen",
+      volumen: "500 ml",
+      unidadesPorCaja: 6,
+      codigoBarra: "7798123400501",
+      codigoProveedor: "DEL-OLV",
+      cantidad: 15,
+      costo: 12400,
+      costoCaja: 74400,
+      precio: 18500,
+      precioMayorista: 15900,
+      precioSugeridoBodega: "",
+      cosecha: "",
+      region: "Maipú, Mendoza",
+      notas: "Ejemplo delicatessen / almacén",
+    },
+    {
+      nombre: "Queso Provoleta Parrillero Estacionado",
+      bodega: "Santa Rosa",
+      tipo: "Quesos",
+      varietal: "Provolone",
+      volumen: "300 g",
+      unidadesPorCaja: 10,
+      codigoBarra: "7790742110300",
+      codigoProveedor: "QUE-300",
+      cantidad: 20,
+      costo: 4200,
+      costoCaja: 42000,
+      precio: 6800,
+      precioMayorista: 5700,
+      precioSugeridoBodega: "",
+      cosecha: "",
+      region: "Argentina",
+      notas: "Ejemplo fiambrería / quesos",
+    },
+    {
+      nombre: "Caja Degustación Mix 6 Vinos",
+      bodega: "Selección Propia",
+      tipo: "Otro",
+      varietal: "Combo Mix",
+      volumen: "Unidad",
+      unidadesPorCaja: 1,
+      codigoBarra: "",
+      codigoProveedor: "CMB-006",
+      cantidad: 5,
+      costo: 52000,
+      costoCaja: 52000,
+      precio: 79000,
+      precioMayorista: 69000,
+      precioSugeridoBodega: "",
+      cosecha: "",
+      region: "Mendoza",
+      notas: "Ejemplo combo o artículo general",
+    },
+  ];
+
+  sampleRows.forEach((rowData, idx) => {
+    const r = examplesSheet.addRow(rowData);
+    if (idx % 2 === 1) {
+      r.eachCell((cell) => {
+        cell.fill = {
+          type: "pattern",
+          pattern: "solid",
+          fgColor: { argb: "FFFAF8F5" },
+        };
+      });
+    }
+  });
+  examplesSheet.getColumn("codigoBarra").numFmt = "@";
+  examplesSheet.getColumn("codigoProveedor").numFmt = "@";
+  examplesSheet.getColumn("cosecha").numFmt = "@";
+
+  // Sheet 3: Column guide & valid categories list
+  const guideSheet = workbook.addWorksheet("Guía y Columnas", {
+    views: [{ state: "frozen", ySplit: 1 }],
+  });
+  guideSheet.columns = [
+    { header: "Columna en Plantilla", key: "col", width: 26 },
+    { header: "Obligatoria", key: "req", width: 14 },
+    { header: "Qué ingresar y sinónimos de otras Apps", key: "desc", width: 64 },
+    { header: "Ejemplo", key: "ex", width: 22 },
+    { header: "Rubros válidos (lista desplegable)", key: "cats", width: 24 },
+  ];
+  const guideHeader = guideSheet.getRow(1);
+  guideHeader.height = 26;
+  guideHeader.eachCell((cell) => {
+    cell.font = { bold: true, color: { argb: "FFFFFFFF" }, size: 10 };
+    cell.fill = {
+      type: "pattern",
+      pattern: "solid",
+      fgColor: { argb: "FF171412" },
+    };
+    cell.alignment = { vertical: "middle", horizontal: "left" };
+  });
+
+  const guideEntries: Array<[string, string, string, string]> = [
+    ["Nombre / Descripción *", "Sí", "Nombre del artículo. Acepta: Nombre, Producto, Descripción, Artículo, Denominación, Detalle.", "DV Catena Malbec"],
+    ["Marca / Bodega", "Opcional", "Bodega o fabricante. Acepta: Bodega, Marca, Productor, Fabricante.", "Catena Zapata"],
+    ["Rubro / Tipo *", "Recomendada", "Elegí de la lista desplegable o escribí el rubro (si falta, CavaScan lo deduce). Acepta: Rubro, Tipo, Categoría, Familia.", "Tinto"],
+    ["Varietal / Subtipo", "Opcional", "Cepa, estilo o variedad. Acepta: Varietal, Cepa, Estilo, Subtipo.", "Malbec"],
+    ["Presentación / Volumen", "Opcional", "Tamaño (750 ml, 473 ml, 500 g, Unidad). Si es no-vino y falta, usa Unidad.", "750 ml"],
+    ["Unidades por Caja", "Opcional", "Cantidad de unidades por bulto/caja. Acepta: UxB, Por Caja, Unidades por Caja.", "6"],
+    ["Código de Barras (EAN)", "Opcional", "EAN-13 / EAN-8 en texto para evitar notación científica. Acepta: EAN, Barcode, UPC, GTIN.", "7794450001234"],
+    ["Código Interno / SKU", "Opcional", "Código de tu sistema anterior (Maxirest, Tango, Dragonfish, etc.). Acepta: SKU, Código, PLU, Ref.", "CAT-001"],
+    ["Stock Actual", "Opcional", "Cantidad disponible (0 marca Sin Stock). Acepta: Stock, Cantidad, Existencia, Saldo.", "24"],
+    ["Costo Unitario (ARS)", "Opcional", "Costo neto unitario sin símbolo $. Acepta: Costo, Compra, Neto, P. Costo.", "16500"],
+    ["Costo Caja (ARS)", "Opcional", "Si no cargás costo unitario, CavaScan divide por Unidades por Caja.", "99000"],
+    ["Precio Minorista (ARS)", "Opcional", "Precio de venta al público. Acepta: Precio, Venta, Minorista, Público, Contado.", "24900"],
+    ["Precio Mayorista (ARS)", "Opcional", "Precio de lista mayorista/distribución. Acepta: Mayorista, Lista 2, Distribución.", "21500"],
+    ["Precio Sugerido", "Opcional", "PVP sugerido de bodega/marca. Acepta: Sugerido, PVP, Lista.", "26500"],
+    ["Año / Cosecha", "Opcional", "Añada del vino (o dejar vacío para otros rubros).", "2021"],
+    ["Región / Origen", "Opcional", "Provincia, valle o país de origen.", "Mendoza"],
+    ["Notas", "Opcional", "Observaciones internas de reposición o ubicación en local.", "Góndola A"],
+    ["Consejo 1.000+ artículos", "Info", "Podés pegar hasta 5.000 filas directo en la hoja 'Artículos' y usar Guardado Masivo Rápido (sin buscar fotos/precios web).", "Carga < 5 seg"],
+    ["Exportación desde otro sistema", "Info", "No hace falta renombrar columnas exactas si ya tenés un Excel/CSV de Tango, Maxirest o Tiendanube: subilo directo.", "Autodetección"],
+  ];
+
+  const totalGuideRows = Math.max(guideEntries.length, WINE_CATEGORIES.length);
+  for (let i = 0; i < totalGuideRows; i++) {
+    const g = guideEntries[i];
+    const cat = WINE_CATEGORIES[i] ?? "";
+    const row = guideSheet.addRow({
+      col: g ? g[0] : "",
+      req: g ? g[1] : "",
+      desc: g ? g[2] : "",
+      ex: g ? g[3] : "",
+      cats: cat,
+    });
+    row.getCell("desc").alignment = { wrapText: true, vertical: "top" };
+  }
+
+  const buffer = await workbook.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `CavaScan_Plantilla_Importacion_MultiRubro_${getDateSlug()}.xlsx`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+export function exportSkippedImportRowsCsv(
+  rows: Array<{ nombre: string; motivo: string }>,
+  sourceFileName?: string
+): void {
+  const escapeCsvCell = (value: string) => {
+    const clean = String(value ?? "").replace(/\r?\n/g, " ");
+    if (clean.includes(";") || clean.includes('"')) {
+      return `"${clean.replace(/"/g, '""')}"`;
+    }
+    return clean;
+  };
+  const header = "Articulo;Motivo";
+  const lines = rows.map(
+    (r) => `${escapeCsvCell(r.nombre)};${escapeCsvCell(r.motivo)}`
+  );
+  const csvContent = `\uFEFF${[header, ...lines].join("\r\n")}`;
+  const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const baseSlug = (sourceFileName || "importacion")
+    .replace(/\.[^.]+$/, "")
+    .replace(/[^a-zA-Z0-9_-]+/g, "_")
+    .slice(0, 32);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `CavaScan_Filas_Omitidas_${baseSlug}_${getDateSlug()}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }

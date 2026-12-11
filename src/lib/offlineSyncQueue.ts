@@ -12,6 +12,7 @@ import {
   isFirestoreQuotaError,
 } from "./firebase";
 import {
+  bulkUpdateWineStocksInFirestore,
   commitPosSaleWithStockUpdate,
   createCreditNoteWithStockReturnInFirestore,
   createCustomerDebtMovementInFirestore,
@@ -41,6 +42,7 @@ import {
   updateWineInFirestore,
   voidPosSaleInFirestore,
   type PosStockDecrementUpdate,
+  type WineStockBatchUpdateItem,
 } from "./firestoreStore";
 import {
   CUSTOMER_PAYMENT_METHODS,
@@ -60,10 +62,17 @@ import {
   type SupplierPayment,
   type SupplierPaymentMethod,
 } from "../types/erp";
+import type { ArcaInvoiceRecord } from "../types/arca";
 import type { CashShift } from "../types/cashShift";
 import type { PromotionRule } from "../types/promotions";
 import type { QuoteRecord } from "../types/quotes";
 import type { PosSale, WineItem } from "../types/wine";
+import {
+  commitArcaCreditNoteWithStockReturn,
+  commitArcaInvoiceWithStockUpdate,
+  deleteArcaCashShiftInFirestore,
+  saveArcaCashShiftInFirestore,
+} from "./arcaStore";
 
 export type ErpSnapshotSlice =
   | "suppliers"
@@ -74,7 +83,9 @@ export type ErpSnapshotSlice =
   | "promotions"
   | "creditNotes"
   | "quotes"
-  | "cashShifts";
+  | "cashShifts"
+  | "arcaInvoices"
+  | "arcaCashShifts";
 
 export type SyncErrorKind = "offline" | "quota" | "permission" | "other";
 
@@ -93,6 +104,7 @@ export type QueuedSyncOpType =
   | "delete_customer_debt"
   | "create_credit_note"
   | "save_wine"
+  | "bulk_update_stocks"
   | "delete_wine"
   | "commit_pos_sale"
   | "void_pos_sale"
@@ -104,7 +116,11 @@ export type QueuedSyncOpType =
   | "mark_quote_invoiced"
   | "delete_quote"
   | "save_cash_shift"
-  | "delete_cash_shift";
+  | "delete_cash_shift"
+  | "commit_arca_invoice"
+  | "commit_arca_credit_note"
+  | "save_arca_cash_shift"
+  | "delete_arca_cash_shift";
 
 export interface QueuedSyncOp {
   id: string;
@@ -491,18 +507,43 @@ async function persistQueueOpsList(tenantUid: string, ops: QueuedSyncOp[]): Prom
   notifySyncListeners(tenantUid);
 }
 
+function getCompanionEntityKeysForDelete(op: QueuedSyncOp): string[] {
+  if (op.opType === "delete_quote") {
+    return [`quoteStatus:${op.entityId}`];
+  }
+  if (op.opType === "delete_pos_sale") {
+    return [`posSaleUpdate:${op.entityId}`, `posSaleVoid:${op.entityId}`];
+  }
+  if (op.opType === "delete_supplier_payment") {
+    return [`supplierPaymentCheck:${op.entityId}`];
+  }
+  if (op.opType === "delete_customer_debt") {
+    return [`customerDebtCheck:${op.entityId}`];
+  }
+  return [];
+}
+
 async function upsertQueuedOp(op: QueuedSyncOp): Promise<QueuedSyncOp> {
   const existingOps = await loadSyncQueueOps(op.tenantUid);
   const previousSameEntity = existingOps.find((o) => o.entityKey === op.entityKey);
+  const companionKeys = op.opType.startsWith("delete_")
+    ? new Set(getCompanionEntityKeysForDelete(op))
+    : new Set<string>();
 
-  // If deleting a record that was only created locally and never synced to Firebase, cancel both ops
+  // If deleting a record that was only created locally and never synced to Firebase, cancel create, delete, and any companion update/status ops
   if (
     op.opType.startsWith("delete_") &&
     previousSameEntity &&
     previousSameEntity.createdLocallyOnly
   ) {
-    const remaining = existingOps.filter((o) => o.id !== previousSameEntity.id);
-    await idbDeleteSyncQueueOp(previousSameEntity.id);
+    const toRemove = existingOps.filter(
+      (o) => o.id === previousSameEntity.id || companionKeys.has(o.entityKey)
+    );
+    const removeIds = new Set(toRemove.map((o) => o.id));
+    const remaining = existingOps.filter((o) => !removeIds.has(o.id));
+    for (const rem of toRemove) {
+      await idbDeleteSyncQueueOp(rem.id).catch(() => undefined);
+    }
     await persistQueueOpsList(op.tenantUid, remaining);
     return op;
   }
@@ -518,6 +559,13 @@ async function upsertQueuedOp(op: QueuedSyncOp): Promise<QueuedSyncOp> {
     ) {
       nextPayload.previousPurchase = previousSameEntity.payload.previousPurchase;
     }
+    if (
+      op.opType === "save_wine" &&
+      previousSameEntity.opType === "save_wine" &&
+      previousSameEntity.createdLocallyOnly
+    ) {
+      nextPayload.isNew = true;
+    }
     mergedOp = {
       ...op,
       id: previousSameEntity.id,
@@ -528,8 +576,21 @@ async function upsertQueuedOp(op: QueuedSyncOp): Promise<QueuedSyncOp> {
     };
   }
 
+  // If deleting an existing remote record, drop obsolete companion update/status ops for the same entity
+  if (companionKeys.size > 0) {
+    const obsoleteCompanions = existingOps.filter((o) => companionKeys.has(o.entityKey));
+    for (const comp of obsoleteCompanions) {
+      await idbDeleteSyncQueueOp(comp.id).catch(() => undefined);
+    }
+  }
+
   const nextOps = [
-    ...existingOps.filter((o) => o.id !== mergedOp.id && o.entityKey !== mergedOp.entityKey),
+    ...existingOps.filter(
+      (o) =>
+        o.id !== mergedOp.id &&
+        o.entityKey !== mergedOp.entityKey &&
+        !companionKeys.has(o.entityKey)
+    ),
     mergedOp,
   ];
   await idbPutSyncQueueOp(mergedOp).catch(() => undefined);
@@ -658,6 +719,15 @@ async function executeQueuedOpRemote(
         await createWineInFirestore(uid, wine);
       } else {
         await updateWineInFirestore(uid, wine);
+      }
+      return;
+    }
+    case "bulk_update_stocks": {
+      const updates = Array.isArray(p.updates)
+        ? (p.updates as WineStockBatchUpdateItem[])
+        : [];
+      if (updates.length > 0) {
+        await bulkUpdateWineStocksInFirestore(uid, updates);
       }
       return;
     }
@@ -830,6 +900,33 @@ async function executeQueuedOpRemote(
     }
     case "delete_cash_shift": {
       await deleteCashShiftInFirestore(String(p.shiftId || op.entityId));
+      return;
+    }
+    case "commit_arca_invoice": {
+      await commitArcaInvoiceWithStockUpdate(
+        uid,
+        p.invoice as ArcaInvoiceRecord,
+        Array.isArray(p.stockUpdates) ? (p.stockUpdates as PosStockDecrementUpdate[]) : []
+      );
+      return;
+    }
+    case "commit_arca_credit_note": {
+      await commitArcaCreditNoteWithStockReturn(
+        uid,
+        String(p.originalInvoiceId || ""),
+        p.creditNote as ArcaInvoiceRecord,
+        Array.isArray(p.stockRestorations)
+          ? (p.stockRestorations as PosStockDecrementUpdate[])
+          : []
+      );
+      return;
+    }
+    case "save_arca_cash_shift": {
+      await saveArcaCashShiftInFirestore(uid, p.shift as CashShift);
+      return;
+    }
+    case "delete_arca_cash_shift": {
+      await deleteArcaCashShiftInFirestore(String(p.shiftId || op.entityId));
       return;
     }
   }
@@ -1014,6 +1111,44 @@ export function describeQueuedSyncOp(op: QueuedSyncOp): QueuedOpDescription {
         title: `Eliminar turno histórico ${op.entityId.slice(-8)}`,
         detail: "Eliminación de arqueo guardado",
       };
+    case "commit_arca_invoice": {
+      const inv = (p.invoice as ArcaInvoiceRecord | undefined) ?? undefined;
+      return {
+        category: "Facturación ARCA",
+        title: inv
+          ? `Factura ${inv.cbteLetra} ${inv.cbteFormatted}`
+          : `Comprobante ARCA ${op.entityId.slice(-6)}`,
+        detail: inv ? `CAE ${inv.cae} · ${fmtMoneyShort(inv.total)}` : "Registro fiscal",
+      };
+    }
+    case "commit_arca_credit_note": {
+      const nc = (p.creditNote as ArcaInvoiceRecord | undefined) ?? undefined;
+      return {
+        category: "Nota de Crédito ARCA",
+        title: nc
+          ? `NC ${nc.cbteLetra} ${nc.cbteFormatted}`
+          : `NC ARCA ${op.entityId.slice(-6)}`,
+        detail: nc ? `CAE ${nc.cae} · ${fmtMoneyShort(nc.total)}` : "Anulación fiscal",
+      };
+    }
+    case "save_arca_cash_shift": {
+      const shift = (p.shift as CashShift | undefined) ?? undefined;
+      const statusLabel =
+        shift?.status === "closed" ? "Cierre Fiscal ARCA" : "Caja Fiscal ARCA";
+      return {
+        category: "Caja Fiscal ARCA",
+        title: `${shift?.shiftName || "Caja Fiscal"} · ${statusLabel}`,
+        detail: shift
+          ? `Responsable: ${shift.operatorName}`
+          : "Sincronización de caja fiscal",
+      };
+    }
+    case "delete_arca_cash_shift":
+      return {
+        category: "Caja Fiscal ARCA",
+        title: `Eliminar arqueo fiscal ${op.entityId.slice(-8)}`,
+        detail: "Eliminación de arqueo fiscal",
+      };
     case "save_wine": {
       const wine = (p.wine as WineItem | undefined) ?? undefined;
       return {
@@ -1154,6 +1289,14 @@ export function describeQueuedSyncOp(op: QueuedSyncOp): QueuedOpDescription {
         title: `Eliminar promoción ${op.entityId.slice(-6)}`,
         detail: "Baja de promoción",
       };
+    case "bulk_update_stocks": {
+      const updates = Array.isArray(p.updates) ? p.updates : [];
+      return {
+        category: "Stocks",
+        title: `Ajuste de stock (${updates.length} artículo/s)`,
+        detail: "Actualización en lote desde Control de Stock",
+      };
+    }
   }
 }
 
@@ -1260,7 +1403,7 @@ export async function clearQueuedOps(
   return toDelete.length;
 }
 
-const SYNC_RULE_EPOCH_LS_PREFIX = "cavascan_sync_epoch_v4:";
+const SYNC_RULE_EPOCH_LS_PREFIX = "cavascan_sync_epoch_v8:";
 
 export async function runSyncRuleEpochMigrationIfNeeded(
   tenantUid: string,
@@ -1273,13 +1416,25 @@ export async function runSyncRuleEpochMigrationIfNeeded(
     if (localStorage.getItem(epochKey) === "done") {
       return null;
     }
+    try {
+      await (auth as { authStateReady?: () => Promise<void> }).authStateReady?.();
+    } catch {
+      // Ignore
+    }
+    if (!auth.currentUser) {
+      return null;
+    }
     const ops = await loadSyncQueueOps(tenantUid);
     if (ops.length === 0) {
       localStorage.setItem(epochKey, "done");
       return null;
     }
     const res = await flushPendingSyncQueue(tenantUid, getLatestWines, { force: true });
-    localStorage.setItem(epochKey, "done");
+    const remainingAfter = await loadSyncQueueOps(tenantUid);
+    const stillHasPermissionErr = remainingAfter.some((o) => o.errorKind === "permission");
+    if (!stillHasPermissionErr) {
+      localStorage.setItem(epochKey, "done");
+    }
     return res;
   } catch {
     return null;

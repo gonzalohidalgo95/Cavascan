@@ -7,6 +7,7 @@ export interface VerifiedFirebaseUser {
   uid: string;
   email: string;
   emailVerified: boolean;
+  isSuperAdmin: boolean;
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -103,6 +104,7 @@ export async function verifyFirebaseIdToken(
     auth_time?: number;
     email?: string;
     email_verified?: boolean;
+    role?: string;
   }>(payloadSeg);
 
   const nowSec = Math.floor(Date.now() / 1000);
@@ -124,7 +126,7 @@ export async function verifyFirebaseIdToken(
     throw new Error("Marca de autenticación inválida.");
   }
   if (payload.email_verified !== true) {
-    const err = new Error("Se requiere correo de Google verificado para usar esta función.");
+    const err = new Error("Se requiere correo verificado para usar esta función.");
     (err as Error & { statusCode?: number }).statusCode = 403;
     throw err;
   }
@@ -133,6 +135,7 @@ export async function verifyFirebaseIdToken(
     uid: payload.sub,
     email: typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "",
     emailVerified: true,
+    isSuperAdmin: payload.role === "superadmin",
   };
 }
 

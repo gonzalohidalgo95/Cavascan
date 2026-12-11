@@ -28,7 +28,7 @@ export function readFileAsDataUrl(file: File): Promise<string> {
 
 export function optimizeInvoiceImageDataUrl(
   dataUrl: string,
-  maxDim = 1800
+  maxDim = 1480
 ): Promise<string> {
   return new Promise((resolve) => {
     const img = new Image();
@@ -47,7 +47,7 @@ export function optimizeInvoiceImageDataUrl(
       ctx.fillStyle = "#FFFFFF";
       ctx.fillRect(0, 0, w, h);
       ctx.drawImage(img, 0, 0, w, h);
-      resolve(canvas.toDataURL("image/jpeg", 0.88));
+      resolve(canvas.toDataURL("image/jpeg", 0.8));
     };
     img.onerror = () => resolve(dataUrl);
     img.src = dataUrl;
@@ -97,7 +97,7 @@ export async function prepareInvoicePdfPages(
 
         const baseViewport = page.getViewport({ scale: 1 });
         const maxBase = Math.max(baseViewport.width, baseViewport.height, 1);
-        const scale = Math.min(2.6, Math.max(1.4, 1850 / maxBase));
+        const scale = Math.min(2.2, Math.max(1.25, 1480 / maxBase));
         const viewport = page.getViewport({ scale });
 
         const canvas = document.createElement("canvas");
@@ -116,7 +116,7 @@ export async function prepareInvoicePdfPages(
           viewport,
           background: "#FFFFFF",
         }).promise;
-        const dataUrl = canvas.toDataURL("image/jpeg", 0.88);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
         pages.push({
           id: `pdf_p_${pageNum}_${Date.now()}`,
           label: `${file.name} · Pág. ${pageNum}/${pdfDoc.numPages}`,

@@ -43,14 +43,15 @@ import {
 } from "../lib/pwaUpdate";
 import { formatFirestoreUserError } from "../lib/firebase";
 import { formatARS } from "../lib/storage";
+import { formatCuitDisplay, type ArcaConfig } from "../types/arca";
 import StoragePersistencePanel from "./StoragePersistencePanel";
 
 interface AdminSettingsModalProps {
   publishedCatalog: PublicCatalogSummary | null;
+  arcaConfig?: ArcaConfig | null;
   globalCatalogEnabled?: boolean;
   globalCatalogLockedBySuperAdmin?: boolean;
-  localProductCount?: number;
-  pendingSyncCount?: number;
+  compartirEnGlobal?: boolean;
   onSaveSettings: (input: {
     storeName: string;
     ntfyTopic: string;
@@ -67,19 +68,28 @@ interface AdminSettingsModalProps {
     freeShippingEnabled?: boolean;
     freeShippingThreshold?: number;
     globalCatalogEnabled?: boolean;
+    compartirEnGlobal?: boolean;
   }) => Promise<PublicCatalogSummary>;
+  localProductCount?: number;
+  pendingSyncCount?: number;
   onOpenPublishCatalog: () => void;
+  onOpenArcaSettings?: () => void;
+  onOpenMigrationModal?: () => void;
   onClose: () => void;
 }
 
 export default function AdminSettingsModal({
   publishedCatalog,
+  arcaConfig = null,
   globalCatalogEnabled = true,
   globalCatalogLockedBySuperAdmin = false,
+  compartirEnGlobal = true,
   localProductCount,
   pendingSyncCount,
   onSaveSettings,
   onOpenPublishCatalog,
+  onOpenArcaSettings,
+  onOpenMigrationModal,
   onClose,
 }: AdminSettingsModalProps) {
   const logoFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -129,10 +139,17 @@ export default function AdminSettingsModal({
   const [globalCatalogEnabledState, setGlobalCatalogEnabledState] = useState(
     globalCatalogEnabled
   );
+  const [compartirEnGlobalState, setCompartirEnGlobalState] = useState(
+    compartirEnGlobal
+  );
 
   useEffect(() => {
     setGlobalCatalogEnabledState(globalCatalogEnabled);
   }, [globalCatalogEnabled]);
+
+  useEffect(() => {
+    setCompartirEnGlobalState(compartirEnGlobal);
+  }, [compartirEnGlobal]);
 
   const [processingLogo, setProcessingLogo] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -256,6 +273,7 @@ export default function AdminSettingsModal({
     );
     setNtfyTopic(publishedCatalog?.ntfyTopic || DEFAULT_NTFY_TOPIC);
     setGlobalCatalogEnabledState(globalCatalogEnabled);
+    setCompartirEnGlobalState(compartirEnGlobal);
     setError(null);
     setSavedNotice(null);
     setTestNotice(null);
@@ -419,6 +437,7 @@ export default function AdminSettingsModal({
         freeShippingEnabled,
         freeShippingThreshold: Math.round(parsedFreeThreshold * 100) / 100,
         globalCatalogEnabled: globalCatalogEnabledState,
+        compartirEnGlobal: compartirEnGlobalState,
       });
       setInstagramUrl(normalizedInstagramUrl);
       setNtfyTopic(cleanTopicPreview);
@@ -505,6 +524,50 @@ export default function AdminSettingsModal({
                 <p className="text-[11px] text-[#6E655F]">
                   Se muestra en el encabezado del catálogo, en la vista previa al compartir y en los pedidos.
                 </p>
+              </div>
+
+              {/* Sección AFIP / ARCA */}
+              <div className="pt-3 border-t border-[#E6DFD5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold text-emerald-800 flex items-center gap-1.5">
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span>Facturación AFIP / ARCA</span>
+                    </span>
+                    {arcaConfig?.cuit &&
+                    ((arcaConfig.hasCertificate && arcaConfig.hasPrivateKey) ||
+                      arcaConfig.hasApiToken) ? (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-semibold">
+                        Listo para facturar
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                        Pendiente de configurar
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-[#6E655F] truncate">
+                    {arcaConfig?.cuit
+                      ? `CUIT ${formatCuitDisplay(arcaConfig.cuit)} · PV ${String(
+                          arcaConfig.pointOfSale || 1
+                        ).padStart(4, "0")} · ${
+                          arcaConfig.environment === "produccion"
+                            ? "Producción"
+                            : "Homologación"
+                        }`
+                      : "Cargá CUIT, punto de venta y certificado digital o token AFIP."}
+                  </p>
+                </div>
+                {onOpenArcaSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenArcaSettings}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors shadow-sm shrink-0"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>Configurar AFIP</span>
+                  </button>
+                )}
               </div>
 
               {/* Logo de la empresa */}
@@ -949,6 +1012,64 @@ export default function AdminSettingsModal({
               <p className="text-xs text-[#6E655F] leading-relaxed">
                 Controla si el sub-anexo <strong className="text-[#171412]">Base Global</strong> aparece en la sección Artículos para buscar e importar productos o bodegas completas directo a tu inventario.
               </p>
+
+              <div className="rounded-xl border border-[#E6DFD5] bg-white p-3.5 flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-[#171412]">
+                      Proponer artículos nuevos a la Base Global (compartirEnGlobal)
+                    </p>
+                    <p className="text-[11px] text-[#6E655F] mt-0.5">
+                      Al crear un producto que no está en la Base Global, se envía como propuesta moderada.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={compartirEnGlobalState}
+                    onClick={() => {
+                      setCompartirEnGlobalState((prev) => !prev);
+                      clearFeedback();
+                    }}
+                    className={`min-h-[30px] px-3 rounded-lg text-xs font-semibold border transition-colors shrink-0 ${
+                      compartirEnGlobalState
+                        ? "bg-[#1E6B43] border-[#1E6B43] text-white"
+                        : "bg-[#FAF8F5] border-[#E6DFD5] text-[#6E655F]"
+                    }`}
+                  >
+                    {compartirEnGlobalState ? "Activo" : "Apagado"}
+                  </button>
+                </div>
+
+                <div className="rounded-lg bg-[#FAF8F5] border border-[#E6DFD5] px-3 py-2 text-[11px] text-[#57504B] leading-relaxed">
+                  <p>
+                    <strong className="text-[#171412]">Qué se comparte:</strong> únicamente datos descriptivos (nombre, marca, categoría, varietal, volumen, región, EAN unidad/caja, unidades por caja e imagen).
+                  </p>
+                  <p className="mt-1">
+                    <strong className="text-[#7A1C2E]">Nunca se comparte (100% privado):</strong> precios, costos, márgenes, stock, proveedores, SKU propio, cosecha ni notas internas.
+                  </p>
+                </div>
+              </div>
+
+              {onOpenMigrationModal && (
+                <div className="rounded-xl border border-[#E6DFD5] bg-white p-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-[#171412]">
+                      Migración segura al esquema multi-comercio (Simulación Dry-Run)
+                    </p>
+                    <p className="text-[11px] text-[#6E655F]">
+                      Exportá respaldo JSON completo y simulá cuántos registros pasarán a tu espacio aislado sin borrar datos originales.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenMigrationModal}
+                    className="min-h-[34px] px-3 rounded-lg border border-[#7A1C2E]/30 bg-[#FAF8F5] hover:bg-[#F2EEE8] text-xs font-semibold text-[#7A1C2E]"
+                  >
+                    Abrir asistente
+                  </button>
+                </div>
+              )}
 
               {globalCatalogLockedBySuperAdmin && (
                 <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2 text-xs font-medium text-[#92400E] flex items-center gap-2">

@@ -1,0 +1,68 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Denegar por defecto
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isNonAnonVerified() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isSuperAdmin() {
+      return isNonAnonVerified()
+        && request.auth.token.get('role', '') == 'superadmin';
+    }
+
+    function isValidImageUpload() {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType.matches('^image/(jpeg|png|webp)$');
+    }
+
+    // Imágenes oficiales de Base Global: lectura usuarios verificados, escritura solo Superadmin
+    match /catalogo/{allPaths=**} {
+      allow read: if request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+      allow create, update: if isSuperAdmin() && isValidImageUpload();
+      allow delete: if isSuperAdmin();
+    }
+
+    // Imágenes propuestas por comercios antes de moderación: aisladas por uid
+    match /propuestas/{uid}/{allPaths=**} {
+      allow read: if request.auth != null
+        && (request.auth.uid == uid || isSuperAdmin());
+      allow create, update: if isNonAnonVerified()
+        && request.auth.uid == uid
+        && isValidImageUpload();
+      allow delete: if isSuperAdmin()
+        || (isNonAnonVerified() && request.auth.uid == uid);
+    }
+
+    // Imágenes privadas de cada comercio: solo dueño o miembro con claim de comercioId (sin lectura de superadmin)
+    // Nota: si se usa base Firestore nombrada, los miembros adicionales requieren custom claim `comercioId`.
+    match /comercios/{cid}/{allPaths=**} {
+      allow read: if isNonAnonVerified()
+        && (
+          request.auth.uid == cid
+          || request.auth.token.get('comercioId', '') == cid
+        );
+      allow create, update: if isNonAnonVerified()
+        && (
+          request.auth.uid == cid
+          || request.auth.token.get('comercioId', '') == cid
+        )
+        && isValidImageUpload();
+      allow delete: if isNonAnonVerified()
+        && (
+          request.auth.uid == cid
+          || request.auth.token.get('comercioId', '') == cid
+        );
+    }
+  }
+}

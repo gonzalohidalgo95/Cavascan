@@ -1,4 +1,5 @@
-import { auth } from "./firebase";
+import { auth, getAppCheckTokenSafe } from "./firebase";
+import { getClientTimezone, getOrCreateDeviceUuid } from "./deviceIdentity";
 
 export async function getAuthTokenOrWait(forceRefresh = false): Promise<string | null> {
   try {
@@ -25,12 +26,24 @@ export async function authFetch(
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
+  const appCheckToken = await getAppCheckTokenSafe();
+  if (appCheckToken) {
+    headers.set("X-Firebase-AppCheck", appCheckToken);
+  }
+  const deviceUuid = getOrCreateDeviceUuid();
+  if (deviceUuid) {
+    headers.set("X-Device-UUID", deviceUuid);
+  }
+  const tz = getClientTimezone();
+  if (tz) {
+    headers.set("X-Client-TZ", tz);
+  }
+
   let res = await fetch(input, {
     ...init,
     headers,
   });
 
-  // If unauthorized, attempt one token refresh and retry
   if (res.status === 401 && auth.currentUser) {
     token = await getAuthTokenOrWait(true);
     if (token) {
@@ -44,4 +57,3 @@ export async function authFetch(
 
   return res;
 }
-

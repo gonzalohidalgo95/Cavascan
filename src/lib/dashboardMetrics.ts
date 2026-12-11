@@ -895,9 +895,10 @@ export function computeStockHealth(
   let totalUnits = 0;
 
   for (const w of wines) {
-    const qty = Math.max(0, Number(w.cantidad) || 0);
+    const rawQty = Math.round(Number(w.cantidad) || 0);
+    const qty = Math.max(0, rawQty);
     totalUnits += qty;
-    if (w.outOfStock || qty === 0) {
+    if (w.outOfStock || rawQty <= 0) {
       outOfStockCount += 1;
     } else if (qty <= lowStockThreshold) {
       lowStockCount += 1;

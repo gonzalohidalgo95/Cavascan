@@ -29,6 +29,7 @@ import {
   ScanBarcode,
   Search,
   Share2,
+  ShieldCheck,
   Sliders,
   Smartphone,
   Split,
@@ -118,6 +119,7 @@ import BarcodeCameraModal from "./BarcodeCameraModal";
 import PosHardwareModal, { type PosHardwareTab } from "./PosHardwareModal";
 import ThermalReceiptPreview from "./ThermalReceiptPreview";
 import CashShiftModal from "./CashShiftModal";
+import ArcaPosCheckoutModal, { type ArcaCheckoutCartItem } from "./ArcaPosCheckoutModal";
 import type {
   CashDenominationBreakdown,
   CashMovementType,
@@ -127,6 +129,17 @@ import {
   calculateShiftLiveMetrics,
   loadActiveShift,
 } from "../lib/cashShiftStore";
+import { calculateArcaShiftLiveMetrics } from "../lib/arcaCashShiftStore";
+import type {
+  ArcaConfig,
+  ArcaInvoiceRecord,
+  LedgerViewMode,
+} from "../types/arca";
+import type { ArcaPendingContingencyVoucher } from "../lib/arcaContingencyStore";
+import {
+  printArcaEscPosReceiptToSerial,
+  printArcaReceiptToNetworkEndpoint,
+} from "../lib/arcaReceipt";
 import {
   buildWineItemFromGlobalProduct,
   findGlobalProductByBarcode,
@@ -311,6 +324,41 @@ interface PosViewProps {
   onQuickCreateFromGlobalCatalog?: (
     wine: WineItem
   ) => Promise<WineItem | null> | WineItem | null;
+  ledgerMode?: LedgerViewMode;
+  isMobileViewport?: boolean;
+  arcaInvoices?: ArcaInvoiceRecord[];
+  arcaConfig?: ArcaConfig | null;
+  arcaContingencyCount?: number;
+  canUseArca?: boolean;
+  canIssueArca?: boolean;
+  onArcaInvoiceAuthorized?: (
+    invoice: ArcaInvoiceRecord,
+    stockUpdates: PosStockDecrementUpdate[]
+  ) => Promise<void>;
+  onQueueArcaContingency?: (
+    voucher: ArcaPendingContingencyVoucher
+  ) => Promise<ArcaPendingContingencyVoucher>;
+  onGoToArcaConfig?: () => void;
+  activeArcaCashShift?: CashShift | null;
+  arcaCashShiftsHistory?: CashShift[];
+  onOpenArcaCashShift?: (params: {
+    shiftName: string;
+    operatorName: string;
+    openingCash: number;
+    openingNotes?: string;
+  }) => Promise<CashShift> | CashShift;
+  onRecordArcaCashMovement?: (params: {
+    type: CashMovementType;
+    amount: number;
+    reason: string;
+    operatorName: string;
+  }) => Promise<CashShift | null> | CashShift | null;
+  onCloseArcaCashShift?: (params: {
+    countedCash: number;
+    closingNotes?: string;
+    denominationBreakdown?: CashDenominationBreakdown;
+  }) => Promise<CashShift | null> | CashShift | null;
+  onDeleteArcaCashShift?: (shiftId: string) => Promise<void> | void;
 }
 
 export default function PosView({
@@ -344,16 +392,48 @@ export default function PosView({
   onDeleteCashShift,
   disableGlobalCatalog = false,
   onQuickCreateFromGlobalCatalog,
+  ledgerMode = "fiscal",
+  isMobileViewport = false,
+  arcaInvoices = [],
+  arcaConfig = null,
+  arcaContingencyCount = 0,
+  canUseArca = true,
+  canIssueArca = true,
+  onArcaInvoiceAuthorized,
+  onQueueArcaContingency,
+  onGoToArcaConfig,
+  activeArcaCashShift = null,
+  arcaCashShiftsHistory = [],
+  onOpenArcaCashShift,
+  onRecordArcaCashMovement,
+  onCloseArcaCashShift,
+  onDeleteArcaCashShift,
 }: PosViewProps) {
-  // Cash Shift (Arqueo y control de caja - 100% Opcional)
+  // Cash Shift (Arqueo y control de caja - 100% Opcional, aislado Fiscal vs No Fiscal)
   const [showCashShiftModal, setShowCashShiftModal] = useState(false);
+  const [cashShiftScopeChoice, setCashShiftScopeChoice] = useState<"fiscal" | "non_fiscal">(
+    ledgerMode === "fiscal" ? "fiscal" : "non_fiscal"
+  );
+  const [showArcaCheckoutModal, setShowArcaCheckoutModal] = useState(false);
+  const effectiveCashShiftScope: "fiscal" | "non_fiscal" =
+    ledgerMode === "fiscal"
+      ? "fiscal"
+      : ledgerMode === "non_fiscal"
+        ? "non_fiscal"
+        : cashShiftScopeChoice;
+
   const [localActiveCashShift, setLocalActiveCashShift] = useState<CashShift | null>(() =>
     loadActiveShift(tenantUid)
   );
   const isControlledShift = controlledActiveCashShift !== undefined;
-  const activeCashShift = isControlledShift
+  const activeNonFiscalCashShift = isControlledShift
     ? controlledActiveCashShift
     : localActiveCashShift;
+
+  const activeCashShift =
+    effectiveCashShiftScope === "fiscal"
+      ? activeArcaCashShift
+      : activeNonFiscalCashShift;
 
   // Sync localActiveCashShift fallback if tenant changes
   useEffect(() => {
@@ -364,9 +444,12 @@ export default function PosView({
 
   const activeCashShiftLiveExpected = useMemo(() => {
     if (!activeCashShift) return 0;
+    if (effectiveCashShiftScope === "fiscal") {
+      return calculateArcaShiftLiveMetrics(activeCashShift, arcaInvoices).expectedCash;
+    }
     const metrics = calculateShiftLiveMetrics(activeCashShift, sales);
     return metrics.expectedCash;
-  }, [activeCashShift, sales]);
+  }, [activeCashShift, arcaInvoices, effectiveCashShiftScope, sales]);
 
   // Catalog filters, price tier & best-selling sort
   const [search, setSearch] = useState("");
@@ -1036,35 +1119,23 @@ export default function PosView({
       const baseKey = variant ? `${wine.id}__${variant.id}` : wine.id;
       const key = isBonusMode ? `${baseKey}__bonus` : baseKey;
       const addQty = Math.max(1, Math.round(initialQty || 1));
-      const isOut = Boolean(wine.outOfStock) || Boolean(variant?.outOfStock) || wine.cantidad <= 0;
-
-      if (isOut) {
-        playPosBeep("err");
-        showTimedNotice(
-          "err",
-          `«${wine.nombre}${variant ? ` (${variant.label})` : ""}» figura Sin stock y su venta está bloqueada.`
-        );
-        return false;
-      }
-
-      const availableStock = Math.max(0, Math.round(wine.cantidad));
       const currentConsumption = computeCartComponentConsumption(
         cartRef.current.filter((c) => !c.skipStockDecrement && !c.wineId.startsWith("custom_"))
       );
       const currentParentQty = currentConsumption.get(wine.id) ?? 0;
-      if (currentParentQty + addQty > availableStock) {
-        const remaining = Math.max(0, availableStock - currentParentQty);
-        playPosBeep("err");
+      const projectedQty = Math.round(wine.cantidad) - (currentParentQty + addQty);
+      const isOutOrNegative =
+        Boolean(wine.outOfStock) ||
+        Boolean(variant?.outOfStock) ||
+        wine.cantidad <= 0 ||
+        projectedQty < 0;
+
+      if (isOutOrNegative) {
         showTimedNotice(
           "warn",
-          remaining === 0
-            ? `Stock máximo alcanzado para «${wine.nombre}» (${availableStock} disp.).`
-            : `Stock insuficiente para agregar ${addQty} u. de «${wine.nombre}» (quedan ${remaining} disp.).`
+          `Aviso: «${wine.nombre}${variant ? ` (${variant.label})` : ""}» figura sin stock (quedará en ${projectedQty} u.). Venta permitida en Caja POS.`
         );
-        return false;
-      }
-
-      if (isBonusMode) {
+      } else if (isBonusMode) {
         showTimedNotice(
           "ok",
           `Agregado [Bonificado] (x${addQty}): ${wine.nombre}${variant ? ` (${variant.label})` : ""}`
@@ -1135,16 +1206,7 @@ export default function PosView({
         stockMap,
         currentConsumption
       );
-      if (maxAddable <= 0) {
-        playPosBeep("err");
-        showTimedNotice(
-          "err",
-          limitingName
-            ? `Combo «${promo.name}» bloqueado: sin stock suficiente de «${limitingName}».`
-            : `Combo «${promo.name}» sin stock disponible.`
-        );
-        return false;
-      }
+      const comboLowOrOut = maxAddable <= 0;
 
       const key = isBonusMode ? `combo::${promo.id}__bonus` : `combo::${promo.id}`;
       const comps: OrderComboComponent[] = promo.comboComponents.map((c) => ({
@@ -1191,10 +1253,12 @@ export default function PosView({
       cartRef.current = nextCart;
       setCart(nextCart);
       showTimedNotice(
-        "ok",
-        isBonusMode
-          ? `Combo [Bonificado]: ${promo.name}`
-          : `Combo agregado: ${promo.name} (${formatARS(promo.comboPrice)})`
+        comboLowOrOut ? "warn" : "ok",
+        comboLowOrOut
+          ? `Aviso: Combo «${promo.name}» incluye producto sin stock (${limitingName || "inventario"}). Venta permitida en Caja POS.`
+          : isBonusMode
+            ? `Combo [Bonificado]: ${promo.name}`
+            : `Combo agregado: ${promo.name} (${formatARS(promo.comboPrice)})`
       );
       return true;
     },
@@ -1894,29 +1958,20 @@ export default function PosView({
           showTimedNotice(
             "warn",
             limitingName
-              ? `Stock máximo alcanzado en componente «${limitingName}» para este combo.`
-              : "Stock máximo alcanzado para este combo."
+              ? `Aviso: «${limitingName}» figura sin stock para este combo (se registrará saldo negativo).`
+              : "Aviso: Combo con componente sin stock (se registrará saldo negativo)."
           );
-          return;
         }
       } else {
         const wine = winesById.get(target.wineId);
         if (wine) {
-          if (Boolean(wine.outOfStock) || wine.cantidad <= 0) {
-            showTimedNotice(
-              "err",
-              `«${wine.nombre}» pasó a Sin stock y no admite más unidades.`
-            );
-            return;
-          }
-          const available = Math.max(0, Math.round(wine.cantidad));
           const totalInCart = currentConsumption.get(target.wineId) ?? 0;
-          if (totalInCart + delta > available) {
+          const projected = Math.round(wine.cantidad) - (totalInCart + delta);
+          if (Boolean(wine.outOfStock) || wine.cantidad <= 0 || projected < 0) {
             showTimedNotice(
               "warn",
-              `Stock máximo alcanzado para «${wine.nombre}» (${available} disp.).`
+              `Aviso: «${wine.nombre}» figura sin stock (quedará en ${projected} u.).`
             );
-            return;
           }
         }
       }
@@ -1942,14 +1997,12 @@ export default function PosView({
         currentConsumption
       );
       if (maxAddable < delta) {
-        playPosBeep("err");
         showTimedNotice(
           "warn",
           limitingName
-            ? `Stock máximo alcanzado en «${limitingName}» para sumar otro combo.`
-            : "Stock máximo alcanzado para sumar otro combo."
+            ? `Aviso: «${limitingName}» figura sin stock (quedará negativo en inventario).`
+            : "Aviso: Combo con componente sin stock (quedará negativo en inventario)."
         );
-        return;
       }
       let nextCart = [...cartRef.current];
       for (const comp of comps) {
@@ -2236,33 +2289,13 @@ export default function PosView({
   const handleFinalizeSale = async (shouldPrintAfter: boolean) => {
     if (!canSubmitSale) return;
 
-    // Validate live stock for non-pre-deducted inventory lines (including combo components) before committing sale
+    // Compute live stock consumption for non-pre-deducted inventory lines (Caja POS permits selling at 0 or negative stock)
     const winesMap = new Map(wines.map((w) => [w.id, w]));
     const soldQtyByWine = computeCartComponentConsumption(
       evalResult.lines.filter(
         (l) => !l.skipStockDecrement && !l.wineId.startsWith("custom_")
       )
     );
-
-    const stockProblems: string[] = [];
-    for (const [wineId, soldQty] of soldQtyByWine.entries()) {
-      const targetWine = winesMap.get(wineId);
-      if (!targetWine) continue;
-      const avail = Math.max(0, Math.round(targetWine.cantidad));
-      if (Boolean(targetWine.outOfStock) || avail <= 0) {
-        stockProblems.push(`${targetWine.nombre} (Sin stock)`);
-      } else if (soldQty > avail) {
-        stockProblems.push(`${targetWine.nombre} (disp: ${avail}, ticket: ${soldQty})`);
-      }
-    }
-    if (stockProblems.length > 0) {
-      playPosBeep("err");
-      showTimedNotice(
-        "err",
-        `Venta bloqueada por stock insuficiente: ${stockProblems.join(" · ")}`
-      );
-      return;
-    }
 
     setProcessingSale(true);
 
@@ -2320,11 +2353,11 @@ export default function PosView({
     for (const [wineId, soldQty] of soldQtyByWine.entries()) {
       const targetWine = winesMap.get(wineId);
       if (!targetWine) continue;
-      const nextCantidad = Math.max(0, Math.round(targetWine.cantidad - soldQty));
+      const nextCantidad = Math.max(-100_000, Math.round(targetWine.cantidad - soldQty));
       stockUpdates.push({
         wineId,
         nextCantidad,
-        nextOutOfStock: nextCantidad === 0 ? true : Boolean(targetWine.outOfStock),
+        nextOutOfStock: nextCantidad <= 0 ? true : Boolean(targetWine.outOfStock),
         delta: -soldQty,
       });
     }
@@ -2458,7 +2491,7 @@ export default function PosView({
     return Array.from(candidates).sort((a, b) => a - b).slice(0, 4);
   }, [total]);
 
-  // Today's confirmed sales total (quick shortcut to Ventas view)
+  // Today's confirmed sales total respecting active ledgerMode (Fiscal / No Fiscal / Combinado)
   const todaySalesTotal = useMemo(() => {
     const now = new Date();
     const startOfToday = new Date(
@@ -2467,16 +2500,122 @@ export default function PosView({
       now.getDate()
     ).getTime();
     let sum = 0;
-    for (const s of sales) {
-      if (
-        s.status !== "voided" &&
-        new Date(s.createdAt).getTime() >= startOfToday
-      ) {
-        sum += s.total;
+    if (ledgerMode === "non_fiscal" || ledgerMode === "combined") {
+      for (const s of sales) {
+        if (
+          s.status !== "voided" &&
+          new Date(s.createdAt).getTime() >= startOfToday
+        ) {
+          sum += s.total;
+        }
+      }
+    }
+    if (ledgerMode === "fiscal" || ledgerMode === "combined") {
+      for (const inv of arcaInvoices) {
+        if (
+          inv.status === "authorized" &&
+          new Date(inv.createdAt).getTime() >= startOfToday
+        ) {
+          sum += inv.isCreditNote ? -inv.total : inv.total;
+        }
       }
     }
     return sum;
-  }, [sales]);
+  }, [arcaInvoices, ledgerMode, sales]);
+
+  const handlePrintArcaThermal = useCallback(
+    async (invoice: ArcaInvoiceRecord) => {
+      const tpl = ticketTemplate;
+      if (
+        printerPrefs.connectionType === "network" &&
+        printerPrefs.networkEndpoint.trim()
+      ) {
+        try {
+          await printArcaReceiptToNetworkEndpoint(
+            printerPrefs.networkEndpoint,
+            invoice,
+            arcaConfig,
+            tpl,
+            printerPrefs.networkTimeoutMs
+          );
+          showTimedNotice(
+            "ok",
+            `Comprobante AFIP ${invoice.cbteLetra} ${invoice.cbteFormatted} enviado por Red/IP.`
+          );
+          return;
+        } catch (err) {
+          showTimedNotice(
+            "warn",
+            `No se pudo imprimir en red (${err instanceof Error ? err.message : "error"}). Probá descarga PDF/PNG.`
+          );
+          return;
+        }
+      }
+      let activePort = serialPrinterPort;
+      if (!activePort && isWebSerialSupported()) {
+        activePort = await reconnectSerialPrinter(true);
+      }
+      if (activePort) {
+        try {
+          await printArcaEscPosReceiptToSerial(activePort, invoice, arcaConfig, tpl);
+          showTimedNotice(
+            "ok",
+            `Comprobante AFIP ${invoice.cbteLetra} ${invoice.cbteFormatted} enviado a impresora ESC/POS.`
+          );
+          return;
+        } catch (err) {
+          showTimedNotice(
+            "warn",
+            `Error al imprimir por USB/Serie (${err instanceof Error ? err.message : "error"}).`
+          );
+          return;
+        }
+      }
+      showTimedNotice(
+        "warn",
+        "No hay impresora térmica USB/Red conectada. Podés descargar el ticket térmico PDF 80mm o factura A4."
+      );
+    },
+    [
+      arcaConfig,
+      printerPrefs,
+      reconnectSerialPrinter,
+      serialPrinterPort,
+      showTimedNotice,
+      ticketTemplate,
+    ]
+  );
+
+  const handleArcaModalResetCart = useCallback(() => {
+    if (activeWebOrder) {
+      const billed = activeWebOrder;
+      setActiveWebOrder(null);
+      void onWebOrderBilled?.(
+        billed.id,
+        "arca_billed",
+        billed.stockAlreadyDeducted || true
+      ).catch(() => undefined);
+    }
+    if (activeQuote) {
+      const billedQuote = activeQuote;
+      setActiveQuote(null);
+      void onQuoteBilled?.(billedQuote.id, "arca_billed", 0).catch(() => undefined);
+    }
+    setCart([]);
+    setIsBonusMode(false);
+    setCustomerId("");
+    setCustomerName("");
+    setSaleNotes("");
+    setAdjMode("none");
+    setAdjValue("");
+    setAdjLabel("");
+    setCashTenderedStr("");
+    setPaymentRef("");
+    setSplits([
+      { method: "Efectivo", amount: 0, reference: "" },
+      { method: "Transferencia", amount: 0, reference: "" },
+    ]);
+  }, [activeQuote, activeWebOrder, onQuoteBilled, onWebOrderBilled]);
 
   const handleAddCustomItem = (e: React.FormEvent) => {
     e.preventDefault();
@@ -2519,15 +2658,17 @@ export default function PosView({
     }
   };
 
-  // PC Keyboard shortcuts: F2 Focus Search, F4 Customer, F8 Hold/Resume, F12 Confirm Sale, Esc Close Modals
+  // PC Keyboard shortcuts: F2 Focus Search, F4 Customer, F8 Hold/Resume, F9 Factura AFIP, F12 Ticket No Fiscal, Esc Close Modals
   const pcShortcutsRef = useRef({
     hasOpenModal: false,
     canSubmitSale: false,
+    canOpenArca: false,
     autoPrintOnConfirm: true,
     hasCart: false,
     hasHeld: false,
     showCustomerEditor: false,
     finalizeSale: (_print: boolean) => {},
+    openArcaCheckout: () => {},
     holdOrder: () => {},
   });
 
@@ -2537,15 +2678,21 @@ export default function PosView({
       showCameraScanner ||
       postSaleReceipt !== null ||
       showCustomItemModal ||
+      showArcaCheckoutModal ||
+      showCashShiftModal ||
       globalBarcodePrompt !== null ||
       variantPickerWine !== null,
     canSubmitSale,
+    canOpenArca: cart.length > 0 && !processingSale && canUseArca && canIssueArca,
     autoPrintOnConfirm,
     hasCart: cart.length > 0,
     hasHeld: heldOrders.length > 0,
     showCustomerEditor,
     finalizeSale: (shouldPrint: boolean) => {
       void handleFinalizeSale(shouldPrint);
+    },
+    openArcaCheckout: () => {
+      setShowArcaCheckoutModal(true);
     },
     holdOrder: handleHoldCurrentOrder,
   };
@@ -2558,6 +2705,8 @@ export default function PosView({
         if (globalBarcodePrompt !== null) setGlobalBarcodePrompt(null);
         else if (variantPickerWine !== null) setVariantPickerWine(null);
         else if (showCustomItemModal) setShowCustomItemModal(false);
+        else if (showArcaCheckoutModal) setShowArcaCheckoutModal(false);
+        else if (showCashShiftModal) setShowCashShiftModal(false);
         else if (hardwareModalTab !== null) setHardwareModalTab(null);
         else if (showCameraScanner) setShowCameraScanner(false);
         else if (postSaleReceipt !== null) setPostSaleReceipt(null);
@@ -2585,6 +2734,11 @@ export default function PosView({
         } else if (st.hasHeld) {
           setShowHeldDrawer((v) => !v);
         }
+      } else if (e.key === "F9") {
+        e.preventDefault();
+        if (st.canOpenArca) {
+          st.openArcaCheckout();
+        }
       } else if (e.key === "F12") {
         e.preventDefault();
         if (st.canSubmitSale) {
@@ -2599,7 +2753,9 @@ export default function PosView({
     globalBarcodePrompt,
     hardwareModalTab,
     postSaleReceipt,
+    showArcaCheckoutModal,
     showCameraScanner,
+    showCashShiftModal,
     showCustomItemModal,
     variantPickerWine,
   ]);
@@ -2771,24 +2927,30 @@ export default function PosView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="hidden xl:flex items-center gap-1.5 font-mono text-[11px] text-[#6E655F] mr-1">
-            <kbd className="px-1.5 py-0.5 bg-white border border-[#E6DFD5] rounded text-[#171412]">
-              F2
-            </kbd>
-            <span>Buscar</span>
-            <kbd className="ml-1.5 px-1.5 py-0.5 bg-white border border-[#E6DFD5] rounded text-[#171412]">
-              F4
-            </kbd>
-            <span>Cliente</span>
-            <kbd className="ml-1.5 px-1.5 py-0.5 bg-white border border-[#E6DFD5] rounded text-[#171412]">
-              F8
-            </kbd>
-            <span>Pausar</span>
-            <kbd className="ml-1.5 px-1.5 py-0.5 bg-white border border-[#E6DFD5] rounded text-[#171412] font-semibold">
-              F12
-            </kbd>
-            <span>Cobrar</span>
-          </div>
+          {!isMobileViewport && (
+            <div className="hidden xl:flex items-center gap-1.5 font-mono text-[11px] text-[#6E655F] mr-1">
+              <kbd className="px-1.5 py-0.5 bg-white border border-[#E6DFD5] rounded text-[#171412]">
+                F2
+              </kbd>
+              <span>Buscar</span>
+              <kbd className="ml-1.5 px-1.5 py-0.5 bg-white border border-[#E6DFD5] rounded text-[#171412]">
+                F4
+              </kbd>
+              <span>Cliente</span>
+              <kbd className="ml-1.5 px-1.5 py-0.5 bg-white border border-[#E6DFD5] rounded text-[#171412]">
+                F8
+              </kbd>
+              <span>Pausar</span>
+              <kbd className="ml-1.5 px-1.5 py-0.5 bg-emerald-50 border border-emerald-300 rounded text-emerald-800 font-semibold">
+                F9
+              </kbd>
+              <span>AFIP</span>
+              <kbd className="ml-1.5 px-1.5 py-0.5 bg-white border border-[#E6DFD5] rounded text-[#171412] font-semibold">
+                F12
+              </kbd>
+              <span>Ticket</span>
+            </div>
+          )}
 
           <div
             role="group"
@@ -2887,17 +3049,23 @@ export default function PosView({
             </span>
           </button>
 
-          {/* Control de Caja y Arqueo (100% Opcional) */}
+          {/* Control de Caja y Arqueo (Aislado por Libro Fiscal / No Fiscal) */}
           {activeCashShift ? (
             <button
               type="button"
               onClick={() => setShowCashShiftModal(true)}
-              title="Control de Caja y Arqueo del Turno Abierto"
+              title={
+                effectiveCashShiftScope === "fiscal"
+                  ? "Control de Caja Fiscal ARCA"
+                  : "Control de Caja y Arqueo del Turno Abierto"
+              }
               className="min-h-[38px] px-3 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold text-emerald-900 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
             >
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
               <Banknote className="w-3.5 h-3.5 text-emerald-700" />
-              <span>Turno Abierto:</span>
+              <span>
+                {effectiveCashShiftScope === "fiscal" ? "Caja Fiscal:" : "Turno Abierto:"}
+              </span>
               <span className="font-mono tabular-nums text-emerald-800">
                 {formatARS(activeCashShiftLiveExpected)}
               </span>
@@ -2910,7 +3078,9 @@ export default function PosView({
               className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#57534E] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
             >
               <Banknote className="w-3.5 h-3.5 text-[#8C7E72]" />
-              <span>Caja y Arqueo</span>
+              <span>
+                {effectiveCashShiftScope === "fiscal" ? "Caja Fiscal" : "Caja y Arqueo"}
+              </span>
               <span className="text-[10px] bg-[#EBE5DF] text-[#78716C] px-1.5 py-0.5 rounded font-medium">
                 Opcional
               </span>
@@ -3004,33 +3174,39 @@ export default function PosView({
         </div>
       </div>
 
-      {/* Transient Feedback Notice */}
+      {/* Non-intrusive floating feedback toast (never blocks POS clicks or shifts layout) */}
       {posNotice && (
         <div
-          className={`rounded-xl border px-4 py-2.5 text-xs font-medium flex items-center justify-between gap-3 ${
-            posNotice.type === "ok"
-              ? "bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]"
-              : posNotice.type === "warn"
-                ? "bg-[#FFFBEB] border-[#F59E0B]/45 text-[#92400E]"
-                : "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
-          }`}
+          role="status"
+          aria-live="polite"
+          className="fixed top-16 right-4 z-40 max-w-sm w-[calc(100vw-2rem)] pointer-events-none"
         >
-          <span className="flex items-center gap-2">
-            {posNotice.type === "ok" ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-            ) : (
-              <AlertCircle className="w-4 h-4 shrink-0" />
-            )}
-            <span>{posNotice.text}</span>
-          </span>
-          <button
-            type="button"
-            onClick={() => setPosNotice(null)}
-            aria-label="Cerrar aviso"
-            className="p-1 rounded hover:bg-black/5"
+          <div
+            className={`pointer-events-auto rounded-xl border px-3.5 py-2.5 text-xs font-medium flex items-start justify-between gap-2.5 shadow-md ${
+              posNotice.type === "ok"
+                ? "bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]"
+                : posNotice.type === "warn"
+                  ? "bg-[#FFFBEB] border-[#F59E0B]/55 text-[#92400E]"
+                  : "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
+            }`}
           >
-            <X className="w-3.5 h-3.5" />
-          </button>
+            <span className="flex items-start gap-2 leading-snug">
+              {posNotice.type === "ok" ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              )}
+              <span>{posNotice.text}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setPosNotice(null)}
+              aria-label="Cerrar aviso"
+              className="p-0.5 rounded hover:bg-black/5 shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -3449,24 +3625,15 @@ export default function PosView({
 
                               <button
                                 type="button"
-                                disabled={isComboOut || isComboCap}
                                 onClick={() => addComboToCart(combo)}
-                                className={`h-9 px-3 rounded-lg flex items-center justify-center gap-1 text-xs font-semibold transition-all shrink-0 whitespace-nowrap ${
+                                className={`h-9 px-3 rounded-lg flex items-center justify-center gap-1 text-xs font-semibold transition-all shrink-0 whitespace-nowrap active:scale-95 ${
                                   isComboOut || isComboCap
-                                    ? "bg-[#E6DFD5] text-[#6E655F] cursor-not-allowed"
-                                    : "bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white shadow-sm active:scale-95"
+                                    ? "bg-[#FFFBEB] border border-[#F59E0B]/60 text-[#92400E] hover:bg-[#FEF3C7]"
+                                    : "bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white shadow-sm"
                                 }`}
                               >
-                                {isComboOut ? (
-                                  <span>Sin stock</span>
-                                ) : isComboCap ? (
-                                  <span>Tope</span>
-                                ) : (
-                                  <>
-                                    <Plus className="w-3.5 h-3.5" />
-                                    <span>Combo</span>
-                                  </>
-                                )}
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>{isComboOut ? "Combo (Sin stock)" : "Combo"}</span>
                               </button>
                             </div>
                           </div>
@@ -3532,22 +3699,19 @@ export default function PosView({
                           key={wine.id}
                           className={`group rounded-2xl lg:rounded-xl border p-3 flex items-center lg:flex-col lg:items-stretch lg:justify-between gap-3 transition-all ${
                             isOut
-                              ? "border-[#F59E0B]/45 bg-[#FFFBEB]/60 opacity-85"
+                              ? "border-[#F59E0B]/55 bg-[#FFFBEB]/45 hover:border-[#7A1C2E]/60 hover:shadow-md"
                               : "border-[#E6DFD5] bg-white hover:border-[#7A1C2E]/60 hover:shadow-md"
                           }`}
                         >
                           {/* Top / Main clickable block */}
                           <button
                             type="button"
-                            disabled={isOut || isAtCardStockLimit}
                             onClick={() =>
                               hasVariants
                                 ? setVariantPickerWine(wine)
                                 : addItemToCart(wine)
                             }
-                            className={`flex-1 min-w-0 flex items-center lg:items-start gap-3 text-left ${
-                              isOut || isAtCardStockLimit ? "cursor-not-allowed" : ""
-                            }`}
+                            className="flex-1 min-w-0 flex items-center lg:items-start gap-3 text-left"
                           >
                             <div
                               className={`w-12 h-14 lg:w-14 lg:h-20 rounded-lg border border-[#E6DFD5] bg-[#f5f3f0] overflow-hidden shrink-0 flex items-center justify-center ${
@@ -3597,7 +3761,11 @@ export default function PosView({
                                         : "text-[#1E6B43]"
                                   }`}
                                 >
-                                  {isOut ? "Sin stock" : `${wine.cantidad} disp.`}
+                                  {wine.cantidad < 0
+                                    ? `Sin stock (${wine.cantidad})`
+                                    : isOut
+                                      ? "Sin stock"
+                                      : `${wine.cantidad} disp.`}
                                 </span>
                               </div>
                               {winePromos.length > 0 && (
@@ -3617,7 +3785,12 @@ export default function PosView({
                                   </span>
                                 )}
                                 <span className={isOut ? "text-[#92400E] font-semibold" : "text-[#6E655F]"}>
-                                  · {isOut ? "Sin stock" : `${wine.cantidad} bot.`}
+                                  ·{" "}
+                                  {wine.cantidad < 0
+                                    ? `Sin stock (${wine.cantidad})`
+                                    : isOut
+                                      ? "Sin stock"
+                                      : `${wine.cantidad} bot.`}
                                 </span>
                                 {soldCount > 0 && (
                                   <span className="text-[#1E6B43] font-semibold">
@@ -3665,7 +3838,6 @@ export default function PosView({
                       <div className="flex lg:hidden flex-col gap-1 shrink-0">
                         <button
                           type="button"
-                          disabled={isOut || isAtCardStockLimit}
                           onClick={() =>
                             hasVariants
                               ? setVariantPickerWine(wine)
@@ -3673,24 +3845,20 @@ export default function PosView({
                           }
                           aria-label={
                             isOut
-                              ? `${wine.nombre} sin stock`
+                              ? `Agregar ${wine.nombre} (sin stock)`
                               : `Agregar ${wine.nombre} al ticket`
                           }
                           className={`min-h-[38px] min-w-[38px] px-2.5 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold ${
                             isOut || isAtCardStockLimit
-                              ? "bg-[#E6DFD5] text-[#6E655F] cursor-not-allowed"
+                              ? "bg-[#FFFBEB] border border-[#F59E0B]/60 text-[#92400E] hover:bg-[#FEF3C7]"
                               : "bg-[#7A1C2E] text-white hover:bg-[#9E2A3F]"
                           }`}
                         >
+                          <Plus className="w-4 h-4" />
                           {isOut ? (
-                            <span>Sin stock</span>
-                          ) : isAtCardStockLimit ? (
-                            <span>Máx.</span>
+                            <span className="hidden sm:inline">Sin stock</span>
                           ) : (
-                            <>
-                              <Plus className="w-4 h-4" />
-                              {hasVariants && <span className="hidden sm:inline">Elegir</span>}
-                            </>
+                            hasVariants && <span className="hidden sm:inline">Elegir</span>
                           )}
                         </button>
                         {onOpenWineDetail && !wine.codigoBarra && !wine.codigoBarraCaja && (
@@ -3728,7 +3896,6 @@ export default function PosView({
                         </div>
                         <button
                           type="button"
-                          disabled={isOut || isAtCardStockLimit}
                           onClick={() =>
                             hasVariants
                               ? setVariantPickerWine(wine)
@@ -3736,33 +3903,31 @@ export default function PosView({
                           }
                           title={
                             isOut
-                              ? "Producto sin stock (venta bloqueada)"
+                              ? "Sin stock (permitido vender en Caja POS)"
                               : isAtCardStockLimit
-                                ? "Stock máximo en ticket"
+                                ? "Superará el stock disponible (permitido en Caja POS)"
                                 : hasVariants
                                   ? "Elegir cepa / subproducto"
                                   : "Sumar al ticket"
                           }
                           aria-label={
                             isOut
-                              ? `${wine.nombre} sin stock`
+                              ? `Agregar ${wine.nombre} (sin stock)`
                               : `Agregar ${wine.nombre} al ticket`
                           }
-                          className={`h-9 min-w-[36px] px-2.5 rounded-lg flex items-center justify-center gap-1 text-xs font-semibold transition-all shrink-0 ${
+                          className={`h-9 min-w-[36px] px-2.5 rounded-lg flex items-center justify-center gap-1 text-xs font-semibold transition-all shrink-0 active:scale-95 ${
                             isOut || isAtCardStockLimit
-                              ? "bg-[#E6DFD5] text-[#6E655F] cursor-not-allowed"
-                              : "bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white shadow-sm active:scale-95"
+                              ? "bg-[#FFFBEB] border border-[#F59E0B]/60 text-[#92400E] hover:bg-[#FEF3C7]"
+                              : "bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white shadow-sm"
                           }`}
                         >
+                          <Plus className="w-4 h-4" />
                           {isOut ? (
                             <span>Sin stock</span>
                           ) : isAtCardStockLimit ? (
-                            <span>Tope</span>
+                            <span>+ Neg.</span>
                           ) : (
-                            <>
-                              <Plus className="w-4 h-4" />
-                              {hasVariants && <span>Elegir</span>}
-                            </>
+                            hasVariants && <span>Elegir</span>
                           )}
                         </button>
                       </div>
@@ -4145,16 +4310,18 @@ export default function PosView({
                               <span className="mx-1">·</span>
                               <span
                                 className={
-                                  Boolean(liveWine.outOfStock) || liveWine.cantidad <= 0
-                                    ? "text-[#B91C1C] font-semibold"
-                                    : totalParentQtyInCart > liveWine.cantidad
-                                      ? "text-[#B91C1C] font-semibold"
-                                      : ""
+                                  Boolean(liveWine.outOfStock) ||
+                                  liveWine.cantidad <= 0 ||
+                                  totalParentQtyInCart > liveWine.cantidad
+                                    ? "text-[#92400E] font-semibold"
+                                    : ""
                                 }
                               >
                                 {Boolean(liveWine.outOfStock) || liveWine.cantidad <= 0
-                                  ? "Sin stock"
-                                  : `Stock: ${liveWine.cantidad}`}
+                                  ? `Sin stock (quedará ${Math.round(liveWine.cantidad - totalParentQtyInCart)})`
+                                  : totalParentQtyInCart > liveWine.cantidad
+                                    ? `Stock: ${liveWine.cantidad} (quedará ${Math.round(liveWine.cantidad - totalParentQtyInCart)})`
+                                    : `Stock: ${liveWine.cantidad}`}
                               </span>
                             </>
                           )}
@@ -4223,14 +4390,18 @@ export default function PosView({
                         </span>
                         <button
                           type="button"
-                          disabled={isLineAtStockCap}
                           onClick={() =>
                             ev.isAutoCombo
                               ? adjustAutoComboQty(ev, 1)
                               : updateCartQty(primaryKey, 1)
                           }
                           aria-label="Sumar unidad"
-                          className="w-7 h-7 rounded bg-transparent hover:bg-white text-[#171412] disabled:opacity-35 disabled:cursor-not-allowed flex items-center justify-center transition-colors"
+                          title={
+                            isLineAtStockCap
+                              ? "Supera el stock actual (se descontará a saldo negativo en Caja POS)"
+                              : "Sumar unidad"
+                          }
+                          className="w-7 h-7 rounded bg-transparent hover:bg-white text-[#171412] flex items-center justify-center transition-colors"
                         >
                           <Plus className="w-3.5 h-3.5" />
                         </button>
@@ -4895,25 +5066,58 @@ export default function PosView({
                 )}
               </div>
 
-              {/* Big Ergonomic Primary CTA Button */}
-              <button
-                type="button"
-                disabled={!canSubmitSale}
-                onClick={() => void handleFinalizeSale(autoPrintOnConfirm)}
-                className="w-full min-h-[52px] px-4 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-sm lg:text-base font-bold tracking-wide flex items-center justify-center gap-2 shadow-md hover:shadow-lg active:scale-[0.99] transition-all disabled:opacity-45 whitespace-nowrap"
-              >
-                {processingSale ? (
-                  <RefreshCw className="w-5 h-5 animate-spin" />
-                ) : autoPrintOnConfirm ? (
-                  <Printer className="w-5 h-5" />
-                ) : (
-                  <Receipt className="w-5 h-5" />
-                )}
-                <span>CONFIRMAR COBRO · {formatARS(total)}</span>
-                <kbd className="hidden lg:inline-flex ml-1 px-2 py-0.5 bg-black/20 rounded font-mono text-xs text-white">
-                  F12
-                </kbd>
-              </button>
+              {/* Double Ergonomic Checkout CTA: Ticket (F12) & Factura (AFIP) F9 */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={!canSubmitSale}
+                  onClick={() => void handleFinalizeSale(autoPrintOnConfirm)}
+                  className="w-full min-h-[52px] px-3.5 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-sm font-bold tracking-wide flex items-center justify-center gap-2 shadow-md hover:shadow-lg active:scale-[0.99] transition-all disabled:opacity-45"
+                >
+                  {processingSale ? (
+                    <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+                  ) : autoPrintOnConfirm ? (
+                    <Printer className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Receipt className="w-4 h-4 shrink-0" />
+                  )}
+                  <span className="truncate">Ticket · {formatARS(total)}</span>
+                  <kbd className="hidden md:inline-flex px-1.5 py-0.5 bg-black/25 rounded font-mono text-[11px] text-white shrink-0">
+                    F12
+                  </kbd>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={
+                    cart.length === 0 ||
+                    processingSale ||
+                    !canUseArca ||
+                    !canIssueArca
+                  }
+                  onClick={() => setShowArcaCheckoutModal(true)}
+                  title={
+                    !canUseArca || !canIssueArca
+                      ? "Facturación AFIP deshabilitada para este perfil o comercio"
+                      : "Emitir Factura Electrónica AFIP / ARCA (F9)"
+                  }
+                  className="w-full min-h-[52px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold tracking-wide flex items-center justify-center gap-2 shadow-md hover:shadow-lg active:scale-[0.99] transition-all disabled:opacity-45"
+                >
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span className="truncate">Factura (AFIP)</span>
+                  <kbd className="hidden md:inline-flex px-1.5 py-0.5 bg-black/25 rounded font-mono text-[11px] text-white shrink-0">
+                    F9
+                  </kbd>
+                  {arcaContingencyCount > 0 && (
+                    <span
+                      title={`${arcaContingencyCount} factura(s) en cola offline AFIP`}
+                      className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-amber-400 text-[#171412] font-mono text-[11px] font-bold shrink-0"
+                    >
+                      {arcaContingencyCount}
+                    </span>
+                  )}
+                </button>
+              </div>
             </div>
           )}
         </section>
@@ -4974,7 +5178,6 @@ export default function PosView({
                     <button
                       key={variant.id}
                       type="button"
-                      disabled={vOut}
                       onClick={() => {
                         if (addItemToCart(variantPickerWine, variant)) {
                           setVariantPickerWine(null);
@@ -4982,7 +5185,7 @@ export default function PosView({
                       }}
                       className={`rounded-xl border p-3 flex items-center justify-between gap-3 text-left transition-colors ${
                         vOut
-                          ? "border-[#F59E0B]/45 bg-[#FFFBEB]/60 opacity-65 cursor-not-allowed"
+                          ? "border-[#F59E0B]/55 bg-[#FFFBEB]/60 hover:border-[#7A1C2E]"
                           : "border-[#E6DFD5] bg-[#FAF8F5] hover:border-[#7A1C2E]"
                       }`}
                     >
@@ -5008,7 +5211,7 @@ export default function PosView({
                               variant.cosecha || variantPickerWine.cosecha,
                               variant.codigoBarra ? `Cód: ${variant.codigoBarra}` : "",
                               vSold > 0 ? `${vSold} vend.` : "",
-                              vOut ? "Sin stock" : "",
+                              vOut ? "Sin stock (permite POS)" : "",
                             ]
                               .filter(Boolean)
                               .join(" · ") || variant.tipo}
@@ -5024,15 +5227,17 @@ export default function PosView({
 
               <button
                 type="button"
-                disabled={Boolean(variantPickerWine.outOfStock) || variantPickerWine.cantidad <= 0}
                 onClick={() => {
                   if (addItemToCart(variantPickerWine)) {
                     setVariantPickerWine(null);
                   }
                 }}
-                className="mt-1 min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] disabled:opacity-50 disabled:cursor-not-allowed text-xs font-medium text-[#6E655F]"
+                className="mt-1 min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-medium text-[#6E655F]"
               >
                 Agregar producto base ({variantPickerWine.varietal || variantPickerWine.tipo})
+                {Boolean(variantPickerWine.outOfStock) || variantPickerWine.cantidad <= 0
+                  ? " · Sin stock"
+                  : ""}
               </button>
             </div>
           </div>
@@ -5561,7 +5766,93 @@ export default function PosView({
         />
       )}
 
-      {/* Cash Shift & Arqueo Modal (100% Opcional) */}
+      {/* Modal de Facturación Electrónica AFIP / ARCA (F9) + Contingencia Offline */}
+      {showArcaCheckoutModal && (
+        <ArcaPosCheckoutModal
+          uid={tenantUid}
+          userEmail=""
+          actorRole={operatorRole}
+          actorName={operatorName}
+          arcaConfig={arcaConfig}
+          wines={wines}
+          customers={customers}
+          initialCustomerId={customerId}
+          initialCustomerName={customerName}
+          initialPaymentMethod={paymentMethod}
+          initialPayments={
+            paymentMethod === "Mixto"
+              ? splits.filter((s) => s.amount > 0)
+              : [{ method: paymentMethod, amount: total, reference: paymentRef.trim() }]
+          }
+          initialCashTendered={paymentMethod === "Efectivo" ? cashTendered : null}
+          initialNotes={saleNotes}
+          priceTier={priceTier}
+          cartItems={evalResult.lines.map((ev): ArcaCheckoutCartItem => {
+            const attachDiscount = !ev.isCombo
+              ? Boolean(ev.discountType) && ev.discountAmount > 0
+              : Boolean(ev.manualDiscountLocked) &&
+                Boolean(ev.discountType) &&
+                ev.discountAmount > 0;
+            return {
+              wineId: ev.wineId,
+              variantId: ev.variantId,
+              nombre: ev.nombre,
+              variantLabel: ev.variantLabel,
+              codigoBarra: ev.codigoBarra,
+              qty: ev.qty,
+              unitPrice: ev.unitPrice,
+              lineTotal: ev.lineTotal,
+              ...(attachDiscount
+                ? {
+                    discountType: ev.discountType,
+                    discountValue: ev.discountValue,
+                    discountAmount: ev.discountAmount,
+                  }
+                : {}),
+              ...(ev.promoId ? { promoId: ev.promoId } : {}),
+              ...(ev.promoName ? { promoName: ev.promoName } : {}),
+              ...(ev.promoType ? { promoType: ev.promoType } : {}),
+              ...(ev.skipStockDecrement ? { skipStockDecrement: true } : {}),
+              ...(ev.comboComponents && ev.comboComponents.length > 0
+                ? { comboComponents: ev.comboComponents }
+                : {}),
+            };
+          })}
+          subtotal={subtotal}
+          adjustmentAmount={adjustmentAmount}
+          adjustmentLabel={adjLabel.trim()}
+          total={total}
+          ticketTemplate={ticketTemplate}
+          onAuthorized={async (invoice, stockUpdates) => {
+            if (!onArcaInvoiceAuthorized) {
+              throw new Error("El servicio de facturación fiscal no está disponible.");
+            }
+            await onArcaInvoiceAuthorized(invoice, stockUpdates);
+            playPosBeep("sale");
+          }}
+          onQueueContingency={async (voucher) => {
+            if (!onQueueArcaContingency) {
+              throw new Error("La cola de contingencia AFIP no está disponible.");
+            }
+            const queued = await onQueueArcaContingency(voucher);
+            playPosBeep("ok");
+            return queued;
+          }}
+          onCheckoutCompleted={handleArcaModalResetCart}
+          onGoToArcaConfig={
+            onGoToArcaConfig
+              ? () => {
+                  setShowArcaCheckoutModal(false);
+                  onGoToArcaConfig();
+                }
+              : undefined
+          }
+          onTriggerThermalPrint={handlePrintArcaThermal}
+          onClose={() => setShowArcaCheckoutModal(false)}
+        />
+      )}
+
+      {/* Cash Shift & Arqueo Modal (100% Opcional, aislado Fiscal vs No Fiscal) */}
       <CashShiftModal
         isOpen={showCashShiftModal}
         onClose={() => {
@@ -5573,14 +5864,46 @@ export default function PosView({
         tenantUid={tenantUid}
         defaultOperatorName={operatorName}
         sales={sales}
+        arcaInvoices={arcaInvoices}
+        isFiscal={effectiveCashShiftScope === "fiscal"}
+        scopeSwitcher={
+          ledgerMode === "combined"
+            ? {
+                value: effectiveCashShiftScope,
+                onChange: setCashShiftScopeChoice,
+              }
+            : undefined
+        }
         ticketTemplate={ticketTemplate}
-        activeShift={controlledActiveCashShift}
-        shiftsHistory={cashShiftsHistory}
+        activeShift={
+          effectiveCashShiftScope === "fiscal"
+            ? activeArcaCashShift
+            : controlledActiveCashShift
+        }
+        shiftsHistory={
+          effectiveCashShiftScope === "fiscal"
+            ? arcaCashShiftsHistory
+            : cashShiftsHistory
+        }
         canDeleteHistory={canDeleteShiftHistory}
-        onOpenShift={onOpenCashShift}
-        onRecordMovement={onRecordCashMovement}
-        onCloseShift={onCloseCashShift}
-        onDeleteShift={onDeleteCashShift}
+        onOpenShift={
+          effectiveCashShiftScope === "fiscal" ? onOpenArcaCashShift : onOpenCashShift
+        }
+        onRecordMovement={
+          effectiveCashShiftScope === "fiscal"
+            ? onRecordArcaCashMovement
+            : onRecordCashMovement
+        }
+        onCloseShift={
+          effectiveCashShiftScope === "fiscal"
+            ? onCloseArcaCashShift
+            : onCloseCashShift
+        }
+        onDeleteShift={
+          effectiveCashShiftScope === "fiscal"
+            ? onDeleteArcaCashShift
+            : onDeleteCashShift
+        }
         onShiftStateChanged={() => {
           if (!isControlledShift) {
             setLocalActiveCashShift(loadActiveShift(tenantUid));
