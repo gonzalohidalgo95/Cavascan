@@ -23,12 +23,15 @@ import {
   type ExtractedListItem,
   type ListImportDiagnostics,
   type ListImportItem,
+  type WineItem,
 } from "../types/wine";
 import { classifyEanOrSku } from "../lib/catalogIdentity";
 import {
   computeEffectiveImportPrices,
+  getIvaMultiplier,
   type BulkImportCommitProgress,
   type ListImportDuplicateMode,
+  type ListImportIvaMode,
   type ListImportPriceMode,
   type ListImportStartOptions,
 } from "../hooks/useListImport";
@@ -106,6 +109,10 @@ export interface ImportFromOtherAppViewProps {
   onChangeReplaceExistingImages: (val: boolean) => void;
   duplicateMode: ListImportDuplicateMode;
   onChangeDuplicateMode: (mode: ListImportDuplicateMode) => void;
+  ivaAdjustmentMode?: ListImportIvaMode;
+  onChangeIvaAdjustmentMode?: (mode: ListImportIvaMode) => void;
+  autoResumingQueue?: boolean;
+  existingWines?: WineItem[];
   onStartFile: (file: File, options: Partial<ListImportStartOptions>) => void;
   onUpdateExtractedItem: (id: string, patch: Partial<ExtractedListItem>) => void;
   onToggleSelect: (id: string) => void;
@@ -147,7 +154,10 @@ type ReviewFilterMode =
   | "no_stock"
   | "discarded";
 
+type QueueFilterMode = "errors" | "pending" | "done" | "all";
+
 const PAGE_SIZE = 100;
+const QUEUE_PAGE_SIZE = 25;
 
 export default function ImportFromOtherAppView({
   phase,
@@ -178,6 +188,10 @@ export default function ImportFromOtherAppView({
   onChangeReplaceExistingImages,
   duplicateMode,
   onChangeDuplicateMode,
+  ivaAdjustmentMode = "included",
+  onChangeIvaAdjustmentMode,
+  autoResumingQueue = false,
+  existingWines = [],
   onStartFile,
   onUpdateExtractedItem,
   onToggleSelect,
@@ -212,6 +226,8 @@ export default function ImportFromOtherAppView({
   const [reviewSearch, setReviewSearch] = useState("");
   const [reviewFilter, setReviewFilter] = useState<ReviewFilterMode>("all");
   const [reviewPage, setReviewPage] = useState(1);
+  const [queueFilter, setQueueFilter] = useState<QueueFilterMode>("all");
+  const [queuePage, setQueuePage] = useState(1);
 
   useEffect(() => {
     if (pendingPdfConfig) {
@@ -224,6 +240,32 @@ export default function ImportFromOtherAppView({
   useEffect(() => {
     setReviewPage(1);
   }, [reviewSearch, reviewFilter, phase]);
+
+  useEffect(() => {
+    setQueuePage(1);
+  }, [queueFilter, phase]);
+
+  useEffect(() => {
+    if (phase === "completed" && stats.error > 0) {
+      setQueueFilter("errors");
+    } else if (phase === "importing") {
+      setQueueFilter("all");
+    }
+  }, [phase, stats.error]);
+
+  const ivaMultiplier = getIvaMultiplier(ivaAdjustmentMode);
+  const existingWineByIdMap = useMemo(() => {
+    const map = new Map<string, WineItem>();
+    for (const w of existingWines) {
+      map.set(w.id, w);
+    }
+    return map;
+  }, [existingWines]);
+  const isFocusPhase =
+    phase === "configure_pdf" ||
+    phase === "extracting" ||
+    phase === "review" ||
+    phase === "importing";
 
   const handleSelectedFile = (file: File | undefined | null) => {
     if (!file) return;
@@ -333,7 +375,11 @@ export default function ImportFromOtherAppView({
   );
   const progressDone = bulkProgress
     ? bulkProgress.completed
-    : stats.done + stats.error + stats.processing;
+    : stats.done + stats.error;
+  const isConfirmingCloudFirstBatch =
+    phase === "importing" &&
+    progressDone === 0 &&
+    (bulkProgress?.stage === "committing" || bulkProgress?.stage === "preparing");
   const progressPct =
     phase === "completed"
       ? 100
@@ -349,110 +395,177 @@ export default function ImportFromOtherAppView({
       )
     : 15;
 
-  const completedVisibleItems = useMemo(
-    () => items.slice(0, 200),
-    [items]
+  const filteredQueueItems = useMemo(() => {
+    if (queueFilter === "errors") {
+      return items.filter((it) => it.status === "error");
+    }
+    if (queueFilter === "pending") {
+      return items.filter(
+        (it) =>
+          it.status === "pending" ||
+          it.status === "importing" ||
+          it.status === "searching_image"
+      );
+    }
+    if (queueFilter === "done") {
+      return items.filter((it) => it.status === "done");
+    }
+    return items;
+  }, [items, queueFilter]);
+
+  const totalQueuePages = Math.max(
+    1,
+    Math.ceil(filteredQueueItems.length / QUEUE_PAGE_SIZE)
   );
+  const clampedQueuePage = Math.min(totalQueuePages, Math.max(1, queuePage));
+  const pagedQueueItems = useMemo(() => {
+    const start = (clampedQueuePage - 1) * QUEUE_PAGE_SIZE;
+    return filteredQueueItems.slice(start, start + QUEUE_PAGE_SIZE);
+  }, [clampedQueuePage, filteredQueueItems]);
+
+  const focusStageLabel =
+    phase === "configure_pdf"
+      ? "Configurar páginas del PDF"
+      : phase === "extracting"
+        ? "Leyendo archivo"
+        : phase === "review"
+          ? "Vista previa y confirmación"
+          : "Guardando en la nube";
 
   return (
     <div className="flex flex-col gap-5">
-      {/* Header */}
-      <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h2
-              className="text-xl sm:text-2xl font-semibold text-[#171412] tracking-tight"
-              style={{ fontFamily: "'Fraunces', Georgia, serif" }}
-            >
-              Importar artículos de otra App
-            </h2>
-            <p className="text-xs sm:text-sm text-[#6E655F] mt-1 leading-relaxed">
-              Traé catálogos de 1.000+ artículos desde Excel, CSV, PDF o sistemas de gestión (Tango, Maxirest, Dragonfish, Tiendanube) con guardado masivo directo.
+      {/* Header: slim focus strip during active phases, full card otherwise */}
+      {isFocusPhase ? (
+        <div className="bg-white border border-[#E6DFD5] rounded-2xl px-4 py-3 flex items-center justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-semibold text-[#7A1C2E] truncate">
+              {focusStageLabel}
+            </p>
+            <p className="text-sm font-semibold text-[#171412] truncate">
+              {fileName || "Importación activa"}
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => void handleDownloadTemplate()}
-              disabled={downloadingTemplate}
-              className="min-h-[44px] px-4 rounded-xl border border-[#D6CDC1] bg-[#FAF8F5] text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8] inline-flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-50"
-            >
-              <Download className="w-4 h-4 text-[#7A1C2E]" />
-              <span>
-                {downloadingTemplate
-                  ? "Generando..."
-                  : "Descargar plantilla Excel"}
-              </span>
-            </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {phase === "review" || phase === "configure_pdf" ? (
+              <button
+                type="button"
+                onClick={onReset}
+                className="min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] hover:bg-[#F2EEE8] whitespace-nowrap"
+              >
+                Cambiar archivo
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onGoToInventory}
+                className="min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#6E655F] hover:text-[#171412] whitespace-nowrap"
+              >
+                Ir a Inventario
+              </button>
+            )}
           </div>
         </div>
-
-        {aiQuota && !aiQuota.isSuperAdmin && (
-          <div
-            className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-start gap-2.5 ${
-              quotaExhausted
-                ? "bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]"
-                : quotaNearLimit
-                  ? "bg-[#FFFBEB] border-[#FCD34D] text-[#92400E]"
-                  : "bg-[#FAF8F5] border-[#E6DFD5] text-[#171412]"
-            }`}
-          >
-            <Sparkles className="w-4 h-4 shrink-0 mt-0.5 text-[#7A1C2E]" />
-            <div className="flex-1 min-w-0 leading-relaxed tabular-nums">
-              <span className="font-semibold">
-                Cupo mensual de IA: {aiQuota.usedScans} / {aiQuota.limit} (disponibles:{" "}
-                {aiQuota.remaining}).
-              </span>{" "}
-              <span className="text-[#6E655F]">
-                Excel (.xlsx/.xls/.csv), PDFs e imágenes (OCR Tesseract local) se analizan en el navegador con 0 consumo de cuota. Solo pagás IA si pedís resolver filas sin clasificar.
-              </span>
+      ) : (
+        <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h2
+                className="text-xl sm:text-2xl font-semibold text-[#171412] tracking-tight"
+                style={{ fontFamily: "'Fraunces', Georgia, serif" }}
+              >
+                Importar artículos de otra App
+              </h2>
+              <p className="text-xs sm:text-sm text-[#6E655F] mt-1 leading-relaxed">
+                Traé catálogos de 1.000+ artículos desde Excel, CSV, PDF o sistemas de gestión (Tango, Maxirest, Dragonfish, Tiendanube) con vista previa y guardado masivo directo.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleDownloadTemplate()}
+                disabled={downloadingTemplate}
+                className="min-h-[44px] px-4 rounded-xl border border-[#D6CDC1] bg-[#FAF8F5] text-xs font-semibold text-[#171412] hover:bg-[#F2EEE8] inline-flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                <Download className="w-4 h-4 text-[#7A1C2E]" />
+                <span>
+                  {downloadingTemplate
+                    ? "Generando..."
+                    : "Descargar plantilla Excel"}
+                </span>
+              </button>
             </div>
           </div>
-        )}
 
-        {pausedCheckpoint && (phase === "idle" || phase === "review" || phase === "completed") && (
-          <div className="bg-[#FFFBEB] border border-[#FCD34D] text-[#92400E] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex items-start gap-2.5 min-w-0 flex-1">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <div className="min-w-0 leading-relaxed">
-                <p className="font-semibold">
-                  Importación pausada por límite de cuota ({pausedCheckpoint.createdIds.length + pausedCheckpoint.updatedIds.length} de{" "}
-                  {pausedCheckpoint.entries.length} artículos guardados · {pausedCheckpoint.archivo})
-                </p>
-                <p className="opacity-90 mt-0.5">
-                  Quedan{" "}
-                  {Math.max(
-                    0,
-                    pausedCheckpoint.entries.length -
-                      (pausedCheckpoint.createdIds.length + pausedCheckpoint.updatedIds.length)
-                  )}{" "}
-                  artículo(s) pendientes desde el lote #{pausedCheckpoint.nextBatchIndex + 1}. Reanudá cuando quieras sin duplicar registros.
-                </p>
+          {aiQuota && !aiQuota.isSuperAdmin && (
+            <div
+              className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-start gap-2.5 ${
+                quotaExhausted
+                  ? "bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]"
+                  : quotaNearLimit
+                    ? "bg-[#FFFBEB] border-[#FCD34D] text-[#92400E]"
+                    : "bg-[#FAF8F5] border-[#E6DFD5] text-[#171412]"
+              }`}
+            >
+              <Sparkles className="w-4 h-4 shrink-0 mt-0.5 text-[#7A1C2E]" />
+              <div className="flex-1 min-w-0 leading-relaxed tabular-nums">
+                <span className="font-semibold">
+                  Cupo mensual de IA: {aiQuota.usedScans} / {aiQuota.limit} (disponibles:{" "}
+                  {aiQuota.remaining}).
+                </span>{" "}
+                <span className="text-[#6E655F]">
+                  Excel (.xlsx/.xls/.csv), PDFs e imágenes (OCR Tesseract local) se analizan en el navegador con 0 consumo de cuota. Solo pagás IA si pedís resolver filas sin clasificar.
+                </span>
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {onResumePausedImport && (
-                <button
-                  type="button"
-                  onClick={onResumePausedImport}
-                  className="min-h-[34px] px-3 rounded-lg bg-[#92400E] text-white text-xs font-semibold hover:bg-[#78350F] whitespace-nowrap"
-                >
-                  Reanudar importación
-                </button>
-              )}
-              {onDismissPausedCheckpoint && (
-                <button
-                  type="button"
-                  onClick={onDismissPausedCheckpoint}
-                  className="min-h-[34px] px-2.5 rounded-lg border border-[#D6CDC1] bg-white text-xs font-medium text-[#171412] hover:bg-[#F2EEE8]"
-                >
-                  Descartar
-                </button>
-              )}
+          )}
+
+          {pausedCheckpoint && (phase === "idle" || phase === "completed") && (
+            <div className="bg-[#FFFBEB] border border-[#FCD34D] text-[#92400E] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="min-w-0 leading-relaxed">
+                  <p className="font-semibold">
+                    {pausedCheckpoint.queueMode === "paused_quota"
+                      ? `Importación pausada por límite de cuota (${pausedCheckpoint.createdIds.length + pausedCheckpoint.updatedIds.length} de ${pausedCheckpoint.entries.length} artículos guardados · ${pausedCheckpoint.archivo})`
+                      : `Carga pendiente detectada en este dispositivo (${pausedCheckpoint.archivo})`}
+                  </p>
+                  <p className="opacity-90 mt-0.5">
+                    Quedan{" "}
+                    {Math.max(
+                      0,
+                      pausedCheckpoint.entries.length -
+                        (pausedCheckpoint.createdIds.length +
+                          pausedCheckpoint.updatedIds.length +
+                          (pausedCheckpoint.committedWineIds?.length ?? 0))
+                    )}{" "}
+                    artículo(s) pendientes. Reanudá sin duplicar registros.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {onResumePausedImport && (
+                  <button
+                    type="button"
+                    onClick={onResumePausedImport}
+                    className="min-h-[44px] px-3.5 rounded-lg bg-[#92400E] text-white text-xs font-semibold hover:bg-[#78350F] whitespace-nowrap"
+                  >
+                    Reanudar importación
+                  </button>
+                )}
+                {onDismissPausedCheckpoint && (
+                  <button
+                    type="button"
+                    onClick={onDismissPausedCheckpoint}
+                    className="min-h-[44px] px-3 rounded-lg border border-[#D6CDC1] bg-white text-xs font-medium text-[#171412] hover:bg-[#F2EEE8]"
+                  >
+                    Descartar
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
       <input
         ref={fileInputRef}
@@ -520,7 +633,7 @@ export default function ImportFromOtherAppView({
             </button>
 
             {templateHint && (
-              <p className="text-[11px] text-[#1E6B43] font-medium leading-relaxed">
+              <p className="text-xs text-[#1E6B43] font-medium leading-relaxed">
                 {templateHint}
               </p>
             )}
@@ -593,7 +706,7 @@ export default function ImportFromOtherAppView({
                   <span className="font-medium">
                     Completar metadatos y fotos desde Base Global local (opcional)
                   </span>
-                  <span className="block text-[11px] text-[#6E655F]">
+                  <span className="block text-xs text-[#6E655F]">
                     Útil en listas medianas (hasta ~250 artículos) para autocompletar bodega, varietal o imagen si existe en el catálogo global.
                   </span>
                 </span>
@@ -610,7 +723,7 @@ export default function ImportFromOtherAppView({
                   <span className="font-medium">
                     Buscar fotos en la web si faltan (lento en listas grandes)
                   </span>
-                  <span className="block text-[11px] text-[#6E655F]">
+                  <span className="block text-xs text-[#6E655F]">
                     Desactivado por defecto para que las cargas masivas terminen en segundos.
                   </span>
                 </span>
@@ -717,14 +830,14 @@ export default function ImportFromOtherAppView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] text-[#6E655F]">Rangos rápidos:</span>
+            <span className="text-xs text-[#6E655F]">Rangos rápidos:</span>
             <button
               type="button"
               onClick={() => {
                 setPdfStartPage(1);
                 setPdfEndPage(pendingPdfConfig.totalPages);
               }}
-              className="min-h-[34px] px-3 rounded-lg border border-[#7A1C2E] bg-[#7A1C2E]/5 text-xs font-semibold text-[#7A1C2E] hover:bg-[#7A1C2E]/10 tabular-nums"
+              className="min-h-[36px] px-3 rounded-lg border border-[#7A1C2E] bg-[#7A1C2E]/5 text-xs font-semibold text-[#7A1C2E] hover:bg-[#7A1C2E]/10 tabular-nums"
             >
               Procesar todo (1–{pendingPdfConfig.totalPages})
             </button>
@@ -734,7 +847,7 @@ export default function ImportFromOtherAppView({
                 setPdfStartPage(1);
                 setPdfEndPage(Math.min(15, pendingPdfConfig.totalPages));
               }}
-              className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] hover:bg-[#F2EEE8] tabular-nums"
+              className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] hover:bg-[#F2EEE8] tabular-nums"
             >
               Págs 1–{Math.min(15, pendingPdfConfig.totalPages)}
             </button>
@@ -745,7 +858,7 @@ export default function ImportFromOtherAppView({
                   setPdfStartPage(1);
                   setPdfEndPage(Math.min(40, pendingPdfConfig.totalPages));
                 }}
-                className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] hover:bg-[#F2EEE8] tabular-nums"
+                className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] hover:bg-[#F2EEE8] tabular-nums"
               >
                 Págs 1–{Math.min(40, pendingPdfConfig.totalPages)}
               </button>
@@ -763,7 +876,7 @@ export default function ImportFromOtherAppView({
               <span className="font-semibold block">
                 Lectura tabular rápida de texto (recomendado para 1.000+ artículos)
               </span>
-              <span className="text-[11px] text-[#6E655F]">
+              <span className="text-xs text-[#6E655F]">
                 Extrae filas por coordenadas de texto sin renderizar imágenes ni gastar cupo por página. Desmarcalo solo si el PDF es una foto escaneada o querés recortar imágenes del catálogo.
               </span>
             </span>
@@ -913,19 +1026,19 @@ export default function ImportFromOtherAppView({
           <div className="bg-white border border-[#E6DFD5] rounded-2xl p-4 flex flex-col gap-3">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div className="bg-[#ECFDF5] border border-[#A7F3D0] rounded-xl px-3.5 py-2.5">
-                <p className="text-[11px] font-medium text-[#1E6B43]">Nuevos</p>
+                <p className="text-xs font-medium text-[#1E6B43]">Nuevos a crear</p>
                 <p className="text-lg font-mono font-semibold text-[#1E6B43] tabular-nums">
                   {stats.newDiffCount ?? Math.max(0, stats.total - stats.duplicates)}
                 </p>
               </div>
               <div className="bg-[#FFFBEB] border border-[#FDE68A] rounded-xl px-3.5 py-2.5">
-                <p className="text-[11px] font-medium text-[#92400E]">Modificados</p>
+                <p className="text-xs font-medium text-[#92400E]">Actualizar (precio/stock)</p>
                 <p className="text-lg font-mono font-semibold text-[#92400E] tabular-nums">
                   {stats.modifiedDiffCount ?? 0}
                 </p>
               </div>
               <div className="bg-[#FAF8F5] border border-[#E6DFD5] rounded-xl px-3.5 py-2.5">
-                <p className="text-[11px] font-medium text-[#6E655F]">
+                <p className="text-xs font-medium text-[#6E655F]">
                   Sin cambios (omitidos)
                 </p>
                 <p className="text-lg font-mono font-semibold text-[#6E655F] tabular-nums">
@@ -933,7 +1046,7 @@ export default function ImportFromOtherAppView({
                 </p>
               </div>
               <div className="bg-[#FEF2F2] border border-[#FECACA] rounded-xl px-3.5 py-2.5">
-                <p className="text-[11px] font-medium text-[#991B1B]">
+                <p className="text-xs font-medium text-[#991B1B]">
                   Descartados
                 </p>
                 <p className="text-lg font-mono font-semibold text-[#991B1B] tabular-nums">
@@ -942,7 +1055,7 @@ export default function ImportFromOtherAppView({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#6E655F] tabular-nums border-t border-[#F2EEE8] pt-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#6E655F] tabular-nums border-t border-[#F2EEE8] pt-2.5">
               <span>
                 Archivo: <strong className="text-[#171412]">{fileName}</strong>
                 {diagnostics.qualityScore !== undefined &&
@@ -961,7 +1074,7 @@ export default function ImportFromOtherAppView({
                   <button
                     type="button"
                     onClick={onSelectNonDuplicates}
-                    className="min-h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-[11px] font-medium text-[#171412] hover:bg-[#F2EEE8]"
+                    className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] hover:bg-[#F2EEE8]"
                   >
                     Solo nuevos ({Math.max(0, stats.total - stats.duplicates)})
                   </button>
@@ -969,28 +1082,28 @@ export default function ImportFromOtherAppView({
                 <button
                   type="button"
                   onClick={onSelectAll}
-                  className="min-h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[11px] font-medium text-[#171412] hover:bg-[#FAF8F5]"
+                  className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs font-medium text-[#171412] hover:bg-[#FAF8F5]"
                 >
                   Todos
                 </button>
                 <button
                   type="button"
                   onClick={onDeselectAll}
-                  className="min-h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[11px] font-medium text-[#6E655F] hover:text-[#171412]"
+                  className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs font-medium text-[#6E655F] hover:text-[#171412]"
                 >
                   Ninguno
                 </button>
               </div>
             </div>
 
-            {/* Pricing & Duplicate Rules */}
+            {/* Pricing, IVA & Duplicate Rules */}
             <div className="flex flex-col gap-2.5 border-t border-[#F2EEE8] pt-3">
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="inline-flex rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-1">
                   <button
                     type="button"
                     onClick={() => onChangeImportWithPrices(true)}
-                    className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold transition-colors ${
+                    className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold transition-colors ${
                       importWithPrices
                         ? "bg-[#7A1C2E] text-white"
                         : "text-[#6E655F] hover:text-[#171412]"
@@ -1001,7 +1114,7 @@ export default function ImportFromOtherAppView({
                   <button
                     type="button"
                     onClick={() => onChangeImportWithPrices(false)}
-                    className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold transition-colors ${
+                    className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold transition-colors ${
                       !importWithPrices
                         ? "bg-[#171412] text-white"
                         : "text-[#6E655F] hover:text-[#171412]"
@@ -1013,11 +1126,11 @@ export default function ImportFromOtherAppView({
 
                 {importWithPrices && (
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] text-[#6E655F]">Precios:</span>
+                    <span className="text-xs text-[#6E655F]">Precios:</span>
                     <button
                       type="button"
                       onClick={() => onChangePriceImportMode("as_extracted")}
-                      className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                      className={`min-h-[36px] px-2.5 rounded-lg text-xs font-semibold border transition-colors ${
                         priceImportMode === "as_extracted"
                           ? "bg-[#171412] text-white border-[#171412]"
                           : "bg-white text-[#171412] border-[#D6CDC1] hover:bg-[#FAF8F5]"
@@ -1028,7 +1141,7 @@ export default function ImportFromOtherAppView({
                     <button
                       type="button"
                       onClick={() => onChangePriceImportMode("cost_plus_margin")}
-                      className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                      className={`min-h-[36px] px-2.5 rounded-lg text-xs font-semibold border transition-colors ${
                         priceImportMode === "cost_plus_margin"
                           ? "bg-[#7A1C2E] text-white border-[#7A1C2E]"
                           : "bg-white text-[#171412] border-[#D6CDC1] hover:bg-[#FAF8F5]"
@@ -1039,7 +1152,7 @@ export default function ImportFromOtherAppView({
                     <button
                       type="button"
                       onClick={() => onChangePriceImportMode("as_retail")}
-                      className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                      className={`min-h-[36px] px-2.5 rounded-lg text-xs font-semibold border transition-colors ${
                         priceImportMode === "as_retail"
                           ? "bg-[#1E6B43] text-white border-[#1E6B43]"
                           : "bg-white text-[#171412] border-[#D6CDC1] hover:bg-[#FAF8F5]"
@@ -1064,14 +1177,42 @@ export default function ImportFromOtherAppView({
                             );
                           }}
                           aria-label="Margen minorista porcentual"
-                          className="w-14 h-7 px-1.5 rounded-lg border border-[#D6CDC1] bg-white text-xs font-mono font-semibold text-center text-[#171412] tabular-nums"
+                          className="w-16 h-9 px-2 rounded-lg border border-[#D6CDC1] bg-white text-xs font-mono font-semibold text-center text-[#171412] tabular-nums"
                         />
-                        <span className="text-[11px] font-mono text-[#6E655F]">%</span>
+                        <span className="text-xs font-mono text-[#6E655F]">%</span>
                       </div>
                     )}
                   </div>
                 )}
               </div>
+
+              {importWithPrices && onChangeIvaAdjustmentMode && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  <span className="text-xs font-medium text-[#6E655F] mr-1">
+                    IVA en la lista:
+                  </span>
+                  {(
+                    [
+                      ["included", "IVA incluido"],
+                      ["add_21", "+ IVA 21%"],
+                      ["add_10_5", "+ IVA 10,5%"],
+                    ] as Array<[ListImportIvaMode, string]>
+                  ).map(([modeKey, label]) => (
+                    <button
+                      key={modeKey}
+                      type="button"
+                      onClick={() => onChangeIvaAdjustmentMode(modeKey)}
+                      className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold border transition-colors ${
+                        ivaAdjustmentMode === modeKey
+                          ? "bg-[#171412] text-white border-[#171412]"
+                          : "bg-[#FAF8F5] text-[#171412] border-[#D6CDC1] hover:bg-[#F2EEE8]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {stats.duplicates > 0 && (
                 <div className="bg-[#FFFBEB] border border-[#FCD34D] text-[#92400E] rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1086,7 +1227,7 @@ export default function ImportFromOtherAppView({
                       <button
                         type="button"
                         onClick={onSelectDuplicatesForUpdate}
-                        className="min-h-[30px] px-2.5 rounded-lg bg-white border border-current/25 text-[11px] font-semibold hover:bg-white/80"
+                        className="min-h-[36px] px-3 rounded-lg bg-white border border-current/25 text-xs font-semibold hover:bg-white/80"
                       >
                         Actualizar existentes ({stats.duplicates})
                       </button>
@@ -1095,7 +1236,7 @@ export default function ImportFromOtherAppView({
                         <button
                           type="button"
                           onClick={() => onChangeDuplicateMode("update_existing")}
-                          className={`min-h-[28px] px-2.5 rounded-lg text-[11px] font-semibold border ${
+                          className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold border ${
                             duplicateMode === "update_existing"
                               ? "bg-[#171412] text-white border-[#171412]"
                               : "bg-white text-[#171412] border-[#D6CDC1]"
@@ -1106,7 +1247,7 @@ export default function ImportFromOtherAppView({
                         <button
                           type="button"
                           onClick={() => onChangeDuplicateMode("create_new")}
-                          className={`min-h-[28px] px-2.5 rounded-lg text-[11px] font-semibold border ${
+                          className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold border ${
                             duplicateMode === "create_new"
                               ? "bg-[#B91C1C] text-white border-[#B91C1C]"
                               : "bg-white text-[#171412] border-[#D6CDC1]"
@@ -1119,14 +1260,14 @@ export default function ImportFromOtherAppView({
                     {stats.selectedDuplicates > 0 &&
                       duplicateMode === "update_existing" &&
                       stats.croppedPhotos > 0 && (
-                        <label className="flex items-center gap-1.5 text-[11px] cursor-pointer ml-1">
+                        <label className="flex items-center gap-1.5 text-xs cursor-pointer ml-1">
                           <input
                             type="checkbox"
                             checked={replaceExistingImages}
                             onChange={(e) =>
                               onChangeReplaceExistingImages(e.target.checked)
                             }
-                            className="w-3.5 h-3.5 accent-[#7A1C2E]"
+                            className="w-4 h-4 accent-[#7A1C2E]"
                           />
                           <span>Reemplazar fotos</span>
                         </label>
@@ -1152,7 +1293,7 @@ export default function ImportFromOtherAppView({
                   <button
                     type="button"
                     onClick={trimSelectionToQuota}
-                    className="min-h-[32px] px-3 rounded-lg bg-[#991B1B] text-white text-[11px] font-semibold hover:bg-[#7F1D1D] whitespace-nowrap"
+                    className="min-h-[36px] px-3 rounded-lg bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] whitespace-nowrap"
                   >
                     Ajustar a {maxNewProductsAllowed} nuevos
                   </button>
@@ -1171,7 +1312,7 @@ export default function ImportFromOtherAppView({
                   value={reviewSearch}
                   onChange={(e) => setReviewSearch(e.target.value)}
                   placeholder="Buscar por nombre, marca, rubro, EAN o código..."
-                  className="w-full h-9 pl-9 pr-3 rounded-xl border border-[#D6CDC1] bg-white text-xs text-[#171412] placeholder:text-[#6E655F]"
+                  className="w-full h-10 pl-9 pr-3 rounded-xl border border-[#D6CDC1] bg-white text-xs text-[#171412] placeholder:text-[#6E655F]"
                 />
               </div>
               <div className="flex flex-wrap items-center gap-1">
@@ -1189,7 +1330,7 @@ export default function ImportFromOtherAppView({
                     key={key}
                     type="button"
                     onClick={() => setReviewFilter(key)}
-                    className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors ${
+                    className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold border transition-colors ${
                       reviewFilter === key
                         ? "bg-[#7A1C2E] text-white border-[#7A1C2E]"
                         : "bg-white text-[#564243] border-[#E6DFD5] hover:bg-[#F2EEE8]"
@@ -1204,13 +1345,13 @@ export default function ImportFromOtherAppView({
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="border-b border-[#E6DFD5] bg-[#FAF8F5] text-[11px] font-semibold text-[#6E655F]">
+                  <tr className="border-b border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#6E655F]">
                     <th className="py-2.5 pl-3.5 pr-2 w-9">#</th>
                     <th className="py-2.5 px-2 min-w-[220px]">Artículo</th>
                     <th className="py-2.5 px-2 w-36">Rubro</th>
                     <th className="py-2.5 px-2 w-24 text-right">Stock</th>
-                    <th className="py-2.5 px-2 w-28 text-right">Costo</th>
-                    <th className="py-2.5 pl-2 pr-3.5 w-32 text-right">Precio Venta</th>
+                    <th className="py-2.5 px-2 w-32 text-right">Costo</th>
+                    <th className="py-2.5 pl-2 pr-3.5 w-36 text-right">Precio Venta</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F2EEE8] text-xs">
@@ -1220,8 +1361,12 @@ export default function ImportFromOtherAppView({
                       ext,
                       importWithPrices,
                       priceImportMode,
-                      retailMarginPct
+                      retailMarginPct,
+                      ivaMultiplier
                     );
+                    const matchedExisting = item.duplicateWineId
+                      ? existingWineByIdMap.get(item.duplicateWineId)
+                      : undefined;
                     const thumb =
                       item.croppedImageDataUrl ||
                       item.globalImageDataUrl ||
@@ -1231,6 +1376,9 @@ export default function ImportFromOtherAppView({
                     const isDiscarded = item.diffStatus === "descartado";
                     const unifiedCode = ext.codigoBarra || ext.codigoProveedor || "";
                     const codeInfo = unifiedCode ? classifyEanOrSku(unifiedCode) : null;
+                    const isBoxPresentation =
+                      Boolean(ext.unidadesPorCaja && ext.unidadesPorCaja > 1) ||
+                      effective.costoCaja != null;
 
                     return (
                       <tr
@@ -1270,7 +1418,7 @@ export default function ImportFromOtherAppView({
                             </div>
                             <div className="min-w-0 flex-1 flex flex-col gap-1">
                               <div className="flex items-center gap-1.5 min-w-0">
-                                <span className="font-mono tabular-nums text-[#6E655F] text-[11px] shrink-0">
+                                <span className="font-mono tabular-nums text-[#6E655F] text-xs shrink-0">
                                   #{globalNumber}
                                 </span>
                                 <input
@@ -1282,33 +1430,33 @@ export default function ImportFromOtherAppView({
                                     })
                                   }
                                   aria-label={`Nombre de artículo ${globalNumber}`}
-                                  className="flex-1 min-w-0 h-7 px-2 rounded-md border border-transparent hover:border-[#D6CDC1] focus:border-[#7A1C2E] focus:bg-white bg-transparent font-semibold text-xs text-[#171412]"
+                                  className="flex-1 min-w-0 h-8 px-2 rounded-md border border-transparent hover:border-[#D6CDC1] focus:border-[#7A1C2E] focus:bg-white bg-transparent font-semibold text-xs text-[#171412]"
                                 />
                                 {item.diffStatus === "nuevo" && (
-                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#ECFDF5] text-[#1E6B43] text-[10px] font-semibold shrink-0">
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-[#ECFDF5] text-[#1E6B43] text-xs font-semibold shrink-0">
                                     Nuevo
                                   </span>
                                 )}
                                 {item.diffStatus === "modificado" && (
-                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#FFFBEB] text-[#92400E] text-[10px] font-semibold shrink-0">
-                                    Modificado
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-[#FFFBEB] text-[#92400E] text-xs font-semibold shrink-0">
+                                    Actualizar
                                   </span>
                                 )}
                                 {item.diffStatus === "sin_cambios" && (
-                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#F2EEE8] text-[#6E655F] text-[10px] font-semibold shrink-0">
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-[#F2EEE8] text-[#6E655F] text-xs font-semibold shrink-0">
                                     Sin cambios
                                   </span>
                                 )}
                                 {item.diffStatus === "descartado" && (
                                   <span
                                     title={item.discardReason}
-                                    className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#FEE2E2] text-[#991B1B] text-[10px] font-semibold shrink-0"
+                                    className="inline-flex items-center px-2 py-0.5 rounded bg-[#FEE2E2] text-[#991B1B] text-xs font-semibold shrink-0"
                                   >
                                     Descartado
                                   </span>
                                 )}
                               </div>
-                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#6E655F]">
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#6E655F]">
                                 <input
                                   type="text"
                                   value={ext.bodega}
@@ -1319,7 +1467,7 @@ export default function ImportFromOtherAppView({
                                     })
                                   }
                                   aria-label={`Marca de ${ext.nombre}`}
-                                  className="w-28 h-6 px-1.5 rounded border border-[#E6DFD5] bg-[#FAF8F5] text-[11px] text-[#171412]"
+                                  className="w-28 h-7 px-2 rounded border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412]"
                                 />
                                 <input
                                   type="text"
@@ -1332,17 +1480,17 @@ export default function ImportFromOtherAppView({
                                     })
                                   }
                                   aria-label={`EAN o SKU de ${ext.nombre}`}
-                                  className="w-32 h-6 px-1.5 rounded border border-[#E6DFD5] bg-[#FAF8F5] text-[11px] font-mono text-[#171412]"
+                                  className="w-32 h-7 px-2 rounded border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono text-[#171412]"
                                 />
                                 {codeInfo && (
-                                  <span className="text-[10px] font-mono px-1 py-0.5 rounded bg-[#F2EEE8] text-[#171412]">
-                                    {codeInfo.kind === "ean" ? "EAN válido" : "SKU"}
+                                  <span className="text-xs font-mono px-1.5 py-0.5 rounded bg-[#F2EEE8] text-[#171412]">
+                                    {codeInfo.kind === "ean" ? "EAN" : "SKU"}
                                   </span>
                                 )}
                                 {[
                                   ext.varietal,
                                   ext.volumen,
-                                  ext.unidadesPorCaja ? `x${ext.unidadesPorCaja}` : "",
+                                  ext.unidadesPorCaja ? `Caja x${ext.unidadesPorCaja}` : "",
                                   item.globalMatchId ? "Base Global" : "",
                                 ]
                                   .filter(Boolean)
@@ -1352,18 +1500,37 @@ export default function ImportFromOtherAppView({
                                     </span>
                                   ))}
                               </div>
+                              {isBoxPresentation && importWithPrices && effective.costoCaja != null && (
+                                <p className="text-xs font-mono tabular-nums text-[#564243]">
+                                  Caja x{ext.unidadesPorCaja ?? 6}: {formatARS(effective.costoCaja)}
+                                  {effective.costo != null ? ` · u. ${formatARS(effective.costo)}` : ""}
+                                </p>
+                              )}
                               {item.discardReason && (
-                                <p className="text-[10px] font-semibold text-[#991B1B] truncate">
+                                <p className="text-xs font-semibold text-[#991B1B] truncate">
                                   Motivo descarte: {item.discardReason}
                                 </p>
                               )}
                               {item.isDuplicateInInventory && (
-                                <p className="text-[10px] font-semibold text-[#9A5B13] truncate">
+                                <p className="text-xs font-semibold text-[#9A5B13] truncate">
                                   {item.isDuplicateInBatch
                                     ? "Repetido en este archivo"
-                                    : item.duplicateWineName
-                                      ? `Ya existe: ${item.duplicateWineName}`
-                                      : "Ya en inventario"}
+                                    : matchedExisting
+                                      ? `Existente: ${matchedExisting.nombre}${
+                                          importWithPrices &&
+                                          matchedExisting.precio != null &&
+                                          effective.retailPrice != null &&
+                                          matchedExisting.precio !== effective.retailPrice
+                                            ? ` · PVP ${formatARS(matchedExisting.precio)} → ${formatARS(effective.retailPrice)}`
+                                            : matchedExisting.costo != null &&
+                                                effective.costo != null &&
+                                                matchedExisting.costo !== effective.costo
+                                              ? ` · Costo ${formatARS(matchedExisting.costo)} → ${formatARS(effective.costo)}`
+                                              : ""
+                                        } · Stock actual ${matchedExisting.cantidad}`
+                                      : item.duplicateWineName
+                                        ? `Ya existe: ${item.duplicateWineName}`
+                                        : "Ya en inventario"}
                                 </p>
                               )}
                             </div>
@@ -1379,7 +1546,7 @@ export default function ImportFromOtherAppView({
                               })
                             }
                             aria-label={`Rubro de ${ext.nombre}`}
-                            className="w-full h-8 px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-[11px] font-medium text-[#171412]"
+                            className="w-full h-9 px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412]"
                           >
                             {!WINE_CATEGORIES.includes(
                               ext.tipo as (typeof WINE_CATEGORIES)[number]
@@ -1409,7 +1576,7 @@ export default function ImportFromOtherAppView({
                               });
                             }}
                             aria-label={`Stock de ${ext.nombre}`}
-                            className="w-20 h-8 px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono font-semibold text-right text-[#171412] tabular-nums"
+                            className="w-20 h-9 px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono font-semibold text-right text-[#171412] tabular-nums"
                           />
                         </td>
 
@@ -1428,8 +1595,13 @@ export default function ImportFromOtherAppView({
                             }}
                             disabled={!importWithPrices}
                             aria-label={`Costo de ${ext.nombre}`}
-                            className="w-24 h-8 px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono text-right text-[#171412] tabular-nums disabled:opacity-45"
+                            className="w-24 h-9 px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono text-right text-[#171412] tabular-nums disabled:opacity-45"
                           />
+                          {importWithPrices && ivaMultiplier !== 1 && effective.costo != null && (
+                            <p className="text-xs font-mono text-[#6E655F] tabular-nums mt-0.5">
+                              c/IVA {formatARS(effective.costo)}
+                            </p>
+                          )}
                         </td>
 
                         <td className="py-2 pl-2 pr-3.5 align-middle text-right">
@@ -1440,23 +1612,30 @@ export default function ImportFromOtherAppView({
                                 : "—"}
                             </span>
                           ) : (
-                            <input
-                              type="number"
-                              min={0}
-                              value={ext.precio ?? ""}
-                              placeholder="—"
-                              onChange={(e) => {
-                                const raw = e.target.value.trim();
-                                const val =
-                                  raw === "" ? null : Math.max(0, Math.round(Number(raw)));
-                                onUpdateExtractedItem(item.id, {
-                                  precio: val !== null && Number.isFinite(val) ? val : null,
-                                });
-                              }}
-                              disabled={!importWithPrices}
-                              aria-label={`Precio de venta de ${ext.nombre}`}
-                              className="w-26 h-8 px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono font-semibold text-right text-[#171412] tabular-nums disabled:opacity-45"
-                            />
+                            <>
+                              <input
+                                type="number"
+                                min={0}
+                                value={ext.precio ?? ""}
+                                placeholder="—"
+                                onChange={(e) => {
+                                  const raw = e.target.value.trim();
+                                  const val =
+                                    raw === "" ? null : Math.max(0, Math.round(Number(raw)));
+                                  onUpdateExtractedItem(item.id, {
+                                    precio: val !== null && Number.isFinite(val) ? val : null,
+                                  });
+                                }}
+                                disabled={!importWithPrices}
+                                aria-label={`Precio de venta de ${ext.nombre}`}
+                                className="w-26 h-9 px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono font-semibold text-right text-[#171412] tabular-nums disabled:opacity-45"
+                              />
+                              {importWithPrices && ivaMultiplier !== 1 && effective.retailPrice != null && (
+                                <p className="text-xs font-mono text-[#6E655F] tabular-nums mt-0.5">
+                                  c/IVA {formatARS(effective.retailPrice)}
+                                </p>
+                              )}
+                            </>
                           )}
                         </td>
                       </tr>
@@ -1499,7 +1678,7 @@ export default function ImportFromOtherAppView({
                       disabled={clampedReviewPage <= 1}
                       onClick={() => setReviewPage((p) => Math.max(1, p - 1))}
                       aria-label="Página anterior"
-                      className="min-h-[30px] min-w-[30px] rounded-lg border border-[#E6DFD5] bg-white flex items-center justify-center text-[#171412] disabled:opacity-40"
+                      className="min-h-[36px] min-w-[36px] rounded-lg border border-[#E6DFD5] bg-white flex items-center justify-center text-[#171412] disabled:opacity-40"
                     >
                       <ChevronLeft className="w-4 h-4" />
                     </button>
@@ -1513,7 +1692,7 @@ export default function ImportFromOtherAppView({
                         setReviewPage((p) => Math.min(totalReviewPages, p + 1))
                       }
                       aria-label="Página siguiente"
-                      className="min-h-[30px] min-w-[30px] rounded-lg border border-[#E6DFD5] bg-white flex items-center justify-center text-[#171412] disabled:opacity-40"
+                      className="min-h-[36px] min-w-[36px] rounded-lg border border-[#E6DFD5] bg-white flex items-center justify-center text-[#171412] disabled:opacity-40"
                     >
                       <ChevronRight className="w-4 h-4" />
                     </button>
@@ -1553,6 +1732,12 @@ export default function ImportFromOtherAppView({
       {/* IMPORTING / COMPLETED */}
       {(phase === "importing" || phase === "completed") && items.length > 0 && (
         <div className="flex flex-col gap-4">
+          {autoResumingQueue && phase === "importing" && (
+            <div className="bg-[#ECFDF5] border border-[#A7F3D0] text-[#1E6B43] rounded-xl px-4 py-3 text-xs font-medium">
+              Cola guardada en este dispositivo: reanudando automáticamente los artículos pendientes sin duplicar registros.
+            </div>
+          )}
+
           <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
@@ -1562,46 +1747,52 @@ export default function ImportFromOtherAppView({
                 <p className="text-xs text-[#6E655F] tabular-nums mt-0.5">
                   {phase === "importing"
                     ? bulkProgress?.label ||
-                      `Guardando ${Math.min(progressTotal, progressDone)} de ${progressTotal} artículos...`
+                      `Confirmando ${Math.min(progressTotal, progressDone)} de ${progressTotal} artículos en nube...`
                     : `Importación finalizada: ${stats.done} guardados correctamente${
                         stats.skipped > 0 ? ` · ${stats.skipped} omitidos` : ""
                       }${stats.error > 0 ? ` · ${stats.error} con error` : ""}`}
                 </p>
               </div>
-              <span className="text-sm font-mono font-semibold tabular-nums text-[#7A1C2E]">
-                {progressPct}%
+              <span className="text-xs sm:text-sm font-mono font-semibold tabular-nums text-[#7A1C2E] shrink-0">
+                {isConfirmingCloudFirstBatch
+                  ? `Confirmando en nube (${bulkProgress?.inFlightCount ?? progressTotal} en envío)`
+                  : `${progressPct}% (${progressDone}/${progressTotal})`}
               </span>
             </div>
 
             <div className="w-full h-2.5 rounded-full bg-[#F2EEE8] overflow-hidden">
               <div
-                className="h-full bg-[#7A1C2E] transition-all duration-300"
-                style={{ width: `${progressPct}%` }}
+                className={`h-full bg-[#7A1C2E] transition-all duration-300 ${
+                  isConfirmingCloudFirstBatch ? "animate-pulse" : ""
+                }`}
+                style={{
+                  width: `${isConfirmingCloudFirstBatch ? 35 : progressPct}%`,
+                }}
               />
             </div>
 
             {phase === "completed" && diagnostics.lastSaveReport && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-[#F2EEE8]">
                 <div className="bg-[#FAF8F5] rounded-xl px-3.5 py-2.5">
-                  <p className="text-[11px] text-[#6E655F]">Nuevos creados</p>
+                  <p className="text-xs text-[#6E655F]">Nuevos creados</p>
                   <p className="text-base font-mono font-semibold text-[#1E6B43] tabular-nums">
                     {diagnostics.lastSaveReport.created}
                   </p>
                 </div>
                 <div className="bg-[#FAF8F5] rounded-xl px-3.5 py-2.5">
-                  <p className="text-[11px] text-[#6E655F]">Existentes actualizados</p>
+                  <p className="text-xs text-[#6E655F]">Existentes actualizados</p>
                   <p className="text-base font-mono font-semibold text-[#171412] tabular-nums">
                     {diagnostics.lastSaveReport.updated}
                   </p>
                 </div>
                 <div className="bg-[#FAF8F5] rounded-xl px-3.5 py-2.5">
-                  <p className="text-[11px] text-[#6E655F]">Omitidos por cupo</p>
+                  <p className="text-xs text-[#6E655F]">Omitidos por cupo</p>
                   <p className="text-base font-mono font-semibold text-[#9A5B13] tabular-nums">
                     {diagnostics.lastSaveReport.skippedQuota}
                   </p>
                 </div>
                 <div className="bg-[#FAF8F5] rounded-xl px-3.5 py-2.5">
-                  <p className="text-[11px] text-[#6E655F]">Fallidos</p>
+                  <p className="text-xs text-[#6E655F]">Fallidos</p>
                   <p className="text-base font-mono font-semibold text-[#B91C1C] tabular-nums">
                     {diagnostics.lastSaveReport.failed}
                   </p>
@@ -1620,7 +1811,7 @@ export default function ImportFromOtherAppView({
                     Detener carga
                   </button>
                   <span className="text-xs text-[#6E655F]">
-                    No cierres esta ventana hasta finalizar los lotes.
+                    Cola protegida en este dispositivo: si minimizás o cerrás la app, se reanudará automáticamente.
                   </span>
                 </>
               ) : (
@@ -1666,58 +1857,119 @@ export default function ImportFromOtherAppView({
             </div>
           </div>
 
-          {/* Preview of saved rows (capped at 200 rows for crisp performance) */}
-          <div className="bg-white border border-[#E6DFD5] rounded-2xl divide-y divide-[#F2EEE8] max-h-[42vh] overflow-y-auto">
-            {completedVisibleItems.map((item, idx) => {
-              const ext = item.extracted;
-              const effective = computeEffectiveImportPrices(
-                ext,
-                importWithPrices,
-                priceImportMode,
-                retailMarginPct
-              );
-              return (
-                <div
-                  key={item.id}
-                  className={`px-4 py-2.5 flex items-center justify-between gap-3 ${
-                    item.status === "skipped" ? "opacity-55" : ""
-                  }`}
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-semibold text-[#171412] truncate">
-                      <span className="font-mono tabular-nums text-[#6E655F] mr-1.5">
-                        #{idx + 1}
-                      </span>
-                      {ext.nombre}
-                    </p>
-                    <p
-                      className={`text-[11px] truncate ${
-                        item.status === "error"
-                          ? "text-[#B91C1C]"
-                          : item.status === "done"
-                            ? "text-[#1E6B43]"
-                            : "text-[#6E655F]"
-                      }`}
-                    >
-                      {item.statusDetail || "Procesado"}
-                    </p>
-                  </div>
-                  <div className="text-right shrink-0 text-xs font-mono tabular-nums">
-                    <span className="font-semibold text-[#171412]">
-                      {importWithPrices && effective.retailPrice !== null
-                        ? formatARS(effective.retailPrice)
-                        : "Sin $"}
-                    </span>
-                    <span className="text-[#6E655F] ml-2">x{ext.cantidad}</span>
-                  </div>
-                </div>
-              );
-            })}
-            {items.length > completedVisibleItems.length && (
-              <div className="px-4 py-2.5 text-center text-[11px] text-[#6E655F] bg-[#FAF8F5]">
-                Mostrando los primeros {completedVisibleItems.length} de {items.length} artículos. Usá "Ver en Inventario" para consultar todos.
+          {/* Lightweight Paginated Queue (25 rows/page + status filter tabs) */}
+          <div className="bg-white border border-[#E6DFD5] rounded-2xl overflow-hidden">
+            <div className="px-4 py-2.5 bg-[#FAF8F5] border-b border-[#E6DFD5] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    ["errors", `Errores (${stats.error})`],
+                    ["pending", `Pendientes (${stats.pending + stats.processing})`],
+                    ["done", `Guardados (${stats.done})`],
+                    ["all", `Todos (${items.length})`],
+                  ] as Array<[QueueFilterMode, string]>
+                ).map(([tabKey, tabLabel]) => (
+                  <button
+                    key={tabKey}
+                    type="button"
+                    onClick={() => setQueueFilter(tabKey)}
+                    className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold border transition-colors tabular-nums ${
+                      queueFilter === tabKey
+                        ? "bg-[#7A1C2E] text-white border-[#7A1C2E]"
+                        : "bg-white text-[#564243] border-[#E6DFD5] hover:bg-[#F2EEE8]"
+                    }`}
+                  >
+                    {tabLabel}
+                  </button>
+                ))}
               </div>
-            )}
+              {totalQueuePages > 1 && (
+                <div className="inline-flex items-center gap-1.5 text-xs tabular-nums">
+                  <button
+                    type="button"
+                    disabled={clampedQueuePage <= 1}
+                    onClick={() => setQueuePage((p) => Math.max(1, p - 1))}
+                    aria-label="Página anterior de cola"
+                    className="min-h-[36px] min-w-[36px] rounded-lg border border-[#E6DFD5] bg-white flex items-center justify-center text-[#171412] disabled:opacity-40"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <span className="px-1.5 font-mono font-semibold text-[#171412]">
+                    {clampedQueuePage} / {totalQueuePages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={clampedQueuePage >= totalQueuePages}
+                    onClick={() =>
+                      setQueuePage((p) => Math.min(totalQueuePages, p + 1))
+                    }
+                    aria-label="Página siguiente de cola"
+                    className="min-h-[36px] min-w-[36px] rounded-lg border border-[#E6DFD5] bg-white flex items-center justify-center text-[#171412] disabled:opacity-40"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="divide-y divide-[#F2EEE8]">
+              {pagedQueueItems.map((item, localIdx) => {
+                const ext = item.extracted;
+                const effective = computeEffectiveImportPrices(
+                  ext,
+                  importWithPrices,
+                  priceImportMode,
+                  retailMarginPct,
+                  ivaMultiplier
+                );
+                const rowNumber =
+                  (clampedQueuePage - 1) * QUEUE_PAGE_SIZE + localIdx + 1;
+                return (
+                  <div
+                    key={item.id}
+                    className={`px-4 py-2.5 flex items-center justify-between gap-3 ${
+                      item.status === "skipped" ? "opacity-55" : ""
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-[#171412] truncate">
+                        <span className="font-mono tabular-nums text-[#6E655F] mr-1.5">
+                          #{rowNumber}
+                        </span>
+                        {ext.nombre}
+                      </p>
+                      <p
+                        className={`text-xs truncate ${
+                          item.status === "error"
+                            ? "text-[#B91C1C]"
+                            : item.status === "done"
+                              ? "text-[#1E6B43]"
+                              : "text-[#6E655F]"
+                        }`}
+                      >
+                        {item.status === "pending"
+                          ? item.statusDetail ||
+                            "Pendiente de envío en nube (aún no guardado)"
+                          : item.statusDetail || "Procesado"}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0 text-xs font-mono tabular-nums">
+                      <span className="font-semibold text-[#171412]">
+                        {importWithPrices && effective.retailPrice !== null
+                          ? formatARS(effective.retailPrice)
+                          : "Sin $"}
+                      </span>
+                      <span className="text-[#6E655F] ml-2">x{ext.cantidad}</span>
+                    </div>
+                  </div>
+                );
+              })}
+              {pagedQueueItems.length === 0 && (
+                <div className="px-4 py-6 text-center text-xs text-[#6E655F]">
+                  No hay artículos en esta vista.
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

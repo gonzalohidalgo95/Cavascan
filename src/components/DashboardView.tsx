@@ -30,7 +30,11 @@ import {
   Wallet,
   X,
 } from "lucide-react";
-import { calculateShiftLiveMetrics, loadActiveShift } from "../lib/cashShiftStore";
+import {
+  calculateShiftLiveMetrics,
+  calculateUnifiedShiftLiveMetrics,
+  loadActiveShift,
+} from "../lib/cashShiftStore";
 import { calculateArcaShiftLiveMetrics } from "../lib/arcaCashShiftStore";
 import type { CashShift } from "../types/cashShift";
 import type { ArcaInvoiceRecord, LedgerViewMode } from "../types/arca";
@@ -307,20 +311,17 @@ export default function DashboardView({
     return [...posSales, ...fiscalProjectedSales];
   }, [fiscalProjectedSales, ledgerMode, posSales]);
 
-  const activeShift =
-    ledgerMode === "fiscal"
-      ? activeArcaShift
-      : ledgerMode === "non_fiscal"
-        ? nonFiscalActiveShift
-        : activeArcaShift ?? nonFiscalActiveShift;
+  const activeShift = nonFiscalActiveShift ?? activeArcaShift;
 
   const activeShiftMetrics = useMemo(() => {
     if (!activeShift) return null;
-    if (ledgerMode === "fiscal" || (ledgerMode === "combined" && activeShift === activeArcaShift)) {
-      return calculateArcaShiftLiveMetrics(activeShift, arcaInvoices);
-    }
-    return calculateShiftLiveMetrics(activeShift, posSales);
-  }, [activeArcaShift, activeShift, arcaInvoices, ledgerMode, posSales]);
+    return calculateUnifiedShiftLiveMetrics(
+      activeShift,
+      posSales,
+      arcaInvoices,
+      ledgerMode
+    );
+  }, [activeShift, arcaInvoices, ledgerMode, posSales]);
 
   const now = useMemo(
     () => new Date(),

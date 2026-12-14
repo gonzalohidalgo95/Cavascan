@@ -830,11 +830,7 @@ function AuthenticatedCavaScanApp() {
     "switchLedgerView",
     isSuperAdmin
   );
-  const effectiveLedgerMode: "fiscal" | "non_fiscal" | "combined" = isMobileViewport
-    ? "combined"
-    : !canSwitchLedgerView
-      ? "fiscal"
-      : ledgerMode;
+  const effectiveLedgerMode: "fiscal" | "non_fiscal" | "combined" = ledgerMode;
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -847,29 +843,29 @@ function AuthenticatedCavaScanApp() {
 
   useEffect(() => {
     const handlePcLedgerShortcuts = (e: KeyboardEvent) => {
-      if (isMobileViewport || !canSwitchLedgerView) return;
       if (!e.altKey || e.ctrlKey || e.metaKey) return;
-      const key = e.key.toLowerCase();
-      if (key === "b") {
+      const key = (e.key || "").toLowerCase();
+      const code = e.code;
+      if (key === "b" || code === "KeyB") {
         e.preventDefault();
         setLedgerMode("fiscal");
         setSyncStatus("saved");
-        setSyncMessage("Vista PC: Solo Fiscal / Blanco (AFIP)");
-      } else if (key === "n") {
+        setSyncMessage("Caja y Sistema: Modo Fiscal ARCA (Alt+B)");
+      } else if (key === "n" || code === "KeyN") {
         e.preventDefault();
         setLedgerMode("non_fiscal");
         setSyncStatus("saved");
-        setSyncMessage("Vista PC: Solo No Fiscal");
-      } else if (key === "t") {
+        setSyncMessage("Caja y Sistema: Modo No Fiscal (Alt+N)");
+      } else if (key === "t" || code === "KeyT") {
         e.preventDefault();
         setLedgerMode("combined");
         setSyncStatus("saved");
-        setSyncMessage("Vista PC: Combinado (Fiscal + No Fiscal)");
+        setSyncMessage("Caja y Sistema: Modo Consolidado Total (Alt+T)");
       }
     };
     window.addEventListener("keydown", handlePcLedgerShortcuts);
     return () => window.removeEventListener("keydown", handlePcLedgerShortcuts);
-  }, [canSwitchLedgerView, isMobileViewport]);
+  }, []);
   const isPdfArticleImportDisabled = Boolean(
     globalConfig.disablePdfArticleImportGlobal || tenantEntitlement?.disablePdfArticleImport
   );
@@ -5783,6 +5779,18 @@ function AuthenticatedCavaScanApp() {
     []
   );
 
+  const persistLocalArcaCashShifts = useCallback(
+    (uid: string, nextList: CashShift[]) => {
+      arcaCashShiftsRef.current = nextList;
+      setArcaCashShifts(nextList);
+      void saveLocalErpSnapshot(uid, "arcaCashShifts", nextList);
+      const { activeShift, closedShifts } = splitActiveAndClosedArcaCashShifts(nextList);
+      saveActiveArcaShift(uid, activeShift);
+      saveArcaShiftsHistory(uid, closedShifts);
+    },
+    []
+  );
+
   const handleOpenCashShift = useCallback(
     async (params: {
       shiftName: string;
@@ -5841,7 +5849,9 @@ function AuthenticatedCavaScanApp() {
     }): Promise<CashShift | null> => {
       const uid = tenantUid;
       if (!uid) return null;
-      const currentOpen = cashShiftsRef.current.find((s) => s.status === "open");
+      const currentOpen =
+        cashShiftsRef.current.find((s) => s.status === "open") ||
+        arcaCashShiftsRef.current.find((s) => s.status === "open");
       if (!currentOpen) return null;
 
       const resMov = appendMovementToCashShift(currentOpen, {
@@ -5855,6 +5865,12 @@ function AuthenticatedCavaScanApp() {
         s.id === updatedShift.id ? updatedShift : s
       );
       persistLocalCashShifts(uid, nextList);
+      if (arcaCashShiftsRef.current.some((s) => s.id === updatedShift.id)) {
+        persistLocalArcaCashShifts(
+          uid,
+          arcaCashShiftsRef.current.map((s) => (s.id === updatedShift.id ? updatedShift : s))
+        );
+      }
 
       const res = await enqueueAndExecuteSyncOp({
         tenantUid: uid,
@@ -5875,7 +5891,7 @@ function AuthenticatedCavaScanApp() {
       );
       return updatedShift;
     },
-    [persistLocalCashShifts, tenantUid]
+    [persistLocalArcaCashShifts, persistLocalCashShifts, tenantUid]
   );
 
   const handleCloseCashShift = useCallback(
@@ -5886,7 +5902,9 @@ function AuthenticatedCavaScanApp() {
     }): Promise<CashShift | null> => {
       const uid = tenantUid;
       if (!uid) return null;
-      const currentOpen = cashShiftsRef.current.find((s) => s.status === "open");
+      const currentOpen =
+        cashShiftsRef.current.find((s) => s.status === "open") ||
+        arcaCashShiftsRef.current.find((s) => s.status === "open");
       if (!currentOpen) return null;
 
       const closedByName =
@@ -5895,12 +5913,40 @@ function AuthenticatedCavaScanApp() {
         userRef.current?.email ||
         currentOpen.operatorName;
 
+      const convertedArca: PosSale[] = arcaInvoicesRef.current.map((inv) => ({
+        id: inv.id,
+        tenantUid: inv.ownerId || "default",
+        ticketNumber: inv.cbteNumero || 0,
+        customerName: inv.customerName || "Consumidor Final",
+        subtotal: inv.subtotal || inv.total,
+        discount: inv.adjustmentAmount || 0,
+        total: inv.total,
+        paymentMethod: inv.paymentMethod || "Efectivo",
+        payments: inv.payments || [{ method: inv.paymentMethod || "Efectivo", amount: inv.total }],
+        status: inv.status === "credited" ? ("voided" as const) : ("completed" as const),
+        createdAt: inv.createdAt,
+        operatorName: "Cajero",
+        items: inv.items || [],
+        notes: inv.cbteFormatted || "",
+        adjustmentAmount: inv.adjustmentAmount || 0,
+        adjustmentLabel: inv.adjustmentLabel || "",
+        paidAmount: inv.total,
+        changeAmount: 0,
+        cashTendered: inv.total,
+        changeDue: 0,
+        isSyncPending: false,
+        updatedAt: inv.createdAt,
+        stockUpdated: true,
+      }));
+
+      const unifiedSales = [...posSalesRef.current, ...convertedArca];
+
       const closedShift = buildClosedCashShiftRecord({
         shift: currentOpen,
         countedCash: params.countedCash,
         closingNotes: params.closingNotes,
         denominationBreakdown: params.denominationBreakdown,
-        currentSales: posSalesRef.current,
+        currentSales: unifiedSales,
         closedByUid: userUid || undefined,
         closedByName,
       });
@@ -5910,6 +5956,12 @@ function AuthenticatedCavaScanApp() {
         s.id === closedShift.id ? closedShift : s
       );
       persistLocalCashShifts(uid, nextList);
+      if (arcaCashShiftsRef.current.some((s) => s.id === closedShift.id)) {
+        persistLocalArcaCashShifts(
+          uid,
+          arcaCashShiftsRef.current.map((s) => (s.id === closedShift.id ? closedShift : s))
+        );
+      }
 
       const res = await enqueueAndExecuteSyncOp({
         tenantUid: uid,
@@ -5930,7 +5982,7 @@ function AuthenticatedCavaScanApp() {
       );
       return closedShift;
     },
-    [persistLocalCashShifts, tenantSession?.employeeRecord?.displayName, tenantUid, userUid]
+    [persistLocalArcaCashShifts, persistLocalCashShifts, tenantSession?.employeeRecord?.displayName, tenantUid, userUid]
   );
 
   const handleDeleteCashShift = useCallback(
@@ -5956,18 +6008,6 @@ function AuthenticatedCavaScanApp() {
       );
     },
     [isEmployee, persistLocalCashShifts, tenantUid]
-  );
-
-  const persistLocalArcaCashShifts = useCallback(
-    (uid: string, nextList: CashShift[]) => {
-      arcaCashShiftsRef.current = nextList;
-      setArcaCashShifts(nextList);
-      void saveLocalErpSnapshot(uid, "arcaCashShifts", nextList);
-      const { activeShift, closedShifts } = splitActiveAndClosedArcaCashShifts(nextList);
-      saveActiveArcaShift(uid, activeShift);
-      saveArcaShiftsHistory(uid, closedShifts);
-    },
-    []
   );
 
   const handleOpenArcaCashShift = useCallback(
@@ -6521,9 +6561,16 @@ function AuthenticatedCavaScanApp() {
   }
 
   const showAppShell = Boolean(user && tenantSessionReady && tenantAccess.allowed);
+  const isPosFixedViewport = showAppShell && activeTab === "pos" && canUsePos;
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#fbf9f6] text-[#171412]">
+    <div
+      className={`${
+        isPosFixedViewport
+          ? "lg:h-screen lg:overflow-hidden min-h-screen"
+          : "min-h-screen"
+      } flex flex-col bg-[#fbf9f6] text-[#171412]`}
+    >
       {/* PC Desktop Fixed Left Sidebar (lg+ when authenticated & allowed, retractable) */}
       {showAppShell && (
         <aside
@@ -7371,7 +7418,7 @@ function AuthenticatedCavaScanApp() {
                 </span>
                 <span
                   className={`font-semibold ${
-                    syncStatus === "error"
+                    syncStatus === "error" && isSuperAdmin
                       ? "text-[#B91C1C]"
                       : syncStatus === "saving"
                         ? "text-[#7A1C2E]"
@@ -7380,7 +7427,7 @@ function AuthenticatedCavaScanApp() {
                 >
                   {syncStatus === "saving"
                     ? "GUARDANDO"
-                    : syncStatus === "error"
+                    : syncStatus === "error" && isSuperAdmin
                       ? "ERROR"
                       : "SYNC"}
                 </span>
@@ -7398,7 +7445,11 @@ function AuthenticatedCavaScanApp() {
       )}
 
       <div
-        className={`flex flex-col min-h-screen transition-[padding] duration-200 ease-out ${
+        className={`flex flex-col ${
+          isPosFixedViewport
+            ? "lg:h-full lg:min-h-0 lg:overflow-hidden min-h-screen"
+            : "min-h-screen"
+        } transition-[padding] duration-200 ease-out ${
           showAppShell && !sidebarCollapsed ? "lg:pl-64" : "lg:pl-0"
         }`}
       >
@@ -7439,20 +7490,36 @@ function AuthenticatedCavaScanApp() {
                   <span>Guardando en Firestore...</span>
                 </span>
               ) : syncStatus === "error" ? (
-                <span className="inline-flex items-center gap-1.5 text-xs text-[#B91C1C] font-medium truncate">
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">{syncMessage || "Error de guardado"}</span>
-                  {syncQuotaExceeded && (
-                    <a
-                      href={FIRESTORE_UPGRADE_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="underline font-semibold text-[#7A1C2E] shrink-0"
+                isSuperAdmin ? (
+                  <span
+                    className="relative group inline-flex items-center gap-1.5 text-xs text-[#B91C1C] cursor-help shrink-0"
+                    title={syncMessage || "Error de guardado"}
+                    aria-label={syncMessage || "Error de guardado"}
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 text-[#B91C1C]" />
+                    {syncQuotaExceeded && (
+                      <a
+                        href={FIRESTORE_UPGRADE_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline font-semibold text-[#7A1C2E] shrink-0 text-[11px]"
+                      >
+                        Ampliar
+                      </a>
+                    )}
+                    <span
+                      role="tooltip"
+                      className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-0 top-full mt-2 z-50 w-max max-w-xs px-2.5 py-1.5 rounded-lg bg-[#171412] text-white text-[11px] font-medium shadow-lg whitespace-normal"
                     >
-                      Ampliar
-                    </a>
-                  )}
-                </span>
+                      {syncMessage || "Error de guardado en Firestore"}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 text-xs text-[#1E6B43] font-mono whitespace-nowrap">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#1E6B43]" />
+                    <span>Nube sincronizada</span>
+                  </span>
+                )
               ) : syncStatus === "saved" ? (
                 <span className="inline-flex items-center gap-1.5 text-xs text-[#1E6B43] font-medium truncate">
                   <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
@@ -7868,12 +7935,20 @@ function AuthenticatedCavaScanApp() {
 
       {/* Main Content Viewport */}
       <main
-        className={`flex-1 w-full mx-auto px-4 sm:px-6 py-5 pb-24 md:pb-10 ${
+        className={`flex-1 w-full mx-auto px-4 sm:px-6 ${
           showAppShell
-            ? sidebarCollapsed
-              ? "lg:pt-20 lg:px-8 max-w-[1920px]"
-              : "lg:pt-20 lg:px-7 max-w-[1720px]"
-            : "max-w-7xl"
+            ? isPosFixedViewport
+              ? `py-3 pb-20 md:pb-6 lg:pt-[70px] lg:pb-2.5 lg:min-h-0 lg:overflow-hidden lg:flex lg:flex-col ${
+                  sidebarCollapsed
+                    ? "lg:px-6 max-w-[1920px]"
+                    : "lg:px-5 max-w-[1720px]"
+                }`
+              : `py-5 pb-24 md:pb-10 ${
+                  sidebarCollapsed
+                    ? "lg:pt-20 lg:px-8 max-w-[1920px]"
+                    : "lg:pt-20 lg:px-7 max-w-[1720px]"
+                }`
+            : "py-5 pb-24 md:pb-10 max-w-7xl"
         }`}
       >
         {!authReady || (user && !tenantSessionReady) ? (
@@ -8252,20 +8327,29 @@ function AuthenticatedCavaScanApp() {
                     <span>Guardando en Firestore...</span>
                   </span>
                 ) : syncStatus === "error" ? (
-                  <span className="inline-flex flex-wrap items-center gap-1.5 text-[#B91C1C] font-medium">
-                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                    <span>{syncMessage || "Error de guardado en la nube"}</span>
-                    {syncQuotaExceeded && (
-                      <a
-                        href={FIRESTORE_UPGRADE_URL}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="underline font-semibold text-[#7A1C2E] hover:text-[#9E2A3F]"
-                      >
-                        Ampliar plan en Firebase
-                      </a>
-                    )}
-                  </span>
+                  isSuperAdmin ? (
+                    <span
+                      className="inline-flex items-center gap-1.5 text-[#B91C1C] font-medium"
+                      title={syncMessage || "Error de guardado en la nube"}
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      {syncQuotaExceeded && (
+                        <a
+                          href={FIRESTORE_UPGRADE_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline font-semibold text-[#7A1C2E] hover:text-[#9E2A3F]"
+                        >
+                          Ampliar plan en Firebase
+                        </a>
+                      )}
+                    </span>
+                  ) : (
+                    <span className="truncate">
+                      Sesión activa: <strong className="text-[#171412] font-medium">{user?.email}</strong>
+                      {isEmployee && " (Empleado)"}
+                    </span>
+                  )
                 ) : syncStatus === "saved" ? (
                   <span className="inline-flex items-center gap-1.5 text-[#1E6B43] font-medium">
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
@@ -8384,7 +8468,13 @@ function AuthenticatedCavaScanApp() {
                       Solo lectura (Empleado)
                     </span>
                   </div>
-                ) : (
+                ) : !(
+                  articlesSubTab === "import_file" &&
+                  (listImport.phase === "configure_pdf" ||
+                    listImport.phase === "extracting" ||
+                    listImport.phase === "review" ||
+                    listImport.phase === "importing")
+                ) ? (
                   <div className="bg-white border border-[#E6DFD5] rounded-2xl p-2 flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
@@ -8451,7 +8541,7 @@ function AuthenticatedCavaScanApp() {
                       </button>
                     )}
                   </div>
-                )}
+                ) : null}
 
                 {!isEmployee && articlesSubTab === "manual" && (
                   <ManualArticleView
@@ -8541,6 +8631,10 @@ function AuthenticatedCavaScanApp() {
                       onChangeReplaceExistingImages={listImport.setReplaceExistingImages}
                       duplicateMode={listImport.duplicateMode}
                       onChangeDuplicateMode={listImport.setDuplicateMode}
+                      ivaAdjustmentMode={listImport.ivaAdjustmentMode}
+                      onChangeIvaAdjustmentMode={listImport.setIvaAdjustmentMode}
+                      autoResumingQueue={listImport.autoResumingQueue}
+                      existingWines={wines}
                       onStartFile={(file, opts) => {
                         if (
                           tenantUid &&
@@ -8833,10 +8927,10 @@ function AuthenticatedCavaScanApp() {
                     user?.email ||
                     "Cajero"
                   }
-                  activeCashShift={activeCashShift}
-                  cashShiftsHistory={closedCashShifts}
-                  activeArcaCashShift={activeArcaCashShift}
-                  arcaCashShiftsHistory={closedArcaCashShifts}
+                  activeCashShift={activeCashShift ?? activeArcaCashShift}
+                  cashShiftsHistory={closedCashShifts.length > 0 ? closedCashShifts : closedArcaCashShifts}
+                  activeArcaCashShift={activeArcaCashShift ?? activeCashShift}
+                  arcaCashShiftsHistory={closedArcaCashShifts.length > 0 ? closedArcaCashShifts : closedCashShifts}
                   canDeleteShiftHistory={!isEmployee}
                   onOpenCashShift={handleOpenCashShift}
                   onRecordCashMovement={handleRecordCashMovement}
@@ -8904,10 +8998,10 @@ function AuthenticatedCavaScanApp() {
                     user?.email ||
                     "Cajero"
                   }
-                  activeCashShift={activeCashShift}
-                  cashShiftsHistory={closedCashShifts}
-                  activeArcaCashShift={activeArcaCashShift}
-                  arcaCashShiftsHistory={closedArcaCashShifts}
+                  activeCashShift={activeCashShift ?? activeArcaCashShift}
+                  cashShiftsHistory={closedCashShifts.length > 0 ? closedCashShifts : closedArcaCashShifts}
+                  activeArcaCashShift={activeArcaCashShift ?? activeCashShift}
+                  arcaCashShiftsHistory={closedArcaCashShifts.length > 0 ? closedArcaCashShifts : closedCashShifts}
                   canDeleteShiftHistory={!isEmployee}
                   onOpenCashShift={handleOpenCashShift}
                   onRecordCashMovement={handleRecordCashMovement}
@@ -8997,8 +9091,8 @@ function AuthenticatedCavaScanApp() {
                   arcaInvoices={arcaInvoices}
                   arcaContingencyList={arcaContingencyList}
                   ticketTemplate={posConfig}
-                  activeArcaCashShift={activeArcaCashShift}
-                  arcaCashShiftsHistory={closedArcaCashShifts}
+                  activeArcaCashShift={activeArcaCashShift ?? activeCashShift}
+                  arcaCashShiftsHistory={closedArcaCashShifts.length > 0 ? closedArcaCashShifts : closedCashShifts}
                   canConfigure={canConfigureArca && !isEmployee}
                   canCreditNote={canCreditNoteArca}
                   canCashShift={canCashShiftArca}
@@ -9772,6 +9866,10 @@ function AuthenticatedCavaScanApp() {
           onChangeReplaceExistingImages={listImport.setReplaceExistingImages}
           duplicateMode={listImport.duplicateMode}
           onChangeDuplicateMode={listImport.setDuplicateMode}
+          ivaAdjustmentMode={listImport.ivaAdjustmentMode}
+          onChangeIvaAdjustmentMode={listImport.setIvaAdjustmentMode}
+          autoResumingQueue={listImport.autoResumingQueue}
+          existingWines={wines}
           onStartFile={(file, opts) => {
             if (
               tenantUid &&

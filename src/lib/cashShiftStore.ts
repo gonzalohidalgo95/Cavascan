@@ -6,6 +6,7 @@ import type {
   CashShiftPaymentSummary,
 } from "../types/cashShift";
 import type { PosSale } from "../types/wine";
+import type { ArcaInvoiceRecord } from "../types/arca";
 
 export const AR_DENOMINATIONS = [
   { key: "b20000" as const, label: "$20.000", value: 20000 },
@@ -235,6 +236,57 @@ export function calculateShiftLiveMetrics(
     netMovements,
     expectedCash,
   };
+}
+
+export function calculateUnifiedShiftLiveMetrics(
+  shift: CashShift,
+  sales: PosSale[],
+  arcaInvoices: ArcaInvoiceRecord[],
+  ledgerMode: "fiscal" | "non_fiscal" | "combined"
+): {
+  summary: CashShiftPaymentSummary;
+  totalCashIn: number;
+  totalCashOut: number;
+  netMovements: number;
+  expectedCash: number;
+} {
+  let targetSales: PosSale[] = [];
+  const convertedArca: PosSale[] = arcaInvoices.map((inv) => ({
+    id: inv.id,
+    tenantUid: inv.ownerId || "default",
+    ticketNumber: inv.cbteNumero || 0,
+    customerName: inv.customerName || "Consumidor Final",
+    subtotal: inv.subtotal || inv.total,
+    discount: inv.adjustmentAmount || 0,
+    total: inv.total,
+    paymentMethod: inv.paymentMethod || "Efectivo",
+    payments: inv.payments || [{ method: inv.paymentMethod || "Efectivo", amount: inv.total }],
+    status: inv.status === "credited" ? ("voided" as const) : ("completed" as const),
+    createdAt: inv.createdAt,
+    operatorName: "Cajero",
+    items: inv.items || [],
+    notes: inv.cbteFormatted || "",
+    adjustmentAmount: inv.adjustmentAmount || 0,
+    adjustmentLabel: inv.adjustmentLabel || "",
+    paidAmount: inv.total,
+    changeAmount: 0,
+    cashTendered: inv.total,
+    changeDue: 0,
+    isSyncPending: false,
+    updatedAt: inv.createdAt,
+    stockUpdated: true,
+  }));
+
+  if (ledgerMode === "fiscal") {
+    targetSales = convertedArca;
+  } else if (ledgerMode === "non_fiscal") {
+    targetSales = sales;
+  } else {
+    // combined (Alt+T)
+    targetSales = [...sales, ...convertedArca];
+  }
+
+  return calculateShiftLiveMetrics(shift, targetSales);
 }
 
 export function createOpenCashShiftRecord(params: {

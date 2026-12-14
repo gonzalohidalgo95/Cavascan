@@ -1300,6 +1300,9 @@
         "limite_ventas_mes": { "type": "integer" },
         "limite_empleados": { "type": "integer" },
         "limite_escaneos_mes": { "type": "integer" },
+        "compartirEnGlobal": { "type": "boolean" },
+        "maxArticulosImportacion": { "type": "integer" },
+        "maxEscriturasDia": { "type": "integer" },
         "disablePdfArticleImport": { "type": "boolean" },
         "disablePhotoPurchaseImport": { "type": "boolean" },
         "disableGlobalCatalog": { "type": "boolean" },
@@ -2125,6 +2128,23 @@
         "actualizadoEn": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "archivo", "estado", "total", "procesados", "errores", "ultimoLote", "creadoEn", "actualizadoEn"]
+    },
+    "SuperadminAuditLog": {
+      "title": "SuperadminAuditLog",
+      "description": "Append-only global catalog moderation audit log created strictly by Super-Admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "action": {
+          "type": "string",
+          "enum": ["approve_proposal", "batch_approve_proposals", "reject_proposal", "edit_approve_proposal", "merge_global_articles", "resolve_report"]
+        },
+        "targetId": { "type": "string", "maxLength": 200 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorUid", "action", "targetId", "summary", "createdAt"]
     }
   },
   "firestore": {
@@ -2359,6 +2379,10 @@
     "/comercios/{comercioId}/importaciones/{importId}": {
       "schema": { "$ref": "#/entities/ComercioImportacion" },
       "description": "Resumable bulk import checkpoints isolated strictly to comercio members"
+    },
+    "/superadminAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/SuperadminAuditLog" },
+      "description": "Append-only moderation audit log readable and writable strictly by Super-Admin"
     }
   }
 }

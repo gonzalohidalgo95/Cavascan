@@ -940,6 +940,9 @@ export interface BulkFirestoreWineSaveProgress {
   batchIndex: number;
   totalBatches: number;
   label?: string;
+  stage?: "preparing" | "committing" | "confirmed";
+  inFlightCount?: number;
+  committedIdsChunk?: string[];
 }
 
 export interface BulkFirestoreWineSaveResult {
@@ -963,7 +966,9 @@ export async function bulkSaveImportedWinesToFirestore(
     completed: 0,
     total,
     batchIndex: 0,
-    totalBatches: Math.max(1, Math.ceil(total / 250)),
+    totalBatches: Math.max(1, Math.ceil(total / 100)),
+    stage: "preparing",
+    inFlightCount: Math.min(100, total),
     label: `Preparando ${total} artículos para guardado masivo...`,
   });
 
@@ -1054,7 +1059,7 @@ export async function bulkSaveImportedWinesToFirestore(
     }
   }
 
-  const CHUNK_SIZE = 250;
+  const CHUNK_SIZE = 100;
   const totalBatches = Math.max(1, Math.ceil(ops.length / CHUNK_SIZE));
   const createdIds: string[] = [];
   const updatedIds: string[] = [];
@@ -1075,7 +1080,9 @@ export async function bulkSaveImportedWinesToFirestore(
       total: ops.length,
       batchIndex: bIdx + 1,
       totalBatches,
-      label: `Guardando lote ${bIdx + 1} de ${totalBatches} (${Math.min(ops.length, (bIdx + 1) * CHUNK_SIZE)}/${ops.length})...`,
+      stage: "committing",
+      inFlightCount: chunk.length,
+      label: `Confirmando escritura en nube — lote ${bIdx + 1} de ${totalBatches} (${chunk.length} ítems en envío)...`,
     });
 
     try {
@@ -1090,17 +1097,29 @@ export async function bulkSaveImportedWinesToFirestore(
       }
       await batch.commit();
 
+      const committedIdsChunk: string[] = [];
       for (const op of chunk) {
         if (op.kind === "create") createdIds.push(op.id);
         else updatedIds.push(op.id);
         if (op.stockPayload) stockSyncPayloads.push(op.stockPayload);
+        committedIdsChunk.push(op.id);
       }
       completed += chunk.length;
+      onProgress?.({
+        completed,
+        total: ops.length,
+        batchIndex: bIdx + 1,
+        totalBatches,
+        stage: "confirmed",
+        committedIdsChunk,
+        label: `Lote ${bIdx + 1} de ${totalBatches} confirmado (${completed}/${ops.length} guardados).`,
+      });
     } catch (chunkErr) {
       if (isFirestoreOfflineError(chunkErr) || isFirestoreQuotaError(chunkErr)) {
         throw chunkErr;
       }
       // Fallback for a single bad doc in this batch: commit each item cleanly to isolate failures
+      const fallbackCommittedIds: string[] = [];
       for (const op of chunk) {
         try {
           const ref = doc(db, "wines", op.id);
@@ -1114,6 +1133,7 @@ export async function bulkSaveImportedWinesToFirestore(
           if (op.kind === "create") createdIds.push(op.id);
           else updatedIds.push(op.id);
           if (op.stockPayload) stockSyncPayloads.push(op.stockPayload);
+          fallbackCommittedIds.push(op.id);
         } catch (singleErr) {
           failedIds.push({
             id: op.id,
@@ -1127,6 +1147,15 @@ export async function bulkSaveImportedWinesToFirestore(
           completed += 1;
         }
       }
+      onProgress?.({
+        completed,
+        total: ops.length,
+        batchIndex: bIdx + 1,
+        totalBatches,
+        stage: "confirmed",
+        committedIdsChunk: fallbackCommittedIds,
+        label: `Lote ${bIdx + 1} de ${totalBatches} procesado (${completed}/${ops.length}).`,
+      });
     }
   }
 
@@ -1135,6 +1164,7 @@ export async function bulkSaveImportedWinesToFirestore(
     total: ops.length,
     batchIndex: totalBatches,
     totalBatches,
+    stage: "confirmed",
     label: "Guardado finalizado.",
   });
 

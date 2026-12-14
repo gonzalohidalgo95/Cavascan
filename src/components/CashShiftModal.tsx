@@ -8,7 +8,6 @@ import {
   Minus,
   Printer,
   X,
-  FileText,
   Clock,
   User,
   Trash2,
@@ -28,7 +27,7 @@ import { formatARS } from "../lib/storage";
 import {
   AR_DENOMINATIONS,
   calculateDenominationsTotal,
-  calculateShiftLiveMetrics,
+  calculateUnifiedShiftLiveMetrics,
   closeCashShift,
   deleteHistoricalShift,
   loadActiveShift,
@@ -36,7 +35,6 @@ import {
   openCashShift,
   recordCashMovement,
 } from "../lib/cashShiftStore";
-import { calculateArcaShiftLiveMetrics } from "../lib/arcaCashShiftStore";
 import type { ArcaInvoiceRecord } from "../types/arca";
 
 interface CashShiftModalProps {
@@ -47,9 +45,10 @@ interface CashShiftModalProps {
   sales: PosSale[];
   arcaInvoices?: ArcaInvoiceRecord[];
   isFiscal?: boolean;
+  ledgerMode?: "fiscal" | "non_fiscal" | "combined";
   scopeSwitcher?: {
-    value: "fiscal" | "non_fiscal";
-    onChange: (next: "fiscal" | "non_fiscal") => void;
+    value: "fiscal" | "non_fiscal" | "combined";
+    onChange: (next: "fiscal" | "non_fiscal" | "combined") => void;
   };
   ticketTemplate: PosTicketTemplate;
   onShiftStateChanged?: () => void;
@@ -86,6 +85,7 @@ export default function CashShiftModal({
   sales,
   arcaInvoices = [],
   isFiscal = false,
+  ledgerMode,
   scopeSwitcher,
   ticketTemplate,
   onShiftStateChanged,
@@ -170,14 +170,18 @@ export default function CashShiftModal({
     }
   }, [controlledShiftsHistory, defaultOperatorName, isControlledActive, isOpen, tenantUid]);
 
-  // Live Metrics for active shift
+  const effectiveLedgerMode = ledgerMode || (isFiscal ? "fiscal" : "non_fiscal");
+
+  // Live Metrics for active shift based on ledgerMode
   const liveMetrics = useMemo(() => {
     if (!activeShift) return null;
-    if (isFiscal) {
-      return calculateArcaShiftLiveMetrics(activeShift, arcaInvoices);
-    }
-    return calculateShiftLiveMetrics(activeShift, sales);
-  }, [activeShift, arcaInvoices, isFiscal, sales]);
+    return calculateUnifiedShiftLiveMetrics(
+      activeShift,
+      sales,
+      arcaInvoices,
+      effectiveLedgerMode
+    );
+  }, [activeShift, arcaInvoices, effectiveLedgerMode, sales]);
 
   // Effective counted cash in closing screen
   const computedCountedCash = useMemo(() => {
@@ -351,9 +355,11 @@ export default function CashShiftModal({
                   id="cash-shift-modal-title"
                   className="text-base sm:text-lg font-bold text-[#171412]"
                 >
-                  {isFiscal
-                    ? "Caja Fiscal AFIP / ARCA"
-                    : "Control de Caja y Arqueo de Turno"}
+                  {effectiveLedgerMode === "fiscal"
+                    ? "Caja y Arqueo · Modo Fiscal (Alt+B)"
+                    : effectiveLedgerMode === "combined"
+                      ? "Caja y Arqueo · Modo Consolidado (Alt+T)"
+                      : "Caja y Arqueo · Modo No Fiscal (Alt+N)"}
                 </h2>
                 <span className="text-[11px] font-medium bg-[#E6DFD5] text-[#57534E] px-2 py-0.5 rounded-full">
                   Opcional
@@ -366,9 +372,11 @@ export default function CashShiftModal({
                 )}
               </div>
               <p className="text-xs text-[#6E655F]">
-                {isFiscal
-                  ? "Arqueo exclusivo de comprobantes autorizados AFIP (aislado de tickets internos)."
-                  : "Auditoría de efectivo, cobros del turno, entradas/salidas y cálculo de sobrante/faltante."}
+                {effectiveLedgerMode === "fiscal"
+                  ? "Arqueo exclusivo de facturación AFIP/ARCA según atajo Alt+B."
+                  : effectiveLedgerMode === "combined"
+                    ? "Arqueo consolidado (No Fiscal + Fiscal) según atajo Alt+T."
+                    : "Arqueo de ventas no fiscales según atajo Alt+N."}
               </p>
               {scopeSwitcher && (
                 <div className="mt-2 inline-flex items-center p-0.5 rounded-xl bg-white border border-[#E6DFD5] gap-1">
@@ -381,7 +389,7 @@ export default function CashShiftModal({
                         : "text-[#6E655F] hover:text-[#171412]"
                     }`}
                   >
-                    Caja No Fiscal
+                    No Fiscal (Alt+N)
                   </button>
                   <button
                     type="button"
@@ -392,7 +400,18 @@ export default function CashShiftModal({
                         : "text-[#6E655F] hover:text-[#171412]"
                     }`}
                   >
-                    Caja Fiscal AFIP
+                    Fiscal AFIP (Alt+B)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => scopeSwitcher.onChange("combined")}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                      scopeSwitcher.value === "combined"
+                        ? "bg-purple-700 text-white"
+                        : "text-[#6E655F] hover:text-[#171412]"
+                    }`}
+                  >
+                    Combinado (Alt+T)
                   </button>
                 </div>
               )}
@@ -504,7 +523,7 @@ export default function CashShiftModal({
                     onSubmit={handleOpenShiftSubmit}
                     className="p-5 bg-white rounded-xl border border-[#E6DFD5] space-y-4"
                   >
-                    <h3 className="text-sm font-bold text-[#171412] uppercase tracking-wider text-[#7A1C2E]">
+                    <h3 className="text-sm font-bold uppercase tracking-wider text-[#7A1C2E]">
                       Iniciar Nuevo Turno de Caja
                     </h3>
 
@@ -1123,7 +1142,7 @@ export default function CashShiftModal({
                 onSubmit={handleRecordMovementSubmit}
                 className="p-5 bg-white rounded-xl border border-[#E6DFD5] space-y-4"
               >
-                <h3 className="text-sm font-bold text-[#171412] uppercase tracking-wider text-[#7A1C2E]">
+                <h3 className="text-sm font-bold uppercase tracking-wider text-[#7A1C2E]">
                   Registrar Movimiento de Efectivo en Caja
                 </h3>
 

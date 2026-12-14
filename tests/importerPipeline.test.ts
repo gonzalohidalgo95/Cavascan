@@ -13,9 +13,17 @@ import {
 import {
   buildComercioArticuloWritePayload,
   buildDeterministicImportArticleId,
+  clearActiveImportQueue,
+  loadActiveImportQueue,
   MAX_WRITE_BATCH_DOCS,
+  saveActiveImportQueue,
+  SERIAL_WRITE_CHUNK_DOCS,
 } from "../src/lib/importer/batchWriter";
 import { classifyKnownColumnHeader } from "../src/lib/importer/columnMapper";
+import {
+  computeEffectiveImportPrices,
+  getIvaMultiplier,
+} from "../src/hooks/useListImport";
 import type { WineItem } from "../src/types/wine";
 
 describe("importer pipeline (browser-first, 0 AI)", () => {
@@ -255,5 +263,91 @@ describe("importer pipeline (browser-first, 0 AI)", () => {
     expect(writePayload.eanUnidad).toBe("0075678164125");
     expect(writePayload.precioMinorista).toBe(15000);
     expect(writePayload.cosecha).toBe("2022");
+  });
+
+  it("scales unit/box cost and margin prices by IVA multiplier accurately", () => {
+    expect(getIvaMultiplier("included")).toBe(1);
+    expect(getIvaMultiplier("add_21")).toBe(1.21);
+    expect(getIvaMultiplier("add_10_5")).toBe(1.105);
+
+    const effective = computeEffectiveImportPrices(
+      {
+        nombre: "Casa Ambrosía Malbec",
+        bodega: "Casa Ambrosía",
+        varietal: "Malbec",
+        tipo: "Tinto",
+        cosecha: "",
+        region: "Mendoza",
+        volumen: "750 ml",
+        costo: 10000,
+        precio: 12000,
+        unidadesPorCaja: 6,
+        cantidad: 6,
+        notas: "",
+      },
+      true,
+      "cost_plus_margin",
+      30,
+      1.21
+    );
+
+    expect(effective.costo).toBe(12100);
+    expect(effective.costoCaja).toBe(72600);
+    expect(effective.retailPrice).toBe(Math.round(12100 * 1.3));
+    expect(effective.isCalculatedFromCost).toBe(true);
+  });
+
+  it("persists and clears active mobile import queues without duplicating committed IDs", async () => {
+    expect(SERIAL_WRITE_CHUNK_DOCS).toBe(100);
+
+    const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+    const store = new Map<string, string>();
+    (globalThis as { localStorage: Storage }).localStorage = {
+      get length() {
+        return store.size;
+      },
+      clear: () => store.clear(),
+      getItem: (k: string) => store.get(k) ?? null,
+      key: (i: number) => Array.from(store.keys())[i] ?? null,
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+    };
+
+    try {
+      await saveActiveImportQueue({
+        importId: "imp_test_123",
+        archivo: "lista_dic.pdf",
+        comercioId: "tenant_1",
+        entries: [],
+        nextBatchIndex: 0,
+        sinCambios: 0,
+        descartados: 0,
+        createdIds: ["art_1"],
+        updatedIds: [],
+        committedWineIds: ["art_1"],
+        queueMode: "active",
+        savedAt: Date.now(),
+      });
+
+      const loaded = await loadActiveImportQueue("tenant_1");
+      expect(loaded).not.toBeNull();
+      expect(loaded?.importId).toBe("imp_test_123");
+      expect(loaded?.committedWineIds).toEqual(["art_1"]);
+      expect(loaded?.queueMode).toBe("active");
+
+      await clearActiveImportQueue("tenant_1");
+      const cleared = await loadActiveImportQueue("tenant_1");
+      expect(cleared).toBeNull();
+    } finally {
+      if (prevStorage === undefined) {
+        delete (globalThis as { localStorage?: Storage }).localStorage;
+      } else {
+        (globalThis as { localStorage: Storage }).localStorage = prevStorage;
+      }
+    }
   });
 });

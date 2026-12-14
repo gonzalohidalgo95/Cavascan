@@ -5875,12 +5875,46 @@ REGLAS CRÍTICAS DE LECTURA FISCAL Y COMERCIAL ARGENTINA:
       next();
     });
 
+    app.use((req: Request, res: Response, next) => {
+      if (
+        req.method === "GET" &&
+        !req.path.startsWith("/node_modules/") &&
+        !req.path.startsWith("/api/")
+      ) {
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+      }
+      next();
+    });
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(__dirname, "dist");
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (
+            base === "index.html" ||
+            base === "sw.js" ||
+            base.startsWith("workbox-") ||
+            base === "manifest.webmanifest"
+          ) {
+            res.setHeader(
+              "Cache-Control",
+              "no-cache, no-store, must-revalidate"
+            );
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader(
+              "Cache-Control",
+              "public, max-age=31536000, immutable"
+            );
+          }
+        },
+      })
+    );
     app.get("*", async (req: Request, res: Response) => {
       const indexPath = path.join(distPath, "index.html");
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       if (isPublicCatalogRequestPath(req.path)) {
         try {
           const catalogId =

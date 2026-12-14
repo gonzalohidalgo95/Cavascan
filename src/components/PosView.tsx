@@ -7,6 +7,7 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Copy,
   CreditCard,
@@ -19,6 +20,7 @@ import {
   Minus,
   PauseCircle,
   Pencil,
+  Percent,
   Play,
   Plus,
   Printer,
@@ -40,6 +42,7 @@ import {
   Usb,
   User,
   Wine,
+  Wrench,
   X,
 } from "lucide-react";
 import type { PromotionRule } from "../types/promotions";
@@ -127,15 +130,30 @@ import type {
 } from "../types/cashShift";
 import {
   calculateShiftLiveMetrics,
+  calculateUnifiedShiftLiveMetrics,
   loadActiveShift,
 } from "../lib/cashShiftStore";
 import { calculateArcaShiftLiveMetrics } from "../lib/arcaCashShiftStore";
 import type {
   ArcaConfig,
+  ArcaDocTipo,
+  ArcaEmitDraftInput,
   ArcaInvoiceRecord,
+  ArcaReceiverIvaId,
   LedgerViewMode,
 } from "../types/arca";
+import {
+  cleanDigits,
+  computeArcaTaxBreakdown,
+  validateArgentineCuit,
+} from "../types/arca";
 import type { ArcaPendingContingencyVoucher } from "../lib/arcaContingencyStore";
+import {
+  computeArcaStockUpdatesFromItems,
+  enqueueArcaContingencyVoucher,
+  isArcaConnectivityOrOutageError,
+} from "../lib/arcaContingencyStore";
+import { emitArcaVoucher, buildArcaInvoiceRecordFromAuthorized } from "../lib/arcaStore";
 import {
   printArcaEscPosReceiptToSerial,
   printArcaReceiptToNetworkEndpoint,
@@ -411,11 +429,11 @@ export default function PosView({
 }: PosViewProps) {
   // Cash Shift (Arqueo y control de caja - 100% Opcional, aislado Fiscal vs No Fiscal)
   const [showCashShiftModal, setShowCashShiftModal] = useState(false);
-  const [cashShiftScopeChoice, setCashShiftScopeChoice] = useState<"fiscal" | "non_fiscal">(
-    ledgerMode === "fiscal" ? "fiscal" : "non_fiscal"
-  );
   const [showArcaCheckoutModal, setShowArcaCheckoutModal] = useState(false);
-  const effectiveCashShiftScope: "fiscal" | "non_fiscal" =
+  const [cashShiftScopeChoice, setCashShiftScopeChoice] = useState<"fiscal" | "non_fiscal" | "combined">(
+    ledgerMode
+  );
+  const effectiveCashShiftScope: "fiscal" | "non_fiscal" | "combined" =
     ledgerMode === "fiscal"
       ? "fiscal"
       : ledgerMode === "non_fiscal"
@@ -431,9 +449,7 @@ export default function PosView({
     : localActiveCashShift;
 
   const activeCashShift =
-    effectiveCashShiftScope === "fiscal"
-      ? activeArcaCashShift
-      : activeNonFiscalCashShift;
+    controlledActiveCashShift ?? activeArcaCashShift ?? localActiveCashShift;
 
   // Sync localActiveCashShift fallback if tenant changes
   useEffect(() => {
@@ -444,11 +460,12 @@ export default function PosView({
 
   const activeCashShiftLiveExpected = useMemo(() => {
     if (!activeCashShift) return 0;
-    if (effectiveCashShiftScope === "fiscal") {
-      return calculateArcaShiftLiveMetrics(activeCashShift, arcaInvoices).expectedCash;
-    }
-    const metrics = calculateShiftLiveMetrics(activeCashShift, sales);
-    return metrics.expectedCash;
+    return calculateUnifiedShiftLiveMetrics(
+      activeCashShift,
+      sales,
+      arcaInvoices,
+      effectiveCashShiftScope
+    ).expectedCash;
   }, [activeCashShift, arcaInvoices, effectiveCashShiftScope, sales]);
 
   // Catalog filters, price tier & best-selling sort
@@ -560,6 +577,9 @@ export default function PosView({
 
   // PC Workspace state & refs
   const [showCustomerEditor, setShowCustomerEditor] = useState(false);
+  const [showToolsPopover, setShowToolsPopover] = useState(false);
+  const [clickedCardKey, setClickedCardKey] = useState<string | null>(null);
+  const [editingPriceKey, setEditingPriceKey] = useState<string | null>(null);
   const [lastScannedLog, setLastScannedLog] = useState<{
     code: string;
     label: string;
@@ -570,7 +590,47 @@ export default function PosView({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const customerInputRef = useRef<HTMLInputElement | null>(null);
   const waPhoneInputRef = useRef<HTMLInputElement | null>(null);
+  const toolsPopoverRef = useRef<HTMLDivElement | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const cardClickTimerRef = useRef<number | null>(null);
+
+  const focusSearchInput = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+  }, []);
+
+  const triggerCardClickFeedback = useCallback((key: string) => {
+    setClickedCardKey(key);
+    if (cardClickTimerRef.current !== null) {
+      window.clearTimeout(cardClickTimerRef.current);
+    }
+    cardClickTimerRef.current = window.setTimeout(() => {
+      setClickedCardKey((prev) => (prev === key ? null : prev));
+    }, 220);
+  }, []);
+
+  useEffect(() => {
+    if (!showToolsPopover) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        toolsPopoverRef.current &&
+        !toolsPopoverRef.current.contains(e.target as Node)
+      ) {
+        setShowToolsPopover(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    return () => window.removeEventListener("mousedown", onPointerDown);
+  }, [showToolsPopover]);
+
+  useEffect(() => {
+    return () => {
+      if (cardClickTimerRef.current !== null) {
+        window.clearTimeout(cardClickTimerRef.current);
+      }
+    };
+  }, []);
 
   const showTimedNotice = useCallback(
     (type: "ok" | "warn" | "err", text: string) => {
@@ -1747,7 +1807,7 @@ export default function PosView({
 
   const displayedCatalog = useMemo(() => {
     if (hasSearchQuery || hasRegionOrZoneFilter) return filteredCatalog;
-    if (salesCountByWineId.size === 0) return filteredCatalog.slice(0, 6);
+    if (salesCountByWineId.size === 0) return filteredCatalog.slice(0, 12);
     return filteredCatalog
       .map((w, idx) => ({
         wine: w,
@@ -1758,7 +1818,7 @@ export default function PosView({
         if (b.sold !== a.sold) return b.sold - a.sold;
         return a.idx - b.idx;
       })
-      .slice(0, 6)
+      .slice(0, 12)
       .map((entry) => entry.wine);
   }, [filteredCatalog, hasRegionOrZoneFilter, hasSearchQuery, salesCountByWineId]);
 
@@ -2455,6 +2515,7 @@ export default function PosView({
       setAdjLabel("");
       setCashTenderedStr("");
       setPaymentRef("");
+      setEditingPriceKey(null);
       setSplits([
         { method: "Efectivo", amount: 0, reference: "" },
         { method: "Transferencia", amount: 0, reference: "" },
@@ -2464,6 +2525,7 @@ export default function PosView({
       if (shouldPrintAfter) {
         void handlePrintSaleReceipt(newSale);
       }
+      focusSearchInput();
     } catch (err) {
       playPosBeep("err");
       showTimedNotice(
@@ -2586,6 +2648,231 @@ export default function PosView({
     ]
   );
 
+  const [processingArcaSale, setProcessingArcaSale] = useState(false);
+
+  const handleDirectAutoArcaEmit = async () => {
+    if (cart.length === 0 || processingArcaSale) return;
+    if (!arcaConfig || !arcaConfig.cuit) {
+      showTimedNotice("err", "Configurá CUIT y AFIP en el módulo ARCA antes de facturar electrónicamente.");
+      return;
+    }
+    setProcessingArcaSale(true);
+    try {
+      const matchedCust =
+        customers.find((c) => c.id === customerId) ||
+        customers.find(
+          (c) =>
+            customerName.trim() !== "" &&
+            c.name.trim().toLowerCase() === customerName.trim().toLowerCase()
+        );
+
+      const resolvedCustomerName = matchedCust?.name || customerName.trim() || "Consumidor Final";
+      const resolvedCustomerId = matchedCust?.id || customerId || "";
+      const customerTaxId = cleanDigits(matchedCust?.taxId || "");
+      const isCuit = customerTaxId.length === 11 && validateArgentineCuit(customerTaxId);
+      const receiverIvaId: ArcaReceiverIvaId = isCuit ? 1 : 5;
+      const docTipo: ArcaDocTipo = isCuit ? 80 : customerTaxId.length >= 7 ? 96 : 99;
+      const docNro = customerTaxId || "0";
+      const emitterCondition = arcaConfig.ivaCondition || "monotributo";
+      const defaultVatRate = arcaConfig.defaultVatRate ?? 21;
+
+      const winesMap = new Map(wines.map((w) => [w.id, w]));
+      const soldQtyByWine = computeCartComponentConsumption(
+        evalResult.lines.filter((l) => !l.skipStockDecrement && !l.wineId.startsWith("custom_"))
+      );
+      const stockUpdates: PosStockDecrementUpdate[] = [];
+      for (const [wineId, soldQty] of soldQtyByWine.entries()) {
+        const targetWine = winesMap.get(wineId);
+        if (!targetWine) continue;
+        const nextCantidad = Math.max(-100_000, Math.round(targetWine.cantidad - soldQty));
+        stockUpdates.push({
+          wineId,
+          nextCantidad,
+          nextOutOfStock: nextCantidad <= 0 ? true : Boolean(targetWine.outOfStock),
+          delta: -soldQty,
+        });
+      }
+
+      const itemsWithVat = evalResult.lines.map((ev) => {
+        const rate = defaultVatRate;
+        const discriminates = emitterCondition === "responsable_inscripto";
+        const lineTot = ev.lineTotal;
+        const netAmount = discriminates && rate > 0 ? Math.round((lineTot / (1 + rate / 100)) * 100) / 100 : lineTot;
+        const vatAmount = discriminates && rate > 0 ? Math.round((lineTot - netAmount) * 100) / 100 : 0;
+        return {
+          wineId: ev.wineId,
+          variantId: ev.variantId || "",
+          nombre: ev.nombre,
+          variantLabel: ev.variantLabel || "",
+          codigoBarra: ev.codigoBarra || "",
+          qty: ev.qty,
+          unitPrice: ev.unitPrice,
+          lineTotal: lineTot,
+          vatRate: rate,
+          netAmount,
+          vatAmount,
+          ...(ev.discountType && ev.discountAmount ? { discountType: ev.discountType, discountValue: ev.discountValue, discountAmount: ev.discountAmount } : {}),
+          ...(ev.promoId ? { promoId: ev.promoId } : {}),
+          ...(ev.promoName ? { promoName: ev.promoName } : {}),
+          ...(ev.promoType ? { promoType: ev.promoType } : {}),
+          ...(ev.comboComponents && ev.comboComponents.length > 0 ? { comboComponents: ev.comboComponents } : {}),
+        };
+      });
+
+      const taxPreview = computeArcaTaxBreakdown(itemsWithVat, adjustmentAmount, emitterCondition);
+      const idempotencyKey = `inv_auto_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const finalPayments: PosPaymentSplit[] = [
+        {
+          method: paymentMethod === "Mixto" ? "Efectivo" : paymentMethod,
+          amount: taxPreview.total,
+          reference: paymentRef.trim(),
+        },
+      ];
+
+      const draftInput: ArcaEmitDraftInput = {
+        ownerUid: tenantUid || "default",
+        idempotencyKey,
+        ...(resolvedCustomerId ? { customerId: resolvedCustomerId } : {}),
+        customerName: resolvedCustomerName,
+        docTipo,
+        docNro,
+        condicionIvaReceptorId: receiverIvaId,
+        items: itemsWithVat,
+        subtotal,
+        adjustmentAmount,
+        adjustmentLabel: adjLabel.trim() || "Ajuste",
+        total: taxPreview.total,
+        paymentMethod,
+        payments: finalPayments,
+        cashTendered: paymentMethod === "Efectivo" ? cashTendered : null,
+        changeDue: paymentMethod === "Efectivo" ? changeDue : null,
+        priceTier,
+        notes: saleNotes.trim(),
+      };
+
+      const res = await emitArcaVoucher(draftInput);
+      if (!res.ok || !res.authorized) {
+        throw new Error("AFIP / ARCA no devolvió autorización CAE.");
+      }
+
+      const invoiceRecord = buildArcaInvoiceRecordFromAuthorized({
+        ownerUid: tenantUid || "default",
+        authorized: res.authorized,
+        draft: draftInput,
+        stockUpdated: true,
+        actor: { uid: operatorUid || tenantUid, name: operatorName, role: operatorRole || "owner" },
+      });
+
+      if (onArcaInvoiceAuthorized) {
+        await onArcaInvoiceAuthorized(invoiceRecord, stockUpdates);
+      }
+      playPosBeep("sale");
+
+      if (activeWebOrder) {
+        const billed = activeWebOrder;
+        setActiveWebOrder(null);
+        void onWebOrderBilled?.(billed.id, invoiceRecord.id, true).catch(() => undefined);
+      }
+      if (activeQuote) {
+        const billedQuote = activeQuote;
+        setActiveQuote(null);
+        void onQuoteBilled?.(billedQuote.id, invoiceRecord.id, 0).catch(() => undefined);
+      }
+
+      setCart([]);
+      setIsBonusMode(false);
+      setCustomerId("");
+      setCustomerName("");
+      setSaleNotes("");
+      setAdjMode("none");
+      setAdjValue("");
+      setAdjLabel("");
+      setCashTenderedStr("");
+      setPaymentRef("");
+      setEditingPriceKey(null);
+
+      showTimedNotice("ok", `Factura AFIP ${invoiceRecord.cbteLetra} ${invoiceRecord.cbteFormatted} emitida con éxito.`);
+      void handlePrintArcaThermal(invoiceRecord);
+      focusSearchInput();
+    } catch (err: unknown) {
+      playPosBeep("err");
+      if (isArcaConnectivityOrOutageError(err)) {
+        try {
+          const errMessage = err instanceof Error ? err.message : "Sin conexión AFIP";
+          const winesMap = new Map(wines.map((w) => [w.id, w]));
+          const soldQtyByWine = computeCartComponentConsumption(
+            evalResult.lines.filter((l) => !l.skipStockDecrement && !l.wineId.startsWith("custom_"))
+          );
+          const stockUpdates: PosStockDecrementUpdate[] = [];
+          for (const [wineId, soldQty] of soldQtyByWine.entries()) {
+            const targetWine = winesMap.get(wineId);
+            if (!targetWine) continue;
+            const nextCantidad = Math.max(-100_000, Math.round(targetWine.cantidad - soldQty));
+            stockUpdates.push({
+              wineId,
+              nextCantidad,
+              nextOutOfStock: nextCantidad <= 0 ? true : Boolean(targetWine.outOfStock),
+              delta: -soldQty,
+            });
+          }
+          const emitterCondition = arcaConfig?.ivaCondition || "monotributo";
+          const defaultVatRate = arcaConfig?.defaultVatRate ?? 21;
+          const itemsWithVat = evalResult.lines.map((ev) => ({
+            wineId: ev.wineId,
+            variantId: ev.variantId || "",
+            nombre: ev.nombre,
+            variantLabel: ev.variantLabel || "",
+            codigoBarra: ev.codigoBarra || "",
+            qty: ev.qty,
+            unitPrice: ev.unitPrice,
+            lineTotal: ev.lineTotal,
+            vatRate: defaultVatRate,
+            netAmount: ev.lineTotal,
+            vatAmount: 0,
+          }));
+          const taxPreview = computeArcaTaxBreakdown(itemsWithVat, adjustmentAmount, emitterCondition);
+          const idempotencyKey = `inv_auto_cont_${Date.now()}`;
+          const draftInput: ArcaEmitDraftInput = {
+            ownerUid: tenantUid || "default",
+            idempotencyKey,
+            customerName: customerName.trim() || "Consumidor Final",
+            docTipo: 99,
+            docNro: "0",
+            condicionIvaReceptorId: 5,
+            items: itemsWithVat,
+            subtotal,
+            adjustmentAmount,
+            adjustmentLabel: adjLabel.trim() || "Ajuste",
+            total: taxPreview.total,
+            paymentMethod,
+            payments: [{ method: paymentMethod === "Mixto" ? "Efectivo" : paymentMethod, amount: taxPreview.total, reference: "" }],
+            cashTendered: null,
+            changeDue: null,
+            priceTier,
+            notes: saleNotes.trim(),
+          };
+          const voucher = await enqueueArcaContingencyVoucher({
+            tenantUid: tenantUid || "default",
+            draft: draftInput,
+            stockUpdates,
+            errorMessage: errMessage,
+            actor: { uid: operatorUid || tenantUid, name: operatorName, role: operatorRole || "owner" },
+          });
+          if (onQueueArcaContingency) {
+            await onQueueArcaContingency(voucher);
+          }
+          showTimedNotice("warn", "Sin conexión con AFIP. Comprobante guardado en cola offline de contingencia.");
+        } catch (qErr) {
+          showTimedNotice("err", qErr instanceof Error ? qErr.message : "Error al encolar contingencia AFIP.");
+        }
+      } else {
+        showTimedNotice("err", err instanceof Error ? err.message : "Error al emitir factura AFIP.");
+      }
+    } finally {
+      setProcessingArcaSale(false);
+    }
+  };
+
   const handleArcaModalResetCart = useCallback(() => {
     if (activeWebOrder) {
       const billed = activeWebOrder;
@@ -2692,7 +2979,7 @@ export default function PosView({
       void handleFinalizeSale(shouldPrint);
     },
     openArcaCheckout: () => {
-      setShowArcaCheckoutModal(true);
+      void handleDirectAutoArcaEmit();
     },
     holdOrder: handleHoldCurrentOrder,
   };
@@ -2702,15 +2989,18 @@ export default function PosView({
       const st = pcShortcutsRef.current;
 
       if (e.key === "Escape") {
-        if (globalBarcodePrompt !== null) setGlobalBarcodePrompt(null);
+        if (showToolsPopover) setShowToolsPopover(false);
+        else if (globalBarcodePrompt !== null) setGlobalBarcodePrompt(null);
         else if (variantPickerWine !== null) setVariantPickerWine(null);
         else if (showCustomItemModal) setShowCustomItemModal(false);
         else if (showArcaCheckoutModal) setShowArcaCheckoutModal(false);
         else if (showCashShiftModal) setShowCashShiftModal(false);
         else if (hardwareModalTab !== null) setHardwareModalTab(null);
         else if (showCameraScanner) setShowCameraScanner(false);
-        else if (postSaleReceipt !== null) setPostSaleReceipt(null);
-        else if (st.showCustomerEditor) setShowCustomerEditor(false);
+        else if (postSaleReceipt !== null) {
+          setPostSaleReceipt(null);
+          focusSearchInput();
+        } else if (st.showCustomerEditor) setShowCustomerEditor(false);
         return;
       }
 
@@ -2750,6 +3040,7 @@ export default function PosView({
     window.addEventListener("keydown", onShortcutKeyDown);
     return () => window.removeEventListener("keydown", onShortcutKeyDown);
   }, [
+    focusSearchInput,
     globalBarcodePrompt,
     hardwareModalTab,
     postSaleReceipt,
@@ -2757,6 +3048,7 @@ export default function PosView({
     showCameraScanner,
     showCashShiftModal,
     showCustomItemModal,
+    showToolsPopover,
     variantPickerWine,
   ]);
 
@@ -2881,86 +3173,32 @@ export default function PosView({
   );
 
   return (
-    <div className="flex flex-col gap-4">
-      {/* Top POS Workspace & Hardware Context Bar */}
-      <div className="bg-white lg:bg-[#f5f3f0] border border-[#E6DFD5] rounded-2xl lg:rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
-        <div className="min-w-0 flex flex-col gap-0.5">
-          <div className="flex flex-wrap items-center gap-2 lg:hidden">
-            <h1 className="text-xl font-semibold text-[#171412]">
-              Caja / Punto de Venta
-            </h1>
-            <span className="text-xs font-mono tabular-nums text-[#6E655F]">
-              · Ticket próximo {formatTicketNumber(ticketTemplate.nextTicketNumber)}
-            </span>
-          </div>
-
-          <div className="text-xs text-[#6E655F] font-mono flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="inline-flex items-center gap-1.5 text-[#1E6B43] font-medium">
-              <ScanBarcode className="w-4 h-4 shrink-0" />
-              <span>Lector HID USB Activo</span>
-            </span>
-            <span>·</span>
-            <span className="hidden sm:inline">Buffer listo</span>
-            <span className="hidden sm:inline">·</span>
-            <span
-              className={
-                serialPrinterPort || printerPrefs.systemPrinterName.trim()
-                  ? "text-[#1E6B43] font-semibold"
-                  : ""
-              }
-            >
-              {serialPrinterPort
-                ? `Impresora ESC/POS: ${serialPrinterLabel}`
-                : printerPrefs.systemPrinterName.trim()
-                  ? `Impresora ${ticketTemplate.paperWidthMm}mm: ${printerPrefs.systemPrinterName.trim()}`
-                  : `Impresora ESC/POS ${ticketTemplate.paperWidthMm}mm: LISTA`}
-            </span>
-            {serialScannerPort && (
-              <>
-                <span>·</span>
-                <span className="text-[#1E6B43] font-semibold">
-                  Escáner Serie conectado
-                </span>
-              </>
-            )}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {!isMobileViewport && (
-            <div className="hidden xl:flex items-center gap-1.5 font-mono text-[11px] text-[#6E655F] mr-1">
-              <kbd className="px-1.5 py-0.5 bg-white border border-[#E6DFD5] rounded text-[#171412]">
-                F2
-              </kbd>
-              <span>Buscar</span>
-              <kbd className="ml-1.5 px-1.5 py-0.5 bg-white border border-[#E6DFD5] rounded text-[#171412]">
-                F4
-              </kbd>
-              <span>Cliente</span>
-              <kbd className="ml-1.5 px-1.5 py-0.5 bg-white border border-[#E6DFD5] rounded text-[#171412]">
-                F8
-              </kbd>
-              <span>Pausar</span>
-              <kbd className="ml-1.5 px-1.5 py-0.5 bg-emerald-50 border border-emerald-300 rounded text-emerald-800 font-semibold">
-                F9
-              </kbd>
-              <span>AFIP</span>
-              <kbd className="ml-1.5 px-1.5 py-0.5 bg-white border border-[#E6DFD5] rounded text-[#171412] font-semibold">
-                F12
-              </kbd>
-              <span>Ticket</span>
-            </div>
-          )}
+    <div className="flex flex-col gap-2.5 lg:flex-1 lg:min-h-0 lg:h-full lg:overflow-hidden">
+      {/* Compact Single-Row POS Toolbar (max 44px-48px desktop) */}
+      <div className="shrink-0 bg-white lg:bg-[#f5f3f0] border border-[#E6DFD5] rounded-xl px-2.5 py-1.5 lg:py-1 lg:h-12 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 shadow-2xs relative z-20">
+        {/* Left: HID Status + Retail/Wholesale + Bonus */}
+        <div className="flex flex-wrap lg:flex-nowrap items-center gap-1.5 min-w-0">
+          <span
+            title={
+              serialScannerPort
+                ? "Lector HID USB y Escáner Serie activos · Buffer listo"
+                : `Lector HID USB Activo · Buffer listo · Impresora ${ticketTemplate.paperWidthMm}mm`
+            }
+            className="h-8 px-2.5 rounded-lg bg-[#ECFDF5] border border-[#A7F3D0] text-[11px] font-mono font-semibold text-[#1E6B43] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <ScanBarcode className="w-3.5 h-3.5 shrink-0" />
+            <span>HID Activo</span>
+          </span>
 
           <div
             role="group"
             aria-label="Tipo de lista de precios"
-            className="inline-flex items-center p-0.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white shrink-0"
+            className="inline-flex items-center p-0.5 h-8 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white shrink-0"
           >
             <button
               type="button"
               onClick={() => handleTogglePriceTier("retail")}
-              className={`min-h-[34px] px-2.5 rounded-lg text-xs font-semibold transition-colors ${
+              className={`h-6.5 px-2.5 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
                 priceTier === "retail"
                   ? "bg-[#7A1C2E] text-white shadow-2xs"
                   : "text-[#6E655F] hover:text-[#171412]"
@@ -2971,7 +3209,7 @@ export default function PosView({
             <button
               type="button"
               onClick={() => handleTogglePriceTier("wholesale")}
-              className={`min-h-[34px] px-2.5 rounded-lg text-xs font-semibold transition-colors ${
+              className={`h-6.5 px-2.5 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
                 priceTier === "wholesale"
                   ? "bg-[#171412] text-white shadow-2xs"
                   : "text-[#6E655F] hover:text-[#171412]"
@@ -2985,16 +3223,31 @@ export default function PosView({
             type="button"
             onClick={() => setIsBonusMode((prev) => !prev)}
             aria-pressed={isBonusMode}
-            className={`min-h-[38px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-all ${
+            title="Activar modo bonificación ($0) para los próximos artículos"
+            className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-all ${
               isBonusMode
                 ? "bg-[#1E6B43] border-[#1E6B43] text-white shadow-xs"
                 : "border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white text-[#171412] hover:bg-[#F2EEE8]"
             }`}
           >
-            {isBonusMode && <Check className="w-3.5 h-3.5" />}
-            <span>{isBonusMode ? "Bonificación Activa" : "Bonificar"}</span>
+            {isBonusMode && <Check className="w-3 h-3" />}
+            <span>{isBonusMode ? "Bonificación ON" : "Bonificar"}</span>
           </button>
 
+          {heldOrders.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowHeldDrawer((v) => !v)}
+              className="h-8 px-2.5 rounded-lg border border-[#F59E0B]/50 bg-[#FFFBEB] hover:bg-[#FEF3C7] text-[11px] font-semibold text-[#92400E] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+            >
+              <Clock className="w-3.5 h-3.5" />
+              <span>Espera ({heldOrders.length})</span>
+            </button>
+          )}
+        </div>
+
+        {/* Right: Quick Action Badges + Tools/Shortcuts Popover */}
+        <div className="flex flex-wrap lg:flex-nowrap items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => {
@@ -3030,7 +3283,7 @@ export default function PosView({
               showTimedNotice("ok", `Último pedido cargado en caja (Venta #${lastSale.ticketNumber}) con ${nextCart.length} ítems.`);
             }}
             title="Cargar rápidamente los ítems de la última venta realizada"
-            className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            className="h-8 px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white hover:bg-[#F2EEE8] text-[11px] font-semibold text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
           >
             <Repeat className="w-3.5 h-3.5 text-[#1E6B43]" />
             <span>Último pedido</span>
@@ -3040,31 +3293,36 @@ export default function PosView({
             type="button"
             onClick={() => onGoToSales?.()}
             title="Ver registro completo en Ventas"
-            className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            className="h-8 px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white hover:bg-[#F2EEE8] text-[11px] font-semibold text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
           >
             <History className="w-3.5 h-3.5 text-[#7A1C2E]" />
-            <span>Ventas del día:</span>
+            <span className="hidden xl:inline">Ventas del día:</span>
+            <span className="xl:hidden">Hoy:</span>
             <span className="font-mono tabular-nums text-[#7A1C2E]">
               {formatARS(todaySalesTotal)}
             </span>
           </button>
 
-          {/* Control de Caja y Arqueo (Aislado por Libro Fiscal / No Fiscal) */}
           {activeCashShift ? (
             <button
               type="button"
               onClick={() => setShowCashShiftModal(true)}
               title={
                 effectiveCashShiftScope === "fiscal"
-                  ? "Control de Caja Fiscal ARCA"
-                  : "Control de Caja y Arqueo del Turno Abierto"
+                  ? "Turno Abierto · Vista Fiscal ARCA (Alt+B)"
+                  : effectiveCashShiftScope === "combined"
+                    ? "Turno Abierto · Vista Consolidada (Alt+T)"
+                    : "Turno Abierto · Vista No Fiscal (Alt+N)"
               }
-              className="min-h-[38px] px-3 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold text-emerald-900 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+              className="h-8 px-2.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-[11px] font-semibold text-emerald-900 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
             >
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
               <Banknote className="w-3.5 h-3.5 text-emerald-700" />
               <span>
-                {effectiveCashShiftScope === "fiscal" ? "Caja Fiscal:" : "Turno Abierto:"}
+                {effectiveCashShiftScope === "fiscal"
+                  ? "Turno Fiscal:"
+                  : effectiveCashShiftScope === "combined"
+                    ? "Turno Total:"
+                    : "Turno Abierto:"}
               </span>
               <span className="font-mono tabular-nums text-emerald-800">
                 {formatARS(activeCashShiftLiveExpected)}
@@ -3075,102 +3333,150 @@ export default function PosView({
               type="button"
               onClick={() => setShowCashShiftModal(true)}
               title="Abrir turno o realizar arqueo de caja (Opcional)"
-              className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#57534E] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+              className="h-8 px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] lg:bg-white hover:bg-[#F2EEE8] text-[11px] font-medium text-[#57534E] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
             >
               <Banknote className="w-3.5 h-3.5 text-[#8C7E72]" />
-              <span>
-                {effectiveCashShiftScope === "fiscal" ? "Caja Fiscal" : "Caja y Arqueo"}
-              </span>
-              <span className="text-[10px] bg-[#EBE5DF] text-[#78716C] px-1.5 py-0.5 rounded font-medium">
-                Opcional
-              </span>
+              <span>Turno / Arqueo</span>
             </button>
           )}
 
-          {heldOrders.length > 0 && (
+          {/* Discreet Popover: Herramientas / Atajos */}
+          <div ref={toolsPopoverRef} className="relative shrink-0">
             <button
               type="button"
-              onClick={() => setShowHeldDrawer((v) => !v)}
-              className="min-h-[38px] px-3 rounded-xl border border-[#F59E0B]/50 bg-[#FFFBEB] hover:bg-[#FEF3C7] text-xs font-semibold text-[#92400E] inline-flex items-center gap-1.5 whitespace-nowrap"
+              onClick={() => setShowToolsPopover((prev) => !prev)}
+              aria-expanded={showToolsPopover}
+              className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                showToolsPopover
+                  ? "bg-[#171412] border-[#171412] text-white"
+                  : "border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-[#171412]"
+              }`}
             >
-              <Clock className="w-3.5 h-3.5" />
-              <span>En espera ({heldOrders.length})</span>
+              <Wrench className="w-3.5 h-3.5" />
+              <span>Herramientas / Atajos</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                  showToolsPopover ? "rotate-180" : ""
+                }`}
+              />
             </button>
-          )}
 
-          <button
-            type="button"
-            onClick={() => setHardwareModalTab("scanner")}
-            className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-medium text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <ScanBarcode className="w-3.5 h-3.5 text-[#7A1C2E]" />
-            <span className="hidden sm:inline">Escáner</span>
-          </button>
+            {showToolsPopover && (
+              <div className="absolute right-0 top-full mt-1.5 w-72 sm:w-80 rounded-xl border border-[#E6DFD5] bg-white shadow-xl p-3 flex flex-col gap-3 z-50">
+                <div className="flex flex-col gap-1.5">
+                  <p className="text-[11px] font-semibold text-[#6E655F] px-1">
+                    Hardware y Ticket
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowToolsPopover(false);
+                      setHardwareModalTab("scanner");
+                    }}
+                    className="w-full min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] flex items-center justify-between gap-2"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <ScanBarcode className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                      <span>Escáner de códigos</span>
+                    </span>
+                    <span className="font-mono text-[10px] text-[#1E6B43] font-semibold">
+                      {serialScannerPort ? "Serie OK" : "HID USB"}
+                    </span>
+                  </button>
 
-          <button
-            type="button"
-            onClick={() =>
-              setHardwareModalTab(
-                printerPrefs.fiscalMode === "afip_fiscal_bridge"
-                  ? "fiscal"
-                  : printerPrefs.connectionType === "network"
-                    ? "network"
-                    : "usb"
-              )
-            }
-            title={
-              serialPrinterPort
-                ? `Ticketera USB conectada: ${serialPrinterLabel || `${ticketTemplate.paperWidthMm}mm`}`
-                : printerPrefs.fiscalMode === "afip_fiscal_bridge"
-                  ? `Controlador Fiscal AFIP (${printerPrefs.fiscalBrand.toUpperCase()})`
-                  : printerPrefs.connectionType === "network"
-                    ? `Impresora de red: ${printerPrefs.networkEndpoint}`
-                    : `Impresora ${ticketTemplate.paperWidthMm}mm del sistema`
-            }
-            className={`min-h-[38px] px-3 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
-              serialPrinterPort
-                ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]"
-                : printerPrefs.connectionType === "network"
-                  ? "border-[#BFDBFE] bg-[#EFF6FF] text-[#1E40AF]"
-                  : printerPrefs.fiscalMode === "afip_fiscal_bridge"
-                    ? "border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]"
-                    : "border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-[#171412]"
-            }`}
-          >
-            {serialPrinterPort ? (
-              <>
-                <span className="w-2 h-2 rounded-full bg-[#10B981]" />
-                <Usb className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">USB Listo ({ticketTemplate.paperWidthMm}mm)</span>
-              </>
-            ) : printerPrefs.connectionType === "network" ? (
-              <>
-                <span className="w-2 h-2 rounded-full bg-[#3B82F6]" />
-                <Printer className="w-3.5 h-3.5 text-[#2563EB]" />
-                <span className="hidden sm:inline">Red / IP ({ticketTemplate.paperWidthMm}mm)</span>
-              </>
-            ) : printerPrefs.fiscalMode === "afip_fiscal_bridge" ? (
-              <>
-                <span className="w-2 h-2 rounded-full bg-[#F59E0B]" />
-                <Printer className="w-3.5 h-3.5 text-[#D97706]" />
-                <span className="hidden sm:inline">Fiscal AFIP ({printerPrefs.fiscalBrand.toUpperCase()})</span>
-              </>
-            ) : (
-              <>
-                <Printer className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                <span className="hidden sm:inline">Impresora {ticketTemplate.paperWidthMm}mm</span>
-              </>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowToolsPopover(false);
+                      setHardwareModalTab(
+                        printerPrefs.fiscalMode === "afip_fiscal_bridge"
+                          ? "fiscal"
+                          : printerPrefs.connectionType === "network"
+                            ? "network"
+                            : "usb"
+                      );
+                    }}
+                    className="w-full min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] flex items-center justify-between gap-2"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      {serialPrinterPort ? (
+                        <Usb className="w-3.5 h-3.5 text-[#1E6B43]" />
+                      ) : (
+                        <Printer className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                      )}
+                      <span>Impresora {ticketTemplate.paperWidthMm}mm</span>
+                    </span>
+                    <span className="font-mono text-[10px] text-[#6E655F]">
+                      {serialPrinterPort
+                        ? "USB Listo"
+                        : printerPrefs.connectionType === "network"
+                          ? "Red / IP"
+                          : printerPrefs.fiscalMode === "afip_fiscal_bridge"
+                            ? "Controlador AFIP"
+                            : "Sistema"}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowToolsPopover(false);
+                      setHardwareModalTab("ticket");
+                    }}
+                    className="w-full min-h-[36px] px-2.5 rounded-lg bg-[#171412] hover:bg-[#2F2A27] text-white text-xs font-semibold flex items-center justify-between gap-2"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Sliders className="w-3.5 h-3.5" />
+                      <span>Editar Ticket</span>
+                    </span>
+                    <span className="font-mono text-[10px] text-white/75">
+                      {formatTicketNumber(ticketTemplate.nextTicketNumber)}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="pt-2 border-t border-[#E6DFD5] flex flex-col gap-1.5">
+                  <p className="text-[11px] font-semibold text-[#6E655F] px-1">
+                    Atajos de teclado
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] text-[#171412]">
+                    <div className="flex items-center justify-between px-2 py-1 rounded bg-[#FAF8F5] border border-[#E6DFD5]/70">
+                      <kbd className="font-bold">F2</kbd>
+                      <span className="font-sans text-[#6E655F]">Buscar</span>
+                    </div>
+                    <div className="flex items-center justify-between px-2 py-1 rounded bg-[#FAF8F5] border border-[#E6DFD5]/70">
+                      <kbd className="font-bold">F4</kbd>
+                      <span className="font-sans text-[#6E655F]">Cliente</span>
+                    </div>
+                    <div className="flex items-center justify-between px-2 py-1 rounded bg-[#FAF8F5] border border-[#E6DFD5]/70">
+                      <kbd className="font-bold">F8</kbd>
+                      <span className="font-sans text-[#6E655F]">Pausar</span>
+                    </div>
+                    <div className="flex items-center justify-between px-2 py-1 rounded bg-emerald-50 border border-emerald-200 text-emerald-900">
+                      <kbd className="font-bold">F9</kbd>
+                      <span className="font-sans font-semibold">AFIP Auto</span>
+                    </div>
+                    <div className="flex items-center justify-between px-2 py-1 rounded bg-[#FAF8F5] border border-[#E6DFD5]/70">
+                      <kbd className="font-bold">F12</kbd>
+                      <span className="font-sans font-semibold">Ticket</span>
+                    </div>
+                    <div className="flex items-center justify-between px-2 py-1 rounded bg-[#FAF8F5] border border-[#E6DFD5]/70">
+                      <kbd className="font-bold">Esc</kbd>
+                      <span className="font-sans text-[#6E655F]">Cerrar</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between px-2 py-1 rounded bg-[#FAF8F5] border border-[#E6DFD5]/70 font-mono text-[10px] text-[#6E655F]">
+                    <span>Cajas:</span>
+                    <span>
+                      <strong className="text-[#171412]">Alt+B</strong> Fiscal ·{" "}
+                      <strong className="text-[#171412]">Alt+N</strong> No Fiscal ·{" "}
+                      <strong className="text-[#171412]">Alt+T</strong> Total
+                    </span>
+                  </div>
+                </div>
+              </div>
             )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setHardwareModalTab("ticket")}
-            className="min-h-[38px] px-3.5 rounded-xl bg-[#171412] text-white text-xs font-semibold hover:bg-[#2F2A27] inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <Sliders className="w-3.5 h-3.5" />
-            <span>Editar Ticket</span>
-          </button>
+          </div>
         </div>
       </div>
 
@@ -3277,14 +3583,14 @@ export default function PosView({
         </div>
       )}
 
-      {/* Split Workspace: Catalog Left + Ticket/Checkout Right */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-start">
+      {/* Split Workspace: Catalog Left (~60%) + Ticket/Checkout Right (~40%) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 lg:gap-4 items-stretch lg:flex-1 lg:min-h-0 lg:overflow-hidden">
         {/* ============================================== */}
         {/* LEFT PANE (~60% desktop): Catalog & Quick Add  */}
         {/* ============================================== */}
-        <section className="lg:col-span-7 flex flex-col gap-4">
-          {/* Search, Camera Scan, Free Item & Category Filter Card */}
-          <div className="bg-white border border-[#E6DFD5] rounded-2xl lg:rounded-xl p-3.5 lg:p-4 flex flex-col gap-3 shadow-2xs">
+        <section className="lg:col-span-7 flex flex-col gap-2.5 lg:h-full lg:min-h-0 lg:overflow-hidden">
+          {/* Fixed Search, Camera Scan, Free Item & Category Filter Card */}
+          <div className="shrink-0 bg-white border border-[#E6DFD5] rounded-xl p-2.5 lg:p-3 flex flex-col gap-2 shadow-2xs">
             <form onSubmit={handleSearchSubmit} className="flex flex-wrap sm:flex-nowrap gap-2">
               <div className="relative flex-1 min-w-[200px]">
                 <Search className="w-4 h-4 text-[#6E655F] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -3297,7 +3603,7 @@ export default function PosView({
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Buscar vino, bodega, código de barra o cepa (F2)..."
                   aria-label="Buscar producto o escanear código de barras"
-                  className="w-full min-h-[44px] pl-9 pr-16 rounded-xl border border-[#E6DFD5] bg-[#fbf9f6] text-sm text-[#171412] placeholder:text-[#6E655F] focus:outline-none focus:border-[#7A1C2E] focus:bg-white shadow-inner"
+                  className="w-full min-h-[40px] pl-9 pr-16 rounded-xl border border-[#E6DFD5] bg-[#fbf9f6] text-sm text-[#171412] placeholder:text-[#6E655F] focus:outline-none focus:border-[#7A1C2E] focus:bg-white shadow-inner"
                 />
                 <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
                   {search && (
@@ -3305,10 +3611,10 @@ export default function PosView({
                       type="button"
                       onClick={() => {
                         setSearch("");
-                        searchInputRef.current?.focus();
+                        focusSearchInput();
                       }}
                       aria-label="Limpiar búsqueda"
-                      className="min-h-[30px] min-w-[30px] rounded-lg flex items-center justify-center text-[#6E655F] hover:text-[#171412]"
+                      className="min-h-[28px] min-w-[28px] rounded-lg flex items-center justify-center text-[#6E655F] hover:text-[#171412]"
                     >
                       <X className="w-4 h-4" />
                     </button>
@@ -3327,10 +3633,10 @@ export default function PosView({
                     ? "Abrir escáner con cámara"
                     : "Ingresar o leer código"
                 }
-                className="min-h-[44px] px-3.5 rounded-xl bg-[#efeeeb] lg:hover:bg-[#e4e2df] sm:bg-[#7A1C2E] sm:lg:bg-[#efeeeb] text-[#171412] sm:text-white sm:lg:text-[#171412] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                className="min-h-[40px] px-3 rounded-xl bg-[#efeeeb] lg:hover:bg-[#e4e2df] sm:bg-[#7A1C2E] sm:lg:bg-[#efeeeb] text-[#171412] sm:text-white sm:lg:text-[#171412] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
               >
                 <Camera className="w-4 h-4" />
-                <span className="hidden sm:inline">Lector Cámara</span>
+                <span className="hidden sm:inline">Cámara</span>
                 <span className="sm:hidden">Cámara</span>
               </button>
 
@@ -3338,238 +3644,263 @@ export default function PosView({
                 type="button"
                 onClick={() => setShowCustomItemModal(true)}
                 title="Añadir producto genérico o no inventariado"
-                className="min-h-[44px] px-3.5 rounded-xl border border-[#E6DFD5] bg-[#F2EEE8] hover:bg-[#efeeeb] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                className="min-h-[40px] px-3 rounded-xl border border-[#E6DFD5] bg-[#F2EEE8] hover:bg-[#efeeeb] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
               >
                 <Plus className="w-4 h-4 text-[#7A1C2E]" />
                 <span>Ítem libre</span>
               </button>
             </form>
 
-            {/* Category Quick Filters + Best-seller Toggle */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 overflow-x-auto max-w-full pb-0.5">
-                {posCategoryTabs.map((cat) => {
-                  const active = categoryFilter === cat;
-                  return (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => setCategoryFilter(cat)}
-                      className={`min-h-[32px] px-3 rounded-lg text-xs whitespace-nowrap shrink-0 transition-colors ${
-                        active
-                          ? "bg-[#7A1C2E] text-white font-semibold shadow-2xs"
-                          : "bg-[#fbf9f6] hover:bg-[#F2EEE8] text-[#6E655F] hover:text-[#171412] font-medium"
-                      }`}
-                    >
-                      {cat}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setCatalogSort((prev) =>
-                    prev === "best_sellers" ? "catalog" : "best_sellers"
+            {/* Style, Region & Sub-Zone Dropdown Filters + Sort Toggle */}
+            <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2">
+              <select
+                value={categoryFilter}
+                onChange={(e) =>
+                  setCategoryFilter(
+                    e.target.value as "Todos" | "Combos" | WineCategory
                   )
                 }
-                title="Alternar orden entre más vendidos primero y orden del inventario"
-                className="min-h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#fbf9f6] hover:bg-[#F2EEE8] text-[11px] font-medium text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                aria-label="Filtrar por estilo o categoría"
+                className={`w-full min-h-[32px] px-2.5 rounded-lg border text-xs font-medium transition-colors ${
+                  categoryFilter !== "Todos"
+                    ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.05] text-[#7A1C2E]"
+                    : "border-[#E6DFD5] bg-[#fbf9f6] text-[#171412]"
+                }`}
               >
-                {catalogSort === "best_sellers" ? (
-                  <>
-                    <TrendingUp className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                    <span>
-                      {hasAnyBestSellers ? "Más vendidos primero" : "Más vendidos"}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <ArrowUpDown className="w-3.5 h-3.5 text-[#6E655F]" />
-                    <span>Orden inventario</span>
-                  </>
-                )}
-              </button>
-            </div>
-
-            {/* Hierarchical Region & Sub-Zone Filters */}
-            {categoryFilter !== "Combos" && (
-              <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2 pt-0.5">
-                <div className="relative flex items-center">
-                  <MapPin className="w-3.5 h-3.5 text-[#7A1C2E] absolute left-2.5 pointer-events-none" />
-                  <select
-                    value={regionFilter}
-                    onChange={(e) => {
-                      const nextRegion = e.target.value;
-                      setRegionFilter(nextRegion);
-                      if (nextRegion !== "all" && zoneFilter !== "all") {
-                        const validInRegion = (
-                          posRegionCatalog.zonesByRegion[nextRegion] ?? []
-                        ).some(
-                          (z) => makeZoneFilterValue(z.regionKey, z.key) === zoneFilter
-                        );
-                        if (!validInRegion) setZoneFilter("all");
-                      }
-                    }}
-                    aria-label="Filtrar por región o provincia"
-                    className={`w-full min-h-[36px] pl-8 pr-3 rounded-lg border text-xs font-medium tabular-nums transition-colors ${
-                      regionFilter !== "all"
-                        ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.05] text-[#7A1C2E]"
-                        : "border-[#E6DFD5] bg-[#fbf9f6] text-[#171412]"
-                    }`}
-                  >
-                    <option value="all">
-                      {posRegionCatalog.regions.length > 0
-                        ? "Región: Todas"
-                        : "Región: Sin regiones cargadas"}
+                <option value="Todos">Estilo: Todos</option>
+                {posCategoryTabs
+                  .filter((cat) => cat !== "Todos")
+                  .map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
                     </option>
-                    {posRegionCatalog.regions.map((r) => (
-                      <option key={r.key} value={r.key}>
-                        {r.label} ({r.count})
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                  ))}
+              </select>
 
+              <div className="relative flex items-center">
+                <MapPin className="w-3.5 h-3.5 text-[#7A1C2E] absolute left-2.5 pointer-events-none" />
                 <select
-                  value={zoneFilter}
-                  disabled={posAvailableZones.length === 0}
-                  onChange={(e) => setZoneFilter(e.target.value)}
-                  aria-label="Filtrar por zona o subregión específica"
-                  className={`w-full min-h-[36px] px-3 rounded-lg border text-xs font-medium tabular-nums transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
-                    zoneFilter !== "all"
+                  value={regionFilter}
+                  disabled={categoryFilter === "Combos"}
+                  onChange={(e) => {
+                    const nextRegion = e.target.value;
+                    setRegionFilter(nextRegion);
+                    if (nextRegion !== "all" && zoneFilter !== "all") {
+                      const validInRegion = (
+                        posRegionCatalog.zonesByRegion[nextRegion] ?? []
+                      ).some(
+                        (z) => makeZoneFilterValue(z.regionKey, z.key) === zoneFilter
+                      );
+                      if (!validInRegion) setZoneFilter("all");
+                    }
+                  }}
+                  aria-label="Filtrar por región o provincia"
+                  className={`w-full min-h-[32px] pl-8 pr-3 rounded-lg border text-xs font-medium tabular-nums transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
+                    regionFilter !== "all"
                       ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.05] text-[#7A1C2E]"
                       : "border-[#E6DFD5] bg-[#fbf9f6] text-[#171412]"
                   }`}
                 >
                   <option value="all">
-                    {posAvailableZones.length === 0
-                      ? regionFilter === "all"
-                        ? "Zona específica: Sin subzonas"
-                        : "Sin subzonas en esta región"
-                      : regionFilter === "all"
-                        ? "Zona específica: Todas"
-                        : "Todas las zonas de la región"}
+                    {posRegionCatalog.regions.length > 0
+                      ? "Región: Todas"
+                      : "Región: Sin regiones"}
                   </option>
-                  {posAvailableZones.map((z) => {
-                    const val = makeZoneFilterValue(z.regionKey, z.key);
-                    return (
-                      <option key={val} value={val}>
-                        {regionFilter === "all"
-                          ? `${z.label} · ${z.regionLabel} (${z.count})`
-                          : `${z.label} (${z.count})`}
-                      </option>
-                    );
-                  })}
+                  {posRegionCatalog.regions.map((r) => (
+                    <option key={r.key} value={r.key}>
+                      {r.label} ({r.count})
+                    </option>
+                  ))}
                 </select>
-
-                {hasRegionOrZoneFilter && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRegionFilter("all");
-                      setZoneFilter("all");
-                    }}
-                    className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-semibold text-[#7A1C2E] whitespace-nowrap shrink-0"
-                  >
-                    Limpiar zona
-                  </button>
-                )}
               </div>
-            )}
-          </div>
 
-          {/* Product & Combos Grid */}
-          {filteredCatalog.length === 0 &&
-          (categoryFilter !== "Combos" ? !(hasSearchQuery && filteredCombos.length > 0) : filteredCombos.length === 0) ? (
-            <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 text-center flex flex-col items-center gap-2.5">
-              <Wine className="w-7 h-7 text-[#C8B9AA]" />
-              <p className="text-sm font-semibold text-[#171412]">
-                No hay productos que coincidan con «
-                {search || activeRegionFilterLabel || categoryFilter}»
-              </p>
-              <div className="flex flex-wrap items-center justify-center gap-2 mt-1">
-                {(search || categoryFilter !== "Todos" || hasRegionOrZoneFilter) && (
+              <select
+                value={zoneFilter}
+                disabled={
+                  categoryFilter === "Combos" || posAvailableZones.length === 0
+                }
+                onChange={(e) => setZoneFilter(e.target.value)}
+                aria-label="Filtrar por zona o subregión específica"
+                className={`w-full min-h-[32px] px-3 rounded-lg border text-xs font-medium tabular-nums transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
+                  zoneFilter !== "all"
+                    ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.05] text-[#7A1C2E]"
+                    : "border-[#E6DFD5] bg-[#fbf9f6] text-[#171412]"
+                }`}
+              >
+                <option value="all">
+                  {posAvailableZones.length === 0
+                    ? regionFilter === "all"
+                      ? "Zona: Sin subzonas"
+                      : "Sin subzonas"
+                    : regionFilter === "all"
+                      ? "Zona: Todas"
+                      : "Todas las zonas"}
+                </option>
+                {posAvailableZones.map((z) => {
+                  const val = makeZoneFilterValue(z.regionKey, z.key);
+                  return (
+                    <option key={val} value={val}>
+                      {regionFilter === "all"
+                        ? `${z.label} · ${z.regionLabel} (${z.count})`
+                        : `${z.label} (${z.count})`}
+                    </option>
+                  );
+                })}
+              </select>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCatalogSort((prev) =>
+                      prev === "best_sellers" ? "catalog" : "best_sellers"
+                    )
+                  }
+                  title="Alternar orden entre más vendidos primero y orden del inventario"
+                  className="min-h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#fbf9f6] hover:bg-[#F2EEE8] text-[11px] font-medium text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  {catalogSort === "best_sellers" ? (
+                    <>
+                      <TrendingUp className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                      <span className="hidden xl:inline">
+                        {hasAnyBestSellers ? "Más vendidos" : "Más vendidos"}
+                      </span>
+                      <span className="xl:hidden">Top</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowUpDown className="w-3.5 h-3.5 text-[#6E655F]" />
+                      <span className="hidden xl:inline">Inventario</span>
+                      <span className="xl:hidden">Orden</span>
+                    </>
+                  )}
+                </button>
+
+                {(categoryFilter !== "Todos" || hasRegionOrZoneFilter) && (
                   <button
                     type="button"
                     onClick={() => {
-                      setSearch("");
                       setCategoryFilter("Todos");
                       setRegionFilter("all");
                       setZoneFilter("all");
+                      focusSearchInput();
                     }}
-                    className="min-h-[38px] px-3.5 rounded-xl border border-[#E6DFD5] text-xs font-medium text-[#171412] hover:bg-[#FAF8F5]"
+                    title="Limpiar filtros de estilo, región y zona"
+                    className="min-h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-[11px] font-semibold text-[#7A1C2E] whitespace-nowrap shrink-0"
                   >
-                    Ver todo el catálogo
+                    Limpiar
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCustomItemName(search.trim());
-                    setShowCustomItemModal(true);
-                  }}
-                  className="min-h-[38px] px-3.5 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F]"
-                >
-                  + Cobrar como ítem libre
-                </button>
               </div>
             </div>
-          ) : (
-            <div className="flex flex-col gap-3">
-              {/* Combos section when "Combos" tab is active or search matches combos */}
-              {filteredCombos.length > 0 &&
-                (categoryFilter === "Combos" || hasSearchQuery) && (
-                  <div className="flex flex-col gap-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-                      <div className="flex items-center gap-2">
-                        <Tag className="w-4 h-4 text-[#7A1C2E] shrink-0" />
-                        <h2 className="font-editorial text-xl lg:text-2xl font-bold text-[#171412] tracking-tight">
-                          Combos promocionales
-                        </h2>
+          </div>
+
+          {/* Independently Scrollable Product & Combos Grid Container */}
+          <div className="flex-1 min-h-0 overflow-y-auto pr-1">
+            {filteredCatalog.length === 0 &&
+            (categoryFilter !== "Combos" ? !(hasSearchQuery && filteredCombos.length > 0) : filteredCombos.length === 0) ? (
+              <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 text-center flex flex-col items-center gap-2.5">
+                <Wine className="w-7 h-7 text-[#C8B9AA]" />
+                <p className="text-sm font-semibold text-[#171412]">
+                  No hay productos que coincidan con «
+                  {search || activeRegionFilterLabel || categoryFilter}»
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 mt-1">
+                  {(search || categoryFilter !== "Todos" || hasRegionOrZoneFilter) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearch("");
+                        setCategoryFilter("Todos");
+                        setRegionFilter("all");
+                        setZoneFilter("all");
+                        focusSearchInput();
+                      }}
+                      className="min-h-[38px] px-3.5 rounded-xl border border-[#E6DFD5] text-xs font-medium text-[#171412] hover:bg-[#FAF8F5]"
+                    >
+                      Ver todo el catálogo
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomItemName(search.trim());
+                      setShowCustomItemModal(true);
+                    }}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F]"
+                  >
+                    + Cobrar como ítem libre
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3 pb-2">
+                {/* Combos section when "Combos" tab is active or search matches combos */}
+                {filteredCombos.length > 0 &&
+                  (categoryFilter === "Combos" || hasSearchQuery) && (
+                    <div className="flex flex-col gap-2">
+                      <div className="flex items-center justify-between gap-2 px-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <Tag className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
+                          <h2 className="font-editorial text-base lg:text-lg font-bold text-[#171412] tracking-tight">
+                            Combos promocionales
+                          </h2>
+                        </div>
+                        <span className="font-mono text-[11px] text-[#6E655F] tabular-nums">
+                          {filteredCombos.length} combo(s)
+                        </span>
                       </div>
-                      <span className="font-mono text-[11px] text-[#6E655F] tabular-nums">
-                        {filteredCombos.length} combo(s)
-                      </span>
-                    </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                      {filteredCombos.map((combo) => {
-                        const baseAvail = getComboStockAvailability(
-                          combo.comboComponents,
-                          stockMap
-                        );
-                        const remAvail = getRemainingMaxCombosForCart(
-                          combo.comboComponents,
-                          stockMap,
-                          cartConsumption
-                        );
-                        const isComboOut = baseAvail.outOfStock || baseAvail.availableCombos <= 0;
-                        const isComboCap = !isComboOut && remAvail.maxAddable <= 0;
-                        const regularSum = combo.comboComponents.reduce((acc, c) => {
-                          const p =
-                            (c.variantId
-                              ? unitPriceLookup.get(`${c.wineId}::${c.variantId}`)
-                              : undefined) ??
-                            unitPriceLookup.get(c.wineId) ??
-                            0;
-                          return acc + p * Math.max(1, c.qty);
-                        }, 0);
-                        const comboSavings = Math.max(0, regularSum - combo.comboPrice);
-                        const comboImg = combo.imageDataUrl || combo.imageUrl || "";
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {filteredCombos.map((combo) => {
+                          const baseAvail = getComboStockAvailability(
+                            combo.comboComponents,
+                            stockMap
+                          );
+                          const remAvail = getRemainingMaxCombosForCart(
+                            combo.comboComponents,
+                            stockMap,
+                            cartConsumption
+                          );
+                          const isComboOut = baseAvail.outOfStock || baseAvail.availableCombos <= 0;
+                          const isComboCap = !isComboOut && remAvail.maxAddable <= 0;
+                          const regularSum = combo.comboComponents.reduce((acc, c) => {
+                            const p =
+                              (c.variantId
+                                ? unitPriceLookup.get(`${c.wineId}::${c.variantId}`)
+                                : undefined) ??
+                              unitPriceLookup.get(c.wineId) ??
+                              0;
+                            return acc + p * Math.max(1, c.qty);
+                          }, 0);
+                          const comboSavings = Math.max(0, regularSum - combo.comboPrice);
+                          const comboImg = combo.imageDataUrl || combo.imageUrl || "";
 
-                        return (
-                          <div
-                            key={combo.id}
-                            className={`rounded-xl border p-3 flex flex-col justify-between gap-2.5 transition-all ${
-                              isComboOut
-                                ? "border-[#F59E0B]/45 bg-[#FFFBEB]/60 opacity-85"
-                                : "border-[#E6DFD5] bg-white hover:border-[#7A1C2E]/60 hover:shadow-md"
-                            }`}
-                          >
-                            <div className="flex items-start gap-2.5 min-w-0">
-                              <div className="w-12 h-14 rounded-lg border border-[#E6DFD5] bg-[#f5f3f0] overflow-hidden shrink-0 flex items-center justify-center">
+                          return (
+                            <div
+                              key={combo.id}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => {
+                                triggerCardClickFeedback(`combo_${combo.id}`);
+                                addComboToCart(combo);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  triggerCardClickFeedback(`combo_${combo.id}`);
+                                  addComboToCart(combo);
+                                }
+                              }}
+                              className={`cursor-pointer select-none rounded-xl border p-2.5 flex items-center gap-2.5 transition-all active:scale-[0.985] ${
+                                clickedCardKey === `combo_${combo.id}`
+                                  ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.06] ring-2 ring-[#7A1C2E]/25"
+                                  : isComboOut
+                                    ? "border-[#F59E0B]/50 bg-[#FFFBEB]/60 hover:border-[#7A1C2E]/60 hover:shadow-sm"
+                                    : "border-[#E6DFD5] bg-white hover:border-[#7A1C2E]/60 hover:shadow-sm"
+                              }`}
+                            >
+                              <div className="w-11 h-14 rounded-lg border border-[#E6DFD5] bg-[#f5f3f0] overflow-hidden shrink-0 flex items-center justify-center">
                                 {comboImg ? (
                                   <img
                                     src={comboImg}
@@ -3578,143 +3909,160 @@ export default function PosView({
                                     className="w-full h-full object-cover"
                                   />
                                 ) : (
-                                  <Tag className="w-5 h-5 text-[#7A1C2E]" />
+                                  <Tag className="w-4 h-4 text-[#7A1C2E]" />
                                 )}
                               </div>
-                              <div className="min-w-0 flex-1">
-                                <p className="text-sm font-semibold text-[#171412] leading-tight line-clamp-2">
+                              <div className="min-w-0 flex-1 flex flex-col justify-between gap-1">
+                                <p className="text-[13px] font-semibold text-[#171412] leading-tight truncate">
                                   {combo.name}
                                 </p>
-                                <p className="text-[11px] text-[#6E655F] mt-1 leading-snug line-clamp-2">
+                                <p className="text-[11px] text-[#6E655F] truncate">
                                   {combo.comboComponents
                                     .map((c) => `${c.qty}x ${c.nombre}`)
                                     .join(" + ")}
                                 </p>
-                                <p
-                                  className={`text-[11px] font-medium mt-1 tabular-nums ${
-                                    isComboOut
-                                      ? "text-[#92400E]"
-                                      : isComboCap
-                                        ? "text-[#B45309]"
-                                        : "text-[#1E6B43]"
-                                  }`}
-                                >
-                                  {isComboOut
-                                    ? `Sin stock${baseAvail.limitingComponentName ? ` (${baseAvail.limitingComponentName})` : ""}`
-                                    : `${remAvail.maxAddable} combos disp.`}
-                                </p>
+                                <div className="flex items-center justify-between gap-2 pt-0.5">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold tabular-nums whitespace-nowrap ${
+                                        isComboOut
+                                          ? "bg-[#FEF3C7] text-[#92400E]"
+                                          : isComboCap
+                                            ? "bg-[#FEF3C7] text-[#B45309]"
+                                            : "bg-[#ECFDF5] text-[#1E6B43]"
+                                      }`}
+                                    >
+                                      {isComboOut ? "Sin stock" : `${remAvail.maxAddable} disp.`}
+                                    </span>
+                                    {comboSavings > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded bg-[#7A1C2E]/10 text-[#7A1C2E] text-[10px] font-semibold whitespace-nowrap">
+                                        -{formatARS(comboSavings)}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="font-mono tabular-nums text-sm font-bold text-[#7A1C2E] shrink-0">
+                                    {formatARS(combo.comboPrice)}
+                                  </span>
+                                </div>
                               </div>
                             </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
-                            <div className="flex items-center justify-between pt-2 border-t border-[#F2EEE8] gap-2">
-                              <div className="flex flex-col min-w-0 font-mono tabular-nums">
-                                {comboSavings > 0 && (
-                                  <span className="text-[10px] text-[#6E655F] line-through leading-none">
-                                    {formatARS(regularSum)}
-                                  </span>
-                                )}
-                                <span className="text-base font-bold text-[#7A1C2E] leading-tight">
-                                  {formatARS(combo.comboPrice)}
-                                </span>
-                                {comboSavings > 0 && (
-                                  <span className="text-[10px] font-sans font-semibold text-[#1E6B43]">
-                                    Ahorro {formatARS(comboSavings)}
-                                  </span>
-                                )}
-                              </div>
+                {categoryFilter !== "Combos" && filteredCatalog.length > 0 && (
+                  <>
+                    {/* Compact Section Header */}
+                    <div className="flex items-center justify-between gap-2 px-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <Star className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
+                        <h2 className="font-editorial text-base lg:text-lg font-bold text-[#171412] tracking-tight">
+                          {hasSearchQuery
+                            ? `Resultados para «${search.trim()}»`
+                            : hasRegionOrZoneFilter
+                              ? `Origen: ${activeRegionFilterLabel}`
+                              : "Más consumidos en mostrador"}
+                        </h2>
+                      </div>
+                      <span className="font-mono text-[11px] text-[#6E655F] tabular-nums">
+                        {!hasSearchQuery && !hasRegionOrZoneFilter
+                          ? `Top ${displayedCatalog.length}`
+                          : `${filteredCatalog.length} resultado(s)`}
+                      </span>
+                    </div>
 
+                    {/* Horizontal Compact Quick-Click Product Cards */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {displayedCatalog.map((wine) => {
+                        const img = getDisplayImage(wine);
+                        const hasVariants = Boolean(wine.variants && wine.variants.length > 0);
+                        const isOut = Boolean(wine.outOfStock) || wine.cantidad <= 0;
+                        const inCartForWine = cartConsumption.get(wine.id) ?? 0;
+                        const remainingForCard = Math.max(0, Math.round(wine.cantidad) - inCartForWine);
+                        const isAtCardStockLimit = !isOut && remainingForCard <= 0;
+                        const isLowStock = !isOut && wine.cantidad <= 4;
+                        const hasActivePrice =
+                          priceTier === "wholesale"
+                            ? wine.precioMayorista != null || wine.precio !== null
+                            : wine.precio !== null;
+                        const displayPrice = getEffectivePosPrice(wine, undefined, priceTier);
+                        const usesWholesalePrice =
+                          priceTier === "wholesale" && wine.precioMayorista != null;
+                        const winePromos = getPromotionsAffectingWine(
+                          activePosPromos,
+                          wine,
+                          "pos"
+                        );
+                        const needsBarcodeAction =
+                          Boolean(onOpenWineDetail) &&
+                          !wine.codigoBarra &&
+                          !wine.codigoBarraCaja;
+                        const sublineText = [
+                          wine.bodega,
+                          wine.varietal,
+                          wine.cosecha,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
+
+                        return (
+                          <div
+                            key={wine.id}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => {
+                              triggerCardClickFeedback(wine.id);
+                              if (hasVariants) {
+                                setVariantPickerWine(wine);
+                              } else {
+                                addItemToCart(wine);
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                triggerCardClickFeedback(wine.id);
+                                if (hasVariants) {
+                                  setVariantPickerWine(wine);
+                                } else {
+                                  addItemToCart(wine);
+                                }
+                              }
+                            }}
+                            title={
+                              hasVariants
+                                ? `Clic para elegir cepa de ${wine.nombre}`
+                                : `Clic para agregar +1 ${wine.nombre} al ticket`
+                            }
+                            className={`relative group cursor-pointer select-none rounded-xl border p-2.5 flex items-center gap-2.5 transition-all active:scale-[0.985] ${
+                              clickedCardKey === wine.id
+                                ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.06] ring-2 ring-[#7A1C2E]/25 shadow-sm"
+                                : isOut
+                                  ? "border-[#F59E0B]/55 bg-[#FFFBEB]/50 hover:border-[#7A1C2E]/60 hover:shadow-sm"
+                                  : "border-[#E6DFD5] bg-white hover:border-[#7A1C2E]/60 hover:shadow-sm"
+                            }`}
+                          >
+                            {/* Top-right discreet barcode icon for Assign Barcode */}
+                            {needsBarcodeAction && onOpenWineDetail && (
                               <button
                                 type="button"
-                                onClick={() => addComboToCart(combo)}
-                                className={`h-9 px-3 rounded-lg flex items-center justify-center gap-1 text-xs font-semibold transition-all shrink-0 whitespace-nowrap active:scale-95 ${
-                                  isComboOut || isComboCap
-                                    ? "bg-[#FFFBEB] border border-[#F59E0B]/60 text-[#92400E] hover:bg-[#FEF3C7]"
-                                    : "bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white shadow-sm"
-                                }`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenWineDetail(wine);
+                                }}
+                                title="Asignar código de barras"
+                                aria-label={`Asignar código de barras a ${wine.nombre}`}
+                                className="absolute top-1.5 right-1.5 w-6 h-6 rounded-md text-[#6E655F] hover:text-[#7A1C2E] hover:bg-[#FAF8F5] flex items-center justify-center transition-colors"
                               >
-                                <Plus className="w-3.5 h-3.5" />
-                                <span>{isComboOut ? "Combo (Sin stock)" : "Combo"}</span>
+                                <ScanBarcode className="w-3.5 h-3.5" />
                               </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
+                            )}
 
-              {categoryFilter !== "Combos" && filteredCatalog.length > 0 && (
-                <>
-                  {/* Section Header */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-                    <div className="flex items-center gap-2">
-                      <Star className="w-4 h-4 text-[#7A1C2E] shrink-0" />
-                      <h2 className="font-editorial text-xl lg:text-2xl font-bold text-[#171412] tracking-tight">
-                        {hasSearchQuery
-                          ? `Resultados para «${search.trim()}»`
-                          : hasRegionOrZoneFilter
-                            ? `Origen: ${activeRegionFilterLabel}`
-                            : "Más consumidos en mostrador"}
-                      </h2>
-                    </div>
-                    <span className="font-mono text-[11px] text-[#6E655F] tabular-nums">
-                      {!hasSearchQuery && !hasRegionOrZoneFilter
-                        ? `Sugerencias en reposo · ${displayedCatalog.length} producto(s)`
-                        : `${filteredCatalog.length} resultado(s)`}
-                    </span>
-                  </div>
-
-                  {/* Responsive Cards: Compact row on mobile, 3-col PC bottle cards on lg+ */}
-                  <div
-                    className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 lg:gap-3 ${
-                      hasSearchQuery || hasRegionOrZoneFilter
-                        ? "max-h-[64vh] overflow-y-auto pr-0.5"
-                        : ""
-                    }`}
-                  >
-                    {displayedCatalog.map((wine) => {
-                      const img = getDisplayImage(wine);
-                      const hasVariants = Boolean(wine.variants && wine.variants.length > 0);
-                      const isOut = Boolean(wine.outOfStock) || wine.cantidad <= 0;
-                      const inCartForWine = cartConsumption.get(wine.id) ?? 0;
-                      const remainingForCard = Math.max(0, Math.round(wine.cantidad) - inCartForWine);
-                      const isAtCardStockLimit = !isOut && remainingForCard <= 0;
-                      const soldCount = salesCountByWineId.get(wine.id) ?? 0;
-                      const isLowStock = !isOut && wine.cantidad <= 4;
-                      const hasActivePrice =
-                        priceTier === "wholesale"
-                          ? wine.precioMayorista != null || wine.precio !== null
-                          : wine.precio !== null;
-                      const displayPrice = getEffectivePosPrice(wine, undefined, priceTier);
-                      const usesWholesalePrice =
-                        priceTier === "wholesale" && wine.precioMayorista != null;
-                      const winePromos = getPromotionsAffectingWine(
-                        activePosPromos,
-                        wine,
-                        "pos"
-                      );
-
-                      return (
-                        <div
-                          key={wine.id}
-                          className={`group rounded-2xl lg:rounded-xl border p-3 flex items-center lg:flex-col lg:items-stretch lg:justify-between gap-3 transition-all ${
-                            isOut
-                              ? "border-[#F59E0B]/55 bg-[#FFFBEB]/45 hover:border-[#7A1C2E]/60 hover:shadow-md"
-                              : "border-[#E6DFD5] bg-white hover:border-[#7A1C2E]/60 hover:shadow-md"
-                          }`}
-                        >
-                          {/* Top / Main clickable block */}
-                          <button
-                            type="button"
-                            onClick={() =>
-                              hasVariants
-                                ? setVariantPickerWine(wine)
-                                : addItemToCart(wine)
-                            }
-                            className="flex-1 min-w-0 flex items-center lg:items-start gap-3 text-left"
-                          >
+                            {/* Left Thumbnail */}
                             <div
-                              className={`w-12 h-14 lg:w-14 lg:h-20 rounded-lg border border-[#E6DFD5] bg-[#f5f3f0] overflow-hidden shrink-0 flex items-center justify-center ${
+                              className={`w-11 h-14 rounded-lg border border-[#E6DFD5] bg-[#f5f3f0] overflow-hidden shrink-0 flex items-center justify-center ${
                                 isOut ? "opacity-60 grayscale-[25%]" : ""
                               }`}
                             >
@@ -3723,278 +4071,95 @@ export default function PosView({
                                   src={img}
                                   alt={wine.nombre}
                                   referrerPolicy="no-referrer"
-                                  className="w-full h-full object-cover lg:group-hover:scale-105 transition-transform duration-300"
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
                                 />
                               ) : (
-                                <Wine className="w-5 h-5 text-[#C8B9AA]" />
+                                <Wine className="w-4 h-4 text-[#C8B9AA]" />
                               )}
                             </div>
 
-                            <div className="min-w-0 flex-1 flex flex-col">
-                              {wine.bodega && (
-                                <span className="hidden lg:block text-[11px] text-[#6E655F] truncate">
-                                  {wine.bodega}
-                                </span>
-                              )}
-                              <p className="text-sm font-semibold text-[#171412] leading-tight line-clamp-1 lg:line-clamp-2">
+                            {/* Right 2-3 Clean Data Lines */}
+                            <div className="min-w-0 flex-1 flex flex-col justify-between gap-1">
+                              <p
+                                className={`text-[13px] font-semibold text-[#171412] leading-tight truncate ${
+                                  needsBarcodeAction ? "pr-6" : ""
+                                }`}
+                              >
                                 {wine.nombre}
                               </p>
-                              <p className="lg:hidden text-[11px] text-[#6E655F] truncate">
-                                {[wine.bodega, wine.varietal, wine.cosecha, wine.region]
-                                  .filter(Boolean)
-                                  .join(" · ")}
+
+                              <p className="text-[11px] text-[#6E655F] truncate">
+                                {sublineText || wine.tipo}
+                                {hasVariants ? ` · ${wine.variants!.length} cepas` : ""}
                               </p>
-                              {/* Desktop Zero-Pill Metadata */}
-                              <div className="hidden lg:flex flex-wrap items-center gap-x-1 text-[11px] text-[#6E655F] mt-1 truncate">
-                                {wine.varietal && <span>{wine.varietal}</span>}
-                                {wine.varietal && wine.cosecha && <span>·</span>}
-                                {wine.cosecha && <span>{wine.cosecha}</span>}
-                                {wine.region && (wine.varietal || wine.cosecha) && <span>·</span>}
-                                {wine.region && <span>{wine.region}</span>}
-                                {(wine.varietal || wine.cosecha || wine.region) && <span>·</span>}
-                                <span
-                                  className={`font-medium ${
-                                    isOut
-                                      ? "text-[#92400E]"
-                                      : isLowStock
-                                        ? "text-[#B45309]"
-                                        : "text-[#1E6B43]"
-                                  }`}
-                                >
-                                  {wine.cantidad < 0
-                                    ? `Sin stock (${wine.cantidad})`
-                                    : isOut
-                                      ? "Sin stock"
-                                      : `${wine.cantidad} disp.`}
-                                </span>
-                              </div>
-                              {winePromos.length > 0 && (
-                                <p className="text-[11px] font-medium text-[#1E6B43] truncate mt-0.5">
-                                  Promo: {formatPromoRuleShortLabel(winePromos[0])}
-                                  {winePromos.length > 1 ? ` (+${winePromos.length - 1})` : ""}
-                                </p>
-                              )}
-                              {/* Mobile Price/Stock Row */}
-                              <div className="flex lg:hidden flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] font-mono tabular-nums">
-                                <span className="font-semibold text-[#7A1C2E]">
-                                  {hasActivePrice ? formatARS(displayPrice) : "Sin precio"}
-                                </span>
-                                {usesWholesalePrice && (
-                                  <span className="text-[10px] font-sans font-semibold text-[#171412]">
-                                    · May.
+
+                              <div className="flex items-center justify-between gap-2 pt-0.5">
+                                <div className="flex items-center gap-1 min-w-0 overflow-hidden">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold tabular-nums whitespace-nowrap ${
+                                      isOut || isAtCardStockLimit
+                                        ? "bg-[#FEF3C7] text-[#92400E]"
+                                        : isLowStock
+                                          ? "bg-[#FFFBEB] text-[#B45309]"
+                                          : "bg-[#ECFDF5] text-[#1E6B43]"
+                                    }`}
+                                  >
+                                    {wine.cantidad < 0
+                                      ? `Stock ${wine.cantidad}`
+                                      : isOut
+                                        ? "Sin stock"
+                                        : `${wine.cantidad} disp.`}
                                   </span>
-                                )}
-                                <span className={isOut ? "text-[#92400E] font-semibold" : "text-[#6E655F]"}>
-                                  ·{" "}
-                                  {wine.cantidad < 0
-                                    ? `Sin stock (${wine.cantidad})`
-                                    : isOut
-                                      ? "Sin stock"
-                                      : `${wine.cantidad} bot.`}
-                                </span>
-                                {soldCount > 0 && (
-                                  <span className="text-[#1E6B43] font-semibold">
-                                    · {soldCount} vend.
-                                  </span>
-                                )}
-                                {hasVariants && (
-                                  <span className="text-[#7A1C2E] font-sans font-medium">
-                                    · {wine.variants!.length} cepas
-                                  </span>
-                                )}
-                              </div>
-                              {/* Desktop extra metadata: sold count / barcode / variants */}
-                              {(soldCount > 0 || hasVariants || wine.codigoBarra || wine.codigoBarraCaja) && (
-                                <div className="hidden lg:flex flex-wrap items-center gap-x-1.5 mt-1 text-[10px] font-mono text-[#6E655F] truncate">
-                                  {soldCount > 0 && (
-                                    <span className="text-[#1E6B43] font-semibold">
-                                      {soldCount} vend.
-                                    </span>
-                                  )}
-                                  {hasVariants && (
-                                    <span className="text-[#7A1C2E] font-sans font-semibold">
-                                      {soldCount > 0 ? "· " : ""}
-                                      {wine.variants!.length} cepas
-                                    </span>
-                                  )}
-                                  {wine.codigoBarra && (
-                                    <span className="truncate">
-                                      {soldCount > 0 || hasVariants ? "· " : ""}
-                                      {wine.codigoBarra}
-                                    </span>
-                                  )}
-                                  {wine.codigoBarraCaja && (
-                                    <span className="truncate text-[#7A1C2E]">
-                                      {soldCount > 0 || hasVariants || wine.codigoBarra ? "· " : ""}
-                                      Caja x{wine.unidadesPorCaja || 6}
+
+                                  {winePromos.length > 0 && (
+                                    <span
+                                      title={formatPromoRuleShortLabel(winePromos[0])}
+                                      className="px-1.5 py-0.5 rounded bg-[#7A1C2E]/10 text-[#7A1C2E] text-[10px] font-semibold truncate max-w-[110px]"
+                                    >
+                                      {formatPromoRuleShortLabel(winePromos[0])}
                                     </span>
                                   )}
                                 </div>
-                              )}
+
+                                <div className="flex items-baseline gap-1 shrink-0 font-mono tabular-nums">
+                                  {usesWholesalePrice && (
+                                    <span className="text-[9px] font-sans font-semibold text-[#6E655F]">
+                                      May.
+                                    </span>
+                                  )}
+                                  <span className="text-sm font-bold text-[#7A1C2E] leading-none">
+                                    {hasActivePrice ? formatARS(displayPrice) : "Sin precio"}
+                                  </span>
+                                </div>
+                              </div>
                             </div>
-                          </button>
-
-                      {/* Mobile Action Stack */}
-                      <div className="flex lg:hidden flex-col gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            hasVariants
-                              ? setVariantPickerWine(wine)
-                              : addItemToCart(wine)
-                          }
-                          aria-label={
-                            isOut
-                              ? `Agregar ${wine.nombre} (sin stock)`
-                              : `Agregar ${wine.nombre} al ticket`
-                          }
-                          className={`min-h-[38px] min-w-[38px] px-2.5 rounded-xl flex items-center justify-center gap-1 text-xs font-semibold ${
-                            isOut || isAtCardStockLimit
-                              ? "bg-[#FFFBEB] border border-[#F59E0B]/60 text-[#92400E] hover:bg-[#FEF3C7]"
-                              : "bg-[#7A1C2E] text-white hover:bg-[#9E2A3F]"
-                          }`}
-                        >
-                          <Plus className="w-4 h-4" />
-                          {isOut ? (
-                            <span className="hidden sm:inline">Sin stock</span>
-                          ) : (
-                            hasVariants && <span className="hidden sm:inline">Elegir</span>
-                          )}
-                        </button>
-                        {onOpenWineDetail && !wine.codigoBarra && !wine.codigoBarraCaja && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenWineDetail(wine)}
-                            title="Asignar código de barras en la ficha"
-                            className="min-h-[26px] px-1.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-[10px] text-[#6E655F] hover:text-[#171412]"
-                          >
-                            + Cód.
-                          </button>
-                        )}
-                      </div>
-
-                      {/* Desktop Price + Burgundy Add CTA Footer */}
-                      <div className="hidden lg:flex items-center justify-between pt-2 border-t border-[#F2EEE8] gap-2">
-                        <div className="flex flex-col min-w-0">
-                          <span className="font-mono tabular-nums text-lg font-bold text-[#7A1C2E] leading-none">
-                            {hasActivePrice ? formatARS(displayPrice) : "Sin precio"}
-                          </span>
-                          {usesWholesalePrice && (
-                            <span className="text-[10px] font-medium text-[#171412] mt-0.5">
-                              Precio mayorista
-                            </span>
-                          )}
-                          {onOpenWineDetail && !wine.codigoBarra && !wine.codigoBarraCaja && (
-                            <button
-                              type="button"
-                              onClick={() => onOpenWineDetail(wine)}
-                              className="text-left text-[10px] text-[#6E655F] hover:text-[#7A1C2E] mt-1 underline-offset-2 hover:underline"
-                            >
-                              + Asignar cód.
-                            </button>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            hasVariants
-                              ? setVariantPickerWine(wine)
-                              : addItemToCart(wine)
-                          }
-                          title={
-                            isOut
-                              ? "Sin stock (permitido vender en Caja POS)"
-                              : isAtCardStockLimit
-                                ? "Superará el stock disponible (permitido en Caja POS)"
-                                : hasVariants
-                                  ? "Elegir cepa / subproducto"
-                                  : "Sumar al ticket"
-                          }
-                          aria-label={
-                            isOut
-                              ? `Agregar ${wine.nombre} (sin stock)`
-                              : `Agregar ${wine.nombre} al ticket`
-                          }
-                          className={`h-9 min-w-[36px] px-2.5 rounded-lg flex items-center justify-center gap-1 text-xs font-semibold transition-all shrink-0 active:scale-95 ${
-                            isOut || isAtCardStockLimit
-                              ? "bg-[#FFFBEB] border border-[#F59E0B]/60 text-[#92400E] hover:bg-[#FEF3C7]"
-                              : "bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white shadow-sm"
-                          }`}
-                        >
-                          <Plus className="w-4 h-4" />
-                          {isOut ? (
-                            <span>Sin stock</span>
-                          ) : isAtCardStockLimit ? (
-                            <span>+ Neg.</span>
-                          ) : (
-                            hasVariants && <span>Elegir</span>
-                          )}
-                        </button>
-                      </div>
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
+                  </>
+                )}
               </div>
-              </>
-              )}
-            </div>
-          )}
-
-          {/* PC Quick Access: Last Scanned Barcode History Strip */}
-          <div className="hidden lg:flex bg-[#f5f3f0] border border-[#E6DFD5]/80 px-4 py-3 rounded-xl items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <History className="w-5 h-5 text-[#6E655F] shrink-0" />
-              <div className="flex flex-col min-w-0">
-                <span className="text-xs font-semibold text-[#171412]">
-                  Último código escaneado
-                </span>
-                <span className="font-mono text-[11px] text-[#6E655F] truncate">
-                  {lastScannedLog ? (
-                    <>
-                      <span
-                        className={
-                          lastScannedLog.found
-                            ? "text-[#1E6B43] font-semibold"
-                            : "text-[#B91C1C] font-semibold"
-                        }
-                      >
-                        [{lastScannedLog.at}] {lastScannedLog.code}
-                      </span>
-                      {" · "}
-                      {lastScannedLog.label}
-                    </>
-                  ) : (
-                    "Listo para recibir lecturas de lector HID USB/Bluetooth o cámara (F2)"
-                  )}
-                </span>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setHardwareModalTab("scanner")}
-              className="px-3 py-1.5 bg-white hover:bg-[#F2EEE8] border border-[#E6DFD5] text-xs font-medium rounded-lg text-[#6E655F] hover:text-[#171412] transition-colors shrink-0"
-            >
-              Config. Escáner
-            </button>
+            )}
           </div>
         </section>
 
         {/* ============================================== */}
-        {/* RIGHT PANE (~40% desktop): Live Ticket & Checkout */}
+        {/* RIGHT PANE (~40% desktop): Fixed Ticket & Checkout */}
         {/* ============================================== */}
-        <section className="lg:col-span-5 bg-white border border-[#E6DFD5] rounded-2xl lg:rounded-xl shadow-md overflow-hidden flex flex-col lg:sticky lg:top-20">
-          {/* Ticket Header */}
-          <div className="p-4 bg-[#f5f3f0] border-b border-[#E6DFD5]/80 flex flex-col gap-3">
+        <section className="lg:col-span-5 bg-white border border-[#E6DFD5] rounded-xl shadow-md overflow-hidden flex flex-col lg:h-full lg:min-h-0">
+          {/* Ticket Header (Fixed Top) */}
+          <div className="shrink-0 p-3 bg-[#f5f3f0] border-b border-[#E6DFD5]/80 flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                <h2 className="font-editorial text-2xl font-bold text-[#171412] tracking-tight leading-none">
+                <h2 className="font-editorial text-xl font-bold text-[#171412] tracking-tight leading-none">
                   Ticket {formatTicketNumber(ticketTemplate.nextTicketNumber)}
                 </h2>
-                <span className="font-mono text-[11px] text-[#6E655F] bg-[#fbf9f6] border border-[#E6DFD5] px-2 py-0.5 rounded">
+                <span className="font-mono text-[10px] text-[#6E655F] bg-[#fbf9f6] border border-[#E6DFD5] px-1.5 py-0.5 rounded">
                   {cart.length > 0 ? "Activo" : "En espera"}
                 </span>
                 {priceTier === "wholesale" && (
-                  <span className="text-[11px] font-semibold text-white bg-[#171412] px-2 py-0.5 rounded">
+                  <span className="text-[10px] font-semibold text-white bg-[#171412] px-1.5 py-0.5 rounded">
                     Mayorista
                   </span>
                 )}
@@ -4009,12 +4174,12 @@ export default function PosView({
                       else setShowHeldDrawer((v) => !v);
                     }}
                     title="Pausar ticket en espera (F8)"
-                    className="min-h-[34px] px-2.5 bg-white hover:bg-[#efeeeb] border border-[#E6DFD5] text-[#171412] rounded-lg text-xs font-medium inline-flex items-center gap-1.5 shadow-2xs transition-colors"
+                    className="h-7 px-2 bg-white hover:bg-[#efeeeb] border border-[#E6DFD5] text-[#171412] rounded-lg text-[11px] font-medium inline-flex items-center gap-1 shadow-2xs transition-colors"
                   >
                     <PauseCircle className="w-3.5 h-3.5 text-[#B45309]" />
                     <span>Pausar</span>
                     {heldOrders.length > 0 && (
-                      <span className="px-1.5 py-0.2 bg-[#7A1C2E] text-white font-mono text-[10px] rounded-full">
+                      <span className="px-1 bg-[#7A1C2E] text-white font-mono text-[10px] rounded-full">
                         {heldOrders.length}
                       </span>
                     )}
@@ -4029,10 +4194,12 @@ export default function PosView({
                       setActiveWebOrder(null);
                       setActiveQuote(null);
                       setIsBonusMode(false);
+                      setEditingPriceKey(null);
+                      focusSearchInput();
                     }}
                     title="Vaciar ticket actual"
                     aria-label="Vaciar ticket actual"
-                    className="min-h-[34px] min-w-[34px] rounded-lg border border-[#E6DFD5] bg-white text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center transition-colors"
+                    className="h-7 w-7 rounded-lg border border-[#E6DFD5] bg-white text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center transition-colors"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -4041,15 +4208,15 @@ export default function PosView({
             </div>
 
             {activeWebOrder && (
-              <div className="rounded-lg bg-[#7A1C2E]/10 border border-[#7A1C2E]/30 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+              <div className="rounded-lg bg-[#7A1C2E]/10 border border-[#7A1C2E]/30 px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
                 <div className="min-w-0">
-                  <p className="font-semibold text-[#7A1C2E] truncate">
-                    Facturando Pedido Web · {activeWebOrder.customerName}
+                  <p className="font-semibold text-[#7A1C2E] truncate text-[11px]">
+                    Pedido Web · {activeWebOrder.customerName}
                   </p>
-                  <p className="text-[11px] text-[#564243] truncate">
+                  <p className="text-[10px] text-[#564243] truncate">
                     {activeWebOrder.deliveryLabel}
                     {activeWebOrder.stockAlreadyDeducted
-                      ? " · Stock ya descontado al confirmar"
+                      ? " · Stock descontado"
                       : " · Descontará stock al cobrar"}
                   </p>
                 </div>
@@ -4066,15 +4233,15 @@ export default function PosView({
             )}
 
             {activeQuote && (
-              <div className="rounded-lg bg-sky-50 border border-sky-200 px-3 py-2 flex flex-col gap-1.5 text-xs">
+              <div className="rounded-lg bg-sky-50 border border-sky-200 px-2.5 py-1.5 flex flex-col gap-1 text-xs">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <p className="font-semibold text-sky-900 truncate">
-                      Facturando Presupuesto {formatQuoteNumber(activeQuote.quoteNumber)} ·{" "}
+                    <p className="font-semibold text-sky-900 truncate text-[11px]">
+                      Presupuesto {formatQuoteNumber(activeQuote.quoteNumber)} ·{" "}
                       {activeQuote.customerName}
                     </p>
-                    <p className="text-[11px] text-sky-800/85 truncate">
-                      Válido hasta {formatIsoDateAr(activeQuote.validUntil)} · Descontará stock al cobrar
+                    <p className="text-[10px] text-sky-800/85 truncate">
+                      Válido hasta {formatIsoDateAr(activeQuote.validUntil)}
                     </p>
                   </div>
                   <button
@@ -4088,35 +4255,32 @@ export default function PosView({
                   </button>
                 </div>
                 {quotePriceChangesCount > 0 && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-sky-200/80">
-                    <span className="text-[11px] font-medium text-amber-900">
-                      {quotePriceChangesCount}{" "}
-                      {quotePriceChangesCount === 1
-                        ? "artículo cambió de precio desde el presupuesto"
-                        : "artículos cambiaron de precio desde el presupuesto"}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-sky-200/80">
+                    <span className="text-[10px] font-medium text-amber-900">
+                      {quotePriceChangesCount} cambio(s) de precio
                     </span>
                     <button
                       type="button"
                       onClick={() =>
                         handleApplyQuotePriceMode(!activeQuote.usingCurrentPrices)
                       }
-                      className="px-2.5 py-1 rounded-md bg-white border border-sky-300 text-[11px] font-semibold text-sky-900 hover:bg-sky-100"
+                      className="px-2 py-0.5 rounded bg-white border border-sky-300 text-[10px] font-semibold text-sky-900 hover:bg-sky-100"
                     >
                       {activeQuote.usingCurrentPrices
-                        ? "Mantener precio del presupuesto"
-                        : "Actualizar a precios vigentes"}
+                        ? "Precio presupuesto"
+                        : "Actualizar precios"}
                     </button>
                   </div>
                 )}
               </div>
             )}
 
-            {/* Customer Selector Bar (F4) */}
-            <div className="bg-[#fbf9f6] border border-[#E6DFD5]/80 px-3 py-2 rounded-lg flex items-center justify-between gap-2">
+            {/* Compact Customer Selector Bar (F4) */}
+            <div className="bg-[#fbf9f6] border border-[#E6DFD5]/80 px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2">
               {showCustomerEditor ? (
                 <div className="flex flex-col gap-1.5 flex-1">
-                  <div className="flex items-center gap-2 flex-1">
-                    <User className="w-4 h-4 text-[#7A1C2E] shrink-0" />
+                  <div className="flex items-center gap-1.5 flex-1">
+                    <User className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
                     <input
                       ref={customerInputRef}
                       type="text"
@@ -4134,12 +4298,12 @@ export default function PosView({
                       }}
                       placeholder="Nombre / Razón social del cliente..."
                       aria-label="Nombre del cliente"
-                      className="flex-1 min-h-[32px] px-2.5 rounded-md border border-[#7A1C2E]/40 bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                      className="flex-1 min-h-[28px] px-2 rounded-md border border-[#7A1C2E]/40 bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                     />
                     <button
                       type="button"
                       onClick={() => setShowCustomerEditor(false)}
-                      className="min-h-[32px] px-2.5 rounded-md bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F]"
+                      className="min-h-[28px] px-2.5 rounded-md bg-[#7A1C2E] text-white text-[11px] font-semibold hover:bg-[#9E2A3F]"
                     >
                       Listo
                     </button>
@@ -4154,7 +4318,7 @@ export default function PosView({
                         if (found) setCustomerName(found.name);
                       }}
                       aria-label="Elegir cliente registrado"
-                      className="min-h-[30px] px-2 rounded-md border border-[#E6DFD5] bg-white text-[11px] text-[#171412]"
+                      className="min-h-[28px] px-2 rounded-md border border-[#E6DFD5] bg-white text-[11px] text-[#171412]"
                     >
                       <option value="">-- Elegir cliente registrado ({customers.length}) --</option>
                       {customers.map((c) => (
@@ -4168,17 +4332,16 @@ export default function PosView({
               ) : (
                 <>
                   <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <User className="w-4 h-4 text-[#6E655F] shrink-0" />
-                    <div className="flex flex-col min-w-0">
-                      <span className="text-xs font-semibold text-[#171412] truncate">
-                        {customerName.trim() || "Cliente Mostrador"}
-                      </span>
-                      <span className="text-[11px] text-[#6E655F] truncate">
-                        {evalResult.lines.length === 0
-                          ? "Consumidor Final · Ticket no fiscal"
-                          : `${evalResult.lines.reduce((a, c) => a + c.qty, 0)} unidad(es) en ${evalResult.lines.length} línea(s)`}
-                      </span>
-                    </div>
+                    <User className="w-3.5 h-3.5 text-[#6E655F] shrink-0" />
+                    <span className="text-xs font-semibold text-[#171412] truncate">
+                      {customerName.trim() || "Cliente Mostrador"}
+                    </span>
+                    <span className="text-[11px] text-[#6E655F] truncate">
+                      ·{" "}
+                      {evalResult.lines.length === 0
+                        ? "Consumidor Final"
+                        : `${evalResult.lines.reduce((a, c) => a + c.qty, 0)} u.`}
+                    </span>
                   </div>
                   <button
                     type="button"
@@ -4189,30 +4352,30 @@ export default function PosView({
                         customerInputRef.current?.select();
                       });
                     }}
-                    className="text-xs font-semibold text-[#7A1C2E] hover:text-[#9E2A3F] inline-flex items-center gap-1 shrink-0"
+                    className="text-[11px] font-semibold text-[#7A1C2E] hover:text-[#9E2A3F] inline-flex items-center gap-1 shrink-0"
                   >
                     <span>Cambiar (F4)</span>
-                    <Pencil className="w-3.5 h-3.5" />
+                    <Pencil className="w-3 h-3" />
                   </button>
                 </>
               )}
             </div>
           </div>
 
-          {/* Cart Items */}
-          {evalResult.lines.length === 0 ? (
-            <div className="p-8 text-center flex flex-col items-center gap-2 text-[#6E655F]">
-              <ScanBarcode className="w-8 h-8 text-[#C8B9AA]" />
-              <p className="text-xs font-medium text-[#171412]">
-                Escaneá o tocá un producto para empezar
-              </p>
-              <p className="text-[11px]">
-                Podés disparar con tu escáner de códigos en cualquier momento.
-              </p>
-            </div>
-          ) : (
-            <div className="p-4 flex flex-col gap-2.5 max-h-[360px] overflow-y-auto">
-              {evalResult.lines.map((ev) => {
+          {/* Independently Scrollable Ticket Items List */}
+          <div className="flex-1 min-h-0 overflow-y-auto p-2.5 flex flex-col gap-1.5 bg-white">
+            {evalResult.lines.length === 0 ? (
+              <div className="flex-1 min-h-[140px] p-6 text-center flex flex-col items-center justify-center gap-1.5 text-[#6E655F]">
+                <ScanBarcode className="w-7 h-7 text-[#C8B9AA]" />
+                <p className="text-xs font-medium text-[#171412]">
+                  Escaneá o tocá un producto para empezar
+                </p>
+                <p className="text-[11px]">
+                  El lector HID USB/Bluetooth agrega unidades al instante.
+                </p>
+              </div>
+            ) : (
+              evalResult.lines.map((ev) => {
                 const primaryKey = ev.sourceKeys[0];
                 const rawLine = !ev.isAutoCombo
                   ? cart.find((c) => c.key === primaryKey)
@@ -4221,13 +4384,6 @@ export default function PosView({
                 const hasLineDiscount = ev.discountAmount > 0;
                 const activeDiscountType: PosItemDiscountType =
                   ev.discountType ?? "percent";
-                const discountChipText = ev.manualDiscountLocked && hasLineDiscount
-                  ? activeDiscountType === "percent"
-                    ? `${ev.discountValue ?? 0}% desc`
-                    : `-${formatARS(ev.discountAmount)}`
-                  : ev.promoName && hasLineDiscount
-                    ? "Cambiar"
-                    : "+ Desc.";
 
                 const liveWine =
                   !ev.isCombo &&
@@ -4257,21 +4413,16 @@ export default function PosView({
                     );
 
                 const isBonusLine = Boolean(ev.isBonus || rawLine?.isBonus);
-                const displayVariantLabel = isBonusLine
-                  ? ev.variantLabel
-                      .replace(/\s*·?\s*(?:🎁\s*)?Bonificaci[oó]n(?:\s*\(Sin cargo\))?/gi, "")
-                      .replace(/\s*·?\s*Bonificado$/i, "")
-                      .trim()
-                  : ev.variantLabel;
-                const grossCompare = ev.isCombo
-                  ? ev.regularUnitPrice * ev.qty
-                  : ev.unitPrice * ev.qty;
-                const showStrikethrough = grossCompare > ev.lineTotal;
+                const isPriceEditing =
+                  editingPriceKey === primaryKey &&
+                  !isBonusLine &&
+                  !ev.isAutoCombo &&
+                  Boolean(rawLine);
 
                 return (
                   <div
                     key={ev.key}
-                    className={`p-3 border rounded-lg flex flex-col gap-2 shadow-2xs ${
+                    className={`px-2.5 py-1.5 border rounded-lg flex flex-col gap-1 transition-colors ${
                       isBonusLine
                         ? "bg-[#F2FBF6] border-[#A7F3D0]"
                         : ev.isCombo
@@ -4279,100 +4430,16 @@ export default function PosView({
                           : "bg-[#fbf9f6] border-[#E6DFD5]/80"
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <h4 className="text-xs sm:text-sm font-semibold text-[#171412] leading-snug truncate">
-                            {ev.nombre}
-                          </h4>
-                          {isBonusLine && (
-                            <span className="px-1.5 py-0.5 rounded bg-[#1E6B43]/15 text-[#1E6B43] text-[10px] font-bold uppercase tracking-wide shrink-0">
-                              Bonificado
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-[#6E655F] truncate mt-0.5">
-                          <span>Cant: {ev.qty}</span>
-                          <span className="mx-1">·</span>
-                          <span>
-                            {isBonusLine ? "Bonificado ($0)" : `Unit: ${formatARS(ev.unitPrice)}`}
-                          </span>
-                          {ev.isCombo && (
-                            <>
-                              <span className="mx-1">·</span>
-                              <span className="text-[#7A1C2E] font-semibold">
-                                {ev.isAutoCombo ? "Combo automático" : "Combo"}
-                              </span>
-                            </>
-                          )}
-                          {liveWine && (
-                            <>
-                              <span className="mx-1">·</span>
-                              <span
-                                className={
-                                  Boolean(liveWine.outOfStock) ||
-                                  liveWine.cantidad <= 0 ||
-                                  totalParentQtyInCart > liveWine.cantidad
-                                    ? "text-[#92400E] font-semibold"
-                                    : ""
-                                }
-                              >
-                                {Boolean(liveWine.outOfStock) || liveWine.cantidad <= 0
-                                  ? `Sin stock (quedará ${Math.round(liveWine.cantidad - totalParentQtyInCart)})`
-                                  : totalParentQtyInCart > liveWine.cantidad
-                                    ? `Stock: ${liveWine.cantidad} (quedará ${Math.round(liveWine.cantidad - totalParentQtyInCart)})`
-                                    : `Stock: ${liveWine.cantidad}`}
-                              </span>
-                            </>
-                          )}
-                          {!ev.isCombo && displayVariantLabel && (
-                            <>
-                              <span className="mx-1">·</span>
-                              <span>{displayVariantLabel}</span>
-                            </>
-                          )}
-                          {hasLineDiscount && (
-                            <>
-                              <span className="mx-1">·</span>
-                              <span className="text-[#1E6B43] font-medium">
-                                {!ev.manualDiscountLocked && ev.promoName
-                                  ? `Promo ${ev.promoName} (-${formatARS(ev.discountAmount)})`
-                                  : `Desc. (-${formatARS(ev.discountAmount)})`}
-                              </span>
-                            </>
-                          )}
-                        </div>
+                    {/* Main Line: Wine Name + [- qty +] + Bold Line Subtotal + Remove X */}
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        title={ev.nombre}
+                        className="text-xs font-semibold text-[#171412] truncate flex-1 min-w-0"
+                      >
+                        {ev.nombre}
+                      </span>
 
-                        {ev.isCombo && ev.comboComponents && ev.comboComponents.length > 0 && (
-                          <div className="mt-1 flex flex-col gap-0.5 text-[11px] text-[#564243]">
-                            {ev.comboComponents.map((comp, cIdx) => (
-                              <span key={`${ev.key}_c_${cIdx}`} className="truncate">
-                                - {comp.qty * ev.qty}x {comp.nombre}
-                                {comp.variantLabel ? ` (${comp.variantLabel})` : ""}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="text-right font-mono tabular-nums flex flex-col items-end shrink-0">
-                        {showStrikethrough && (
-                          <span className="text-[10px] text-[#6E655F] line-through leading-none mb-0.5">
-                            {formatARS(grossCompare)}
-                          </span>
-                        )}
-                        <span
-                          className={`text-xs sm:text-sm font-bold ${
-                            isBonusLine ? "text-[#1E6B43]" : "text-[#171412]"
-                          }`}
-                        >
-                          {formatARS(ev.lineTotal)}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 pt-0.5">
-                      <div className="flex items-center gap-1 bg-[#efeeeb] rounded-md p-0.5">
+                      <div className="flex items-center gap-0.5 bg-[#efeeeb] rounded-md p-0.5 shrink-0">
                         <button
                           type="button"
                           onClick={() =>
@@ -4381,11 +4448,11 @@ export default function PosView({
                               : updateCartQty(primaryKey, -1)
                           }
                           aria-label="Restar unidad"
-                          className="w-7 h-7 rounded bg-transparent hover:bg-white text-[#171412] flex items-center justify-center transition-colors"
+                          className="w-6 h-5.5 rounded bg-transparent hover:bg-white text-[#171412] flex items-center justify-center transition-colors"
                         >
-                          <Minus className="w-3.5 h-3.5" />
+                          <Minus className="w-3 h-3" />
                         </button>
-                        <span className="w-7 text-center font-mono tabular-nums text-xs font-semibold">
+                        <span className="w-6 text-center font-mono tabular-nums text-[11px] font-bold">
                           {ev.qty}
                         </span>
                         <button
@@ -4401,74 +4468,168 @@ export default function PosView({
                               ? "Supera el stock actual (se descontará a saldo negativo en Caja POS)"
                               : "Sumar unidad"
                           }
-                          className="w-7 h-7 rounded bg-transparent hover:bg-white text-[#171412] flex items-center justify-center transition-colors"
+                          className="w-6 h-5.5 rounded bg-transparent hover:bg-white text-[#171412] flex items-center justify-center transition-colors"
                         >
-                          <Plus className="w-3.5 h-3.5" />
+                          <Plus className="w-3 h-3" />
                         </button>
                       </div>
 
-                      {isBonusLine ? (
-                        <span className="text-[11px] font-semibold text-[#1E6B43]">
-                          Bonificado · $0
+                      <span
+                        className={`font-mono tabular-nums text-xs font-bold shrink-0 min-w-[64px] text-right ${
+                          isBonusLine ? "text-[#1E6B43]" : "text-[#171412]"
+                        }`}
+                      >
+                        {formatARS(ev.lineTotal)}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          ev.isAutoCombo
+                            ? adjustAutoComboQty(ev, -ev.qty)
+                            : removeCartLine(primaryKey)
+                        }
+                        aria-label={`Quitar ${ev.nombre}`}
+                        className="w-6 h-6 rounded text-[#6E655F] hover:text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {/* Second Compact Line: Clickable Unit Price + Stock + Small % Icon */}
+                    <div className="flex items-center justify-between gap-2 text-xs text-gray-500">
+                      <div className="flex items-center gap-1.5 min-w-0 truncate">
+                        {isBonusLine ? (
+                          <span className="font-semibold text-[#1E6B43]">
+                            Bonificado · $0
+                          </span>
+                        ) : !ev.isAutoCombo && rawLine ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingPriceKey((prev) =>
+                                prev === primaryKey ? null : primaryKey
+                              )
+                            }
+                            title="Clic para editar el precio unitario manualmente"
+                            className="font-mono tabular-nums hover:text-[#7A1C2E] underline decoration-dotted underline-offset-2 cursor-pointer"
+                          >
+                            {formatARS(ev.unitPrice)} c/u
+                          </button>
+                        ) : (
+                          <span className="font-mono tabular-nums">
+                            {formatARS(ev.unitPrice)} c/u
+                          </span>
+                        )}
+
+                        {liveWine && (
+                          <>
+                            <span>·</span>
+                            <span
+                              className={
+                                Boolean(liveWine.outOfStock) ||
+                                liveWine.cantidad <= 0 ||
+                                totalParentQtyInCart > liveWine.cantidad
+                                  ? "text-[#92400E] font-medium"
+                                  : ""
+                              }
+                            >
+                              {Boolean(liveWine.outOfStock) || liveWine.cantidad <= 0
+                                ? `Sin stock (${Math.round(liveWine.cantidad - totalParentQtyInCart)})`
+                                : `Stock: ${liveWine.cantidad}`}
+                            </span>
+                          </>
+                        )}
+
+                        {ev.isCombo && (
+                          <>
+                            <span>·</span>
+                            <span className="text-[#7A1C2E] font-medium">
+                              {ev.isAutoCombo ? "Combo auto" : "Combo"}
+                            </span>
+                          </>
+                        )}
+
+                        {hasLineDiscount && (
+                          <>
+                            <span>·</span>
+                            <span className="text-[#1E6B43] font-medium truncate">
+                              {!ev.manualDiscountLocked && ev.promoName
+                                ? `${ev.promoName} (-${formatARS(ev.discountAmount)})`
+                                : `-${formatARS(ev.discountAmount)}`}
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      {!isBonusLine && !ev.isAutoCombo && rawLine && (
+                        <button
+                          type="button"
+                          onClick={() => toggleCartLineDiscount(primaryKey)}
+                          title="Aplicar descuento individual a este ítem"
+                          aria-label={`Descuento individual para ${ev.nombre}`}
+                          aria-expanded={Boolean(rawLine.discountOpen)}
+                          className={`h-5 px-1.5 rounded inline-flex items-center gap-0.5 text-[10px] font-mono font-semibold shrink-0 transition-colors ${
+                            rawLine.manualDiscountLocked && hasLineDiscount
+                              ? "bg-[#ECFDF5] text-[#1E6B43] border border-[#A7F3D0]"
+                              : rawLine.discountOpen
+                                ? "bg-[#7A1C2E]/10 text-[#7A1C2E]"
+                                : "hover:bg-[#efeeeb] text-gray-500 hover:text-[#7A1C2E]"
+                          }`}
+                        >
+                          <Percent className="w-2.5 h-2.5" />
+                          {rawLine.manualDiscountLocked && hasLineDiscount && (
+                            <span>
+                              {activeDiscountType === "percent"
+                                ? `${ev.discountValue ?? 0}%`
+                                : `-$`}
+                            </span>
+                          )}
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Inline Manual Price Editor (Only visible when unit price clicked) */}
+                    {isPriceEditing && rawLine && (
+                      <div className="rounded-md border border-[#E6DFD5] bg-white px-2 py-1.5 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-[#6E655F]">
+                          Precio unitario ($):
                         </span>
-                      ) : !ev.isAutoCombo && rawLine ? (
-                        <div className="flex items-center gap-1">
-                          <span className="text-[11px] text-[#6E655F] font-mono">$</span>
+                        <div className="flex items-center gap-1.5">
                           <input
                             type="number"
                             min={0}
                             step={1}
+                            autoFocus
                             value={rawLine.unitPrice}
                             aria-label={`Precio unitario de ${ev.nombre}`}
                             onChange={(e) =>
                               updateCartUnitPrice(primaryKey, Number(e.target.value))
                             }
-                            className="w-20 min-h-[30px] px-2 rounded-md border border-[#E6DFD5] bg-white text-right font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === "Escape") {
+                                e.preventDefault();
+                                setEditingPriceKey(null);
+                              }
+                            }}
+                            className="w-24 min-h-[28px] px-2 rounded border border-[#7A1C2E]/40 bg-[#fbf9f6] text-right font-mono tabular-nums text-xs font-bold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                           />
-                        </div>
-                      ) : (
-                        <span className="text-[11px] font-medium text-[#1E6B43]">
-                          Ahorro aplicado
-                        </span>
-                      )}
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {!isBonusLine && !ev.isAutoCombo && rawLine && (
                           <button
                             type="button"
-                            onClick={() => toggleCartLineDiscount(primaryKey)}
-                            aria-label={`Descuento individual para ${ev.nombre}`}
-                            aria-expanded={Boolean(rawLine.discountOpen)}
-                            className={`min-h-[28px] px-2 rounded text-[11px] font-mono tabular-nums font-semibold transition-colors whitespace-nowrap ${
-                              rawLine.manualDiscountLocked && hasLineDiscount
-                                ? "bg-[#ECFDF5] text-[#1E6B43] border border-[#A7F3D0]"
-                                : rawLine.discountOpen
-                                  ? "bg-[#7A1C2E]/10 text-[#7A1C2E] border border-[#7A1C2E]/40"
-                                  : "bg-[#efeeeb] text-[#6E655F] hover:text-[#7A1C2E] hover:bg-[#F2EEE8]"
-                            }`}
+                            onClick={() => setEditingPriceKey(null)}
+                            className="min-h-[28px] px-2 rounded bg-[#7A1C2E] text-white text-[11px] font-semibold"
                           >
-                            {discountChipText}
+                            OK
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            ev.isAutoCombo
-                              ? adjustAutoComboQty(ev, -ev.qty)
-                              : removeCartLine(primaryKey)
-                          }
-                          aria-label={`Quitar ${ev.nombre}`}
-                          className="min-h-[28px] min-w-[28px] rounded text-[#6E655F] hover:text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center shrink-0"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
+                        </div>
                       </div>
-                    </div>
+                    )}
 
+                    {/* Inline Discount Editor (Only visible when % icon clicked) */}
                     {!ev.isAutoCombo && rawLine?.discountOpen && (
-                      <div className="rounded-lg border border-[#E6DFD5] bg-white px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 flex-1 min-w-[175px]">
-                          <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#F2EEE8] rounded-md shrink-0">
+                      <div className="rounded-md border border-[#E6DFD5] bg-white px-2 py-1.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1 flex-1 min-w-[160px]">
+                          <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#F2EEE8] rounded shrink-0">
                             <button
                               type="button"
                               onClick={() =>
@@ -4478,7 +4639,7 @@ export default function PosView({
                                   rawLine.discountValue ? String(rawLine.discountValue) : ""
                                 )
                               }
-                              className={`min-h-[28px] w-7 rounded text-xs font-mono font-semibold ${
+                              className={`h-6 w-6 rounded text-[11px] font-mono font-semibold ${
                                 activeDiscountType === "percent"
                                   ? "bg-white text-[#171412] shadow-2xs"
                                   : "text-[#6E655F]"
@@ -4495,7 +4656,7 @@ export default function PosView({
                                   rawLine.discountValue ? String(rawLine.discountValue) : ""
                                 )
                               }
-                              className={`min-h-[28px] w-7 rounded text-xs font-mono font-semibold ${
+                              className={`h-6 w-6 rounded text-[11px] font-mono font-semibold ${
                                 activeDiscountType === "amount"
                                   ? "bg-white text-[#171412] shadow-2xs"
                                   : "text-[#6E655F]"
@@ -4510,6 +4671,7 @@ export default function PosView({
                             min={0}
                             max={activeDiscountType === "percent" ? 100 : undefined}
                             step={activeDiscountType === "percent" ? "any" : 1}
+                            autoFocus
                             value={rawLine.discountValue ? rawLine.discountValue : ""}
                             aria-label={`Valor de descuento para ${ev.nombre}`}
                             placeholder={
@@ -4522,65 +4684,65 @@ export default function PosView({
                                 e.target.value
                               )
                             }
-                            className="flex-1 min-w-[72px] min-h-[30px] px-2.5 rounded-md border border-[#E6DFD5] bg-[#fbf9f6] font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                            className="flex-1 min-w-[68px] h-7 px-2 rounded border border-[#E6DFD5] bg-[#fbf9f6] font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                           />
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0 ml-auto">
-                          {rawLine.manualDiscountLocked && hasLineDiscount && (
-                            <span className="text-[11px] font-mono tabular-nums font-semibold text-[#1E6B43]">
-                              -{formatARS(ev.discountAmount)}
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => clearCartLineDiscount(primaryKey)}
-                            className="min-h-[28px] px-2 rounded-md border border-[#E6DFD5] bg-[#fbf9f6] text-[11px] font-medium text-[#6E655F] hover:text-[#B91C1C]"
-                          >
-                            {rawLine.manualDiscountLocked ? "Usar promo / quitar" : "Cerrar"}
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => clearCartLineDiscount(primaryKey)}
+                          className="h-7 px-2 rounded border border-[#E6DFD5] bg-[#fbf9f6] text-[11px] font-medium text-[#6E655F] hover:text-[#B91C1C]"
+                        >
+                          {rawLine.manualDiscountLocked ? "Quitar" : "Cerrar"}
+                        </button>
                       </div>
                     )}
                   </div>
                 );
-              })}
-            </div>
-          )}
+              })
+            )}
+          </div>
 
-          {/* Ledger Numeric Summary & Global Adjustment */}
-          {cart.length > 0 && (
-            <div className="px-4 py-3 bg-[#f5f3f0] border-t border-[#E6DFD5]/80 flex flex-col gap-2 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-[#6E655F]">
-                  Ajuste global / cupón
-                </span>
-                <div className="grid grid-cols-3 gap-1 p-0.5 bg-[#e4e2df]/80 rounded-lg">
-                  {(
-                    [
-                      ["none", "Sin ajuste"],
-                      ["discount", "Descuento"],
-                      ["surcharge", "Recargo"],
-                    ] as const
-                  ).map(([m, label]) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setAdjMode(m)}
-                      className={`min-h-[28px] px-2 rounded-md text-[11px] font-medium transition-colors ${
-                        adjMode === m
-                          ? "bg-white text-[#171412] shadow-2xs font-semibold"
-                          : "text-[#6E655F] hover:text-[#171412]"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
+          {/* Anchored Smart & Compact Checkout Block (Always Fixed at Bottom) */}
+          <div className="shrink-0 bg-[#f5f3f0] border-t border-[#E6DFD5] flex flex-col">
+            {/* Total + Compact Global Adjustment on the Same Line */}
+            <div className="px-3 py-2 flex flex-col gap-1.5 border-b border-[#E6DFD5]/80">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-col gap-1 min-w-0">
+                  <span className="text-[10px] uppercase tracking-wider text-[#6E655F] font-bold leading-none">
+                    Total a Cobrar
+                  </span>
+                  <div className="inline-flex items-center gap-0.5 p-0.5 bg-[#e4e2df]/80 rounded-lg w-fit">
+                    {(
+                      [
+                        ["none", "Sin ajuste"],
+                        ["discount", "Descuento"],
+                        ["surcharge", "Recargo"],
+                      ] as const
+                    ).map(([m, label]) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setAdjMode(m)}
+                        className={`h-6 px-2 rounded-md text-[10px] font-medium transition-colors whitespace-nowrap ${
+                          adjMode === m
+                            ? "bg-white text-[#171412] shadow-2xs font-semibold"
+                            : "text-[#6E655F] hover:text-[#171412]"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
+
+                <span className="font-editorial text-2xl xl:text-3xl font-bold text-[#7A1C2E] leading-none tabular-nums shrink-0">
+                  {formatARS(total)}
+                </span>
               </div>
 
               {adjMode !== "none" && (
-                <div className="grid grid-cols-[1fr_72px_1.1fr] gap-1.5 items-center">
+                <div className="grid grid-cols-[1fr_64px_1.1fr] gap-1.5 items-center pt-0.5">
                   <input
                     type="number"
                     min={0}
@@ -4588,13 +4750,13 @@ export default function PosView({
                     value={adjValue}
                     onChange={(e) => setAdjValue(e.target.value)}
                     placeholder={adjUnit === "percent" ? "Ej. 10%" : "Monto $"}
-                    className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs font-mono tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                    className="h-7.5 px-2 rounded-md border border-[#E6DFD5] bg-white text-xs font-mono tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                   />
-                  <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#e4e2df]/80 rounded-lg">
+                  <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#e4e2df]/80 rounded-md">
                     <button
                       type="button"
                       onClick={() => setAdjUnit("percent")}
-                      className={`min-h-[30px] rounded text-xs font-mono font-semibold ${
+                      className={`h-6.5 rounded text-[11px] font-mono font-semibold ${
                         adjUnit === "percent" ? "bg-white text-[#171412]" : "text-[#6E655F]"
                       }`}
                     >
@@ -4603,7 +4765,7 @@ export default function PosView({
                     <button
                       type="button"
                       onClick={() => setAdjUnit("amount")}
-                      className={`min-h-[30px] rounded text-xs font-mono font-semibold ${
+                      className={`h-6.5 rounded text-[11px] font-mono font-semibold ${
                         adjUnit === "amount" ? "bg-white text-[#171412]" : "text-[#6E655F]"
                       }`}
                     >
@@ -4616,97 +4778,41 @@ export default function PosView({
                     value={adjLabel}
                     onChange={(e) => setAdjLabel(e.target.value)}
                     placeholder={
-                      adjMode === "discount" ? "Motivo (ej. Efectivo)" : "Motivo recargo"
+                      adjMode === "discount" ? "Motivo dto." : "Motivo recargo"
                     }
-                    className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                    className="h-7.5 px-2 rounded-md border border-[#E6DFD5] bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                   />
                 </div>
               )}
 
               {(itemsDiscountTotal > 0 || adjustmentAmount !== 0) && (
-                <div className="flex flex-col gap-1 pt-1">
-                  <div className="flex items-center justify-between text-[#6E655F]">
-                    <span>
-                      Subtotal Bruto ({evalResult.lines.reduce((a, c) => a + c.qty, 0)} unid.)
-                    </span>
-                    <span className="font-mono tabular-nums text-[#171412]">
-                      {formatARS(grossSubtotal)}
-                    </span>
-                  </div>
-                  {promoSavingsTotal > 0 && (
-                    <div className="flex items-center justify-between text-[#1E6B43]">
-                      <span>Ahorro en promociones / combos</span>
-                      <span className="font-mono tabular-nums font-semibold">
-                        -{formatARS(promoSavingsTotal)}
-                      </span>
-                    </div>
-                  )}
-                  {manualDiscountTotal > 0 && (
-                    <div className="flex items-center justify-between text-[#1E6B43]">
-                      <span>Descuentos manuales</span>
-                      <span className="font-mono tabular-nums font-semibold">
-                        -{formatARS(manualDiscountTotal)}
-                      </span>
-                    </div>
-                  )}
+                <div className="flex items-center justify-between text-[11px] text-[#1E6B43] font-medium">
+                  <span className="truncate">
+                    Bruto: {formatARS(grossSubtotal)}
+                    {promoSavingsTotal > 0 ? ` · Promos -${formatARS(promoSavingsTotal)}` : ""}
+                    {manualDiscountTotal > 0 ? ` · Dto. -${formatARS(manualDiscountTotal)}` : ""}
+                  </span>
                   {adjustmentAmount !== 0 && (
-                    <div
-                      className={`flex items-center justify-between ${
-                        adjustmentAmount < 0 ? "text-[#1E6B43]" : "text-[#7A1C2E]"
-                      }`}
-                    >
-                      <span>
-                        {adjLabel.trim() ||
-                          (adjMode === "discount" ? "Descuento global" : "Recargo global")}
-                      </span>
-                      <span className="font-mono tabular-nums font-semibold">
-                        {adjustmentAmount > 0 ? "+" : "-"}
-                        {formatARS(Math.abs(adjustmentAmount))}
-                      </span>
-                    </div>
+                    <span className="font-mono tabular-nums font-semibold shrink-0">
+                      {adjustmentAmount > 0 ? "+" : "-"}
+                      {formatARS(Math.abs(adjustmentAmount))}
+                    </span>
                   )}
                 </div>
               )}
-
-              {/* Total Callout */}
-              <div className="flex items-baseline justify-between bg-white border border-[#E6DFD5] p-3 rounded-lg shadow-inner">
-                <div className="flex flex-col">
-                  <span className="text-[11px] uppercase tracking-wider text-[#6E655F] font-bold">
-                    Total a Cobrar
-                  </span>
-                  <span className="font-mono text-[10px] text-[#6E655F]">
-                    Moneda ARS · Comprobante no fiscal
-                  </span>
-                </div>
-                <span className="font-editorial text-3xl lg:text-4xl font-bold text-[#7A1C2E] leading-none tabular-nums">
-                  {formatARS(total)}
-                </span>
-              </div>
             </div>
-          )}
 
-          {/* Payment Methods & Primary CTA */}
-          {cart.length > 0 && (
-            <div className="p-4 flex flex-col gap-3 bg-white border-t border-[#E6DFD5]/80">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[#171412]">
-                  Medio de Pago
-                </span>
-                <span className="font-mono text-[11px] text-[#6E655F]">
-                  Selección Rápida
-                </span>
-              </div>
-
-              <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5">
+            {/* Payment Methods (6 buttons in 1 single row) + Conditional Helper + CTAs */}
+            <div className="p-2.5 lg:p-3 flex flex-col gap-2 bg-white">
+              <div className="grid grid-cols-6 gap-1">
                 {(
                   [
                     { key: "Efectivo" as const, label: "Efectivo" },
-                    { key: "Transferencia" as const, label: "Transferencia" },
-                    { key: "QR" as const, label: "QR Interop." },
+                    { key: "Transferencia" as const, label: "Transf." },
+                    { key: "QR" as const, label: "QR" },
                     { key: "Posnet Debito" as const, label: "Débito" },
                     { key: "Posnet Credito" as const, label: "Crédito" },
                     { key: "Cuenta Corriente" as const, label: "Cta. Cte." },
-                    { key: "Mixto" as const, label: "Pago Mixto" },
                   ]
                 ).map((opt) => {
                   const active =
@@ -4721,18 +4827,18 @@ export default function PosView({
                         if (opt.key === "QR") {
                           if (!paymentMethod.startsWith("QR")) {
                             setPaymentMethod("QR Mercado Pago");
+                            if (paymentRef === "Galicia" || paymentRef === "Nación") {
+                              setPaymentRef("");
+                            }
                           }
                         } else {
                           setPaymentMethod(opt.key);
-                          if (opt.key === "Mixto" && splitsSum === 0 && total > 0) {
-                            setSplits([
-                              { method: "Efectivo", amount: total, reference: "" },
-                              { method: "Transferencia", amount: 0, reference: "" },
-                            ]);
+                          if (paymentRef === "Galicia" || paymentRef === "Nación") {
+                            setPaymentRef("");
                           }
                         }
                       }}
-                      className={`py-2 px-2 rounded-lg text-[11px] flex flex-col items-center justify-center gap-1 transition-all ${
+                      className={`py-1.5 px-1 rounded-lg text-[10px] leading-tight flex flex-col items-center justify-center gap-0.5 transition-all ${
                         active
                           ? "bg-[#7A1C2E] text-white font-semibold shadow-xs"
                           : "bg-[#fbf9f6] border border-[#E6DFD5] hover:bg-[#F2EEE8] text-[#171412] font-medium"
@@ -4745,52 +4851,71 @@ export default function PosView({
                 })}
               </div>
 
-              {/* Sub-selector QR Interoperable */}
+              {/* QR Wallet Sub-Options (Mercado Pago, Cuenta DNI, Galicia, MODO, Nación, Otros) */}
               {paymentMethod.startsWith("QR") && (
-                <div className="rounded-xl border border-[#009EE3]/30 bg-[#F0F9FF] p-3 flex flex-col gap-2">
-                  <div className="flex items-center justify-between text-xs font-semibold text-[#0369A1]">
-                    <span className="inline-flex items-center gap-1.5">
-                      <QrCode className="w-4 h-4 text-[#0284C7]" />
-                      <span>Billetera / Proveedor QR:</span>
-                    </span>
-                    <span className="font-mono text-[11px] text-[#0284C7] font-semibold">
-                      {paymentMethod.replace("QR ", "")}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                    {QR_SUB_METHODS.map((qr) => {
-                      const isSelected = paymentMethod === qr.key;
-                      return (
-                        <button
-                          key={qr.key}
-                          type="button"
-                          onClick={() => setPaymentMethod(qr.key)}
-                          className={`py-2 px-2.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all ${
-                            isSelected
-                              ? "bg-[#0284C7] text-white shadow-xs"
-                              : "bg-white border border-[#BAE6FD] hover:bg-[#E0F2FE] text-[#0369A1]"
-                          }`}
-                        >
-                          <span>{qr.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
+                <div className="rounded-lg border border-[#E6DFD5] bg-[#fbf9f6] px-2 py-1.5 flex flex-wrap items-center gap-1">
+                  <span className="text-[10px] font-semibold text-[#6E655F] mr-0.5 shrink-0">
+                    Billetera QR:
+                  </span>
+                  {(
+                    [
+                      { id: "mp", label: "Mercado Pago", method: "QR Mercado Pago" as const, ref: "" },
+                      { id: "dni", label: "Cuenta DNI", method: "QR Cuenta DNI" as const, ref: "" },
+                      { id: "galicia", label: "Galicia", method: "QR Otros" as const, ref: "Galicia" },
+                      { id: "modo", label: "MODO", method: "QR MODO" as const, ref: "" },
+                      { id: "nacion", label: "Nación", method: "QR Otros" as const, ref: "Nación" },
+                      { id: "otros", label: "Otros", method: "QR Otros" as const, ref: "" },
+                    ] as const
+                  ).map((qrOpt) => {
+                    const isSelected =
+                      qrOpt.id === "galicia"
+                        ? paymentMethod === "QR Otros" && paymentRef === "Galicia"
+                        : qrOpt.id === "nacion"
+                          ? paymentMethod === "QR Otros" && paymentRef === "Nación"
+                          : qrOpt.id === "otros"
+                            ? paymentMethod === "QR Otros" &&
+                              paymentRef !== "Galicia" &&
+                              paymentRef !== "Nación"
+                            : paymentMethod === qrOpt.method;
+                    return (
+                      <button
+                        key={qrOpt.id}
+                        type="button"
+                        onClick={() => {
+                          setPaymentMethod(qrOpt.method);
+                          if (qrOpt.ref) {
+                            setPaymentRef(qrOpt.ref);
+                          } else if (
+                            paymentRef === "Galicia" ||
+                            paymentRef === "Nación"
+                          ) {
+                            setPaymentRef("");
+                          }
+                        }}
+                        className={`px-2 py-1 rounded-md text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                          isSelected
+                            ? "bg-[#7A1C2E] text-white shadow-2xs"
+                            : "bg-white border border-[#E6DFD5] text-[#171412] hover:bg-[#F2EEE8]"
+                        }`}
+                      >
+                        {qrOpt.label}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
 
-              {/* Method-Specific Helpers */}
+              {/* Conditional Block for Efectivo, Transferencia or QR */}
               {paymentMethod === "Efectivo" && (
-                <div className="rounded-lg border border-[#E6DFD5] bg-[#fbf9f6] p-3 flex flex-col gap-2">
+                <div className="rounded-lg border border-[#E6DFD5] bg-[#fbf9f6] px-2.5 py-2 flex flex-col gap-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <label
                       htmlFor="pos-cash-received"
-                      className="text-xs text-[#6E655F] whitespace-nowrap"
+                      className="text-[11px] font-medium text-[#6E655F] whitespace-nowrap"
                     >
-                      Efectivo Recibido:
+                      Abona con $
                     </label>
-                    <div className="flex items-center gap-1">
-                      <span className="font-mono text-xs text-[#6E655F]">$</span>
+                    <div className="flex items-center gap-2">
                       <input
                         id="pos-cash-received"
                         type="number"
@@ -4799,18 +4924,31 @@ export default function PosView({
                         value={cashTenderedStr}
                         onChange={(e) => setCashTenderedStr(e.target.value)}
                         placeholder={String(total)}
-                        className="w-28 text-right font-mono tabular-nums text-xs font-bold bg-white border border-[#E6DFD5] px-2 py-1.5 rounded-md text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                        className="w-24 text-right font-mono tabular-nums text-xs font-bold bg-white border border-[#E6DFD5] px-2 py-1 rounded-md text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                       />
+                      <span
+                        className={`font-mono tabular-nums text-xs font-bold whitespace-nowrap ${
+                          cashTendered !== null && cashTendered < total
+                            ? "text-[#B91C1C]"
+                            : "text-[#1E6B43]"
+                        }`}
+                      >
+                        {cashTendered === null
+                          ? "Vuelto: $ 0"
+                          : cashTendered < total
+                            ? `Falta: ${formatARS(total - cashTendered)}`
+                            : `Vuelto: ${formatARS(cashTendered - total)}`}
+                      </span>
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                    <div className="flex flex-wrap items-center gap-1 font-mono text-[11px]">
+                  {cashSuggestions.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
                       {cashSuggestions.map((amt) => (
                         <button
                           key={amt}
                           type="button"
                           onClick={() => setCashTenderedStr(String(amt))}
-                          className={`px-2 py-1 rounded border transition-colors ${
+                          className={`px-1.5 py-0.5 rounded border transition-colors ${
                             cashTendered === amt
                               ? "bg-[#e4e2df] border-[#7A1C2E]/40 font-bold text-[#171412]"
                               : "bg-white border-[#E6DFD5] hover:bg-[#efeeeb] text-[#171412]"
@@ -4820,38 +4958,24 @@ export default function PosView({
                         </button>
                       ))}
                     </div>
-                    {cashTendered !== null && (
-                      <div className="flex items-center gap-1 font-mono text-xs">
-                        <span className="text-[#6E655F]">
-                          {cashTendered < total ? "Falta:" : "Vuelto:"}
-                        </span>
-                        <span
-                          className={`font-bold tabular-nums ${
-                            cashTendered < total ? "text-[#B91C1C]" : "text-[#1E6B43]"
-                          }`}
-                        >
-                          {formatARS(Math.abs(cashTendered - total))}
-                        </span>
-                      </div>
-                    )}
-                  </div>
+                  )}
                 </div>
               )}
 
               {paymentMethod === "Transferencia" && (
-                <div className="rounded-lg border border-[#E6DFD5] bg-[#fbf9f6] p-3 flex flex-col gap-2">
-                  {ticketTemplate.transferAlias.trim() ? (
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <div className="min-w-0">
-                        <span className="text-[#6E655F]">Alias / CBU: </span>
-                        <span className="font-mono font-semibold text-[#171412]">
-                          {ticketTemplate.transferAlias}
-                        </span>
-                      </div>
+                <div className="rounded-lg border border-[#E6DFD5] bg-[#fbf9f6] px-2.5 py-2 flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <div className="min-w-0 truncate">
+                      <span className="text-[#6E655F]">Alias / CBU: </span>
+                      <span className="font-mono font-semibold text-[#171412]">
+                        {ticketTemplate.transferAlias.trim() || "Sin configurar"}
+                      </span>
+                    </div>
+                    {ticketTemplate.transferAlias.trim() && (
                       <button
                         type="button"
                         onClick={() => void handleCopyAlias()}
-                        className="min-h-[30px] px-2.5 rounded-md border border-[#E6DFD5] bg-white text-[11px] font-medium text-[#171412] inline-flex items-center gap-1 shrink-0"
+                        className="h-6 px-2 rounded border border-[#E6DFD5] bg-white text-[10px] font-medium text-[#171412] inline-flex items-center gap-1 shrink-0"
                       >
                         {aliasCopied ? (
                           <Check className="w-3 h-3 text-[#1E6B43]" />
@@ -4860,178 +4984,21 @@ export default function PosView({
                         )}
                         <span>{aliasCopied ? "Copiado" : "Copiar"}</span>
                       </button>
-                    </div>
-                  ) : (
-                    <p className="text-[11px] text-[#6E655F]">
-                      Podés cargar tu Alias/CBU en «Editar Ticket» para verlo rápido acá.
-                    </p>
-                  )}
+                    )}
+                  </div>
                   <input
                     type="text"
                     maxLength={80}
                     value={paymentRef}
                     onChange={(e) => setPaymentRef(e.target.value)}
                     placeholder="N° comprobante / titular (opcional)"
-                    className="min-h-[36px] px-2.5 rounded-md border border-[#E6DFD5] bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                    className="h-7.5 px-2 rounded-md border border-[#E6DFD5] bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                   />
                 </div>
               )}
 
-              {(paymentMethod.startsWith("QR") ||
-                paymentMethod === "Posnet Debito" ||
-                paymentMethod === "Posnet Credito" ||
-                paymentMethod === "Cuenta Corriente") && (
-                <div className="flex flex-col gap-2">
-                  {paymentMethod === "Cuenta Corriente" && customers.length > 0 && (
-                    <select
-                      value={customerId}
-                      onChange={(e) => {
-                        const cid = e.target.value;
-                        setCustomerId(cid);
-                        const found = customers.find((c) => c.id === cid);
-                        if (found) setCustomerName(found.name);
-                      }}
-                      className="min-h-[36px] px-2.5 rounded-lg border border-[#7A1C2E]/40 bg-[#FAF8F5] text-xs font-medium text-[#171412]"
-                    >
-                      <option value="">Seleccionar cliente para cargar deuda...</option>
-                      {customers.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                  <input
-                    type="text"
-                    maxLength={80}
-                    value={paymentRef}
-                    onChange={(e) => setPaymentRef(e.target.value)}
-                    placeholder={
-                      paymentMethod.startsWith("QR")
-                        ? `Referencia / N° comprobante ${paymentMethod.replace("QR ", "")} (opcional)`
-                        : paymentMethod === "Cuenta Corriente"
-                          ? "Nota / fecha de cobro acordada (opcional)"
-                          : "N° lote / cupón Posnet (opcional)"
-                    }
-                    className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-[#fbf9f6] text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
-                  />
-                </div>
-              )}
-
-              {paymentMethod === "Mixto" && (
-                <div className="rounded-lg border border-[#E6DFD5] bg-[#fbf9f6] p-3 flex flex-col gap-2">
-                  {splits.map((sp, idx) => (
-                    <div key={idx} className="grid grid-cols-[1fr_105px_28px] gap-1.5 items-center">
-                      <select
-                        value={sp.method}
-                        onChange={(e) =>
-                          setSplits((prev) =>
-                            prev.map((row, i) =>
-                              i === idx
-                                ? {
-                                    ...row,
-                                    method: e.target.value as PosSinglePaymentMethod,
-                                  }
-                                : row
-                            )
-                          )
-                        }
-                        className="min-h-[34px] px-2 rounded-md border border-[#E6DFD5] bg-white text-xs font-medium text-[#171412]"
-                      >
-                        {SINGLE_PAYMENT_METHODS.map((m) => (
-                          <option key={m} value={m}>
-                            {m === "Posnet Debito"
-                              ? "Posnet Débito"
-                              : m === "Posnet Credito"
-                                ? "Posnet Crédito"
-                                : m}
-                          </option>
-                        ))}
-                      </select>
-                      <input
-                        type="number"
-                        min={0}
-                        step={1}
-                        value={sp.amount || ""}
-                        placeholder="0"
-                        onChange={(e) => {
-                          const val = Math.max(0, Math.round(Number(e.target.value) || 0));
-                          setSplits((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, amount: val } : row
-                            )
-                          );
-                        }}
-                        className="min-h-[34px] px-2 rounded-md border border-[#E6DFD5] bg-white text-right font-mono tabular-nums text-xs font-semibold text-[#171412]"
-                      />
-                      {splits.length > 2 ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSplits((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                          aria-label="Quitar pago"
-                          className="h-7 w-7 rounded text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      ) : (
-                        <span />
-                      )}
-                    </div>
-                  ))}
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
-                    <div className="flex items-center gap-2">
-                      {splits.length < 5 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSplits((prev) => [
-                              ...prev,
-                              { method: "QR Mercado Pago", amount: Math.max(0, splitsDiff), reference: "" },
-                            ])
-                          }
-                          className="text-[#7A1C2E] font-semibold hover:underline"
-                        >
-                          + Agregar medio
-                        </button>
-                      )}
-                      {splitsDiff > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSplits((prev) =>
-                              prev.map((row, i) =>
-                                i === prev.length - 1
-                                  ? { ...row, amount: row.amount + splitsDiff }
-                                  : row
-                              )
-                            )
-                          }
-                          className="text-[#171412] font-medium underline"
-                        >
-                          Completar {formatARS(splitsDiff)}
-                        </button>
-                      )}
-                    </div>
-                    <span
-                      className={`font-mono tabular-nums font-semibold ${
-                        Math.abs(splitsDiff) <= 1 ? "text-[#1E6B43]" : "text-[#B91C1C]"
-                      }`}
-                    >
-                      {Math.abs(splitsDiff) <= 1
-                        ? "Cubierto"
-                        : splitsDiff > 0
-                          ? `Falta ${formatARS(splitsDiff)}`
-                          : `Sobra ${formatARS(Math.abs(splitsDiff))}`}
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {/* Post-Checkout Print Toggle & Latest Ticket */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs text-[#6E655F]">
+              {/* Print Checkbox & Ver último ticket */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#6E655F]">
                 <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -5039,7 +5006,7 @@ export default function PosView({
                     onChange={(e) =>
                       updatePrinterPrefs({ autoPrintOnConfirm: e.target.checked })
                     }
-                    className="accent-[#7A1C2E] rounded w-4 h-4 cursor-pointer"
+                    className="accent-[#7A1C2E] rounded w-3.5 h-3.5 cursor-pointer"
                   />
                   <span>
                     Imprimir {ticketTemplate.paperWidthMm}mm ESC/POS
@@ -5051,7 +5018,7 @@ export default function PosView({
                   <button
                     type="button"
                     onClick={() => setPostSaleReceipt(latestCompletedSale)}
-                    className="text-[#7A1C2E] hover:text-[#9E2A3F] underline text-xs font-medium"
+                    className="text-[#7A1C2E] hover:text-[#9E2A3F] underline font-medium"
                   >
                     Ver último ticket
                   </button>
@@ -5059,20 +5026,20 @@ export default function PosView({
                   <button
                     type="button"
                     onClick={() => setHardwareModalTab("ticket")}
-                    className="text-[#7A1C2E] hover:text-[#9E2A3F] underline text-xs font-medium"
+                    className="text-[#7A1C2E] hover:text-[#9E2A3F] underline font-medium"
                   >
                     Configurar ticket
                   </button>
                 )}
               </div>
 
-              {/* Double Ergonomic Checkout CTA: Ticket (F12) & Factura (AFIP) F9 */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {/* Side-by-Side Primary Closing Actions: Ticket [F12] & Factura (AFIP) [F9] */}
+              <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   disabled={!canSubmitSale}
                   onClick={() => void handleFinalizeSale(autoPrintOnConfirm)}
-                  className="w-full min-h-[52px] px-3.5 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-sm font-bold tracking-wide flex items-center justify-center gap-2 shadow-md hover:shadow-lg active:scale-[0.99] transition-all disabled:opacity-45"
+                  className="w-full min-h-[46px] px-2.5 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs sm:text-sm font-bold tracking-wide flex items-center justify-center gap-1.5 shadow-sm hover:shadow-md active:scale-[0.99] transition-all disabled:opacity-45"
                 >
                   {processingSale ? (
                     <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
@@ -5082,7 +5049,7 @@ export default function PosView({
                     <Receipt className="w-4 h-4 shrink-0" />
                   )}
                   <span className="truncate">Ticket · {formatARS(total)}</span>
-                  <kbd className="hidden md:inline-flex px-1.5 py-0.5 bg-black/25 rounded font-mono text-[11px] text-white shrink-0">
+                  <kbd className="hidden md:inline-flex px-1 py-0.5 bg-black/25 rounded font-mono text-[10px] text-white shrink-0">
                     F12
                   </kbd>
                 </button>
@@ -5092,26 +5059,31 @@ export default function PosView({
                   disabled={
                     cart.length === 0 ||
                     processingSale ||
+                    processingArcaSale ||
                     !canUseArca ||
                     !canIssueArca
                   }
-                  onClick={() => setShowArcaCheckoutModal(true)}
+                  onClick={() => void handleDirectAutoArcaEmit()}
                   title={
                     !canUseArca || !canIssueArca
                       ? "Facturación AFIP deshabilitada para este perfil o comercio"
-                      : "Emitir Factura Electrónica AFIP / ARCA (F9)"
+                      : "Emitir Factura Electrónica AFIP / ARCA automática (F9)"
                   }
-                  className="w-full min-h-[52px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold tracking-wide flex items-center justify-center gap-2 shadow-md hover:shadow-lg active:scale-[0.99] transition-all disabled:opacity-45"
+                  className="w-full min-h-[46px] px-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-bold tracking-wide flex items-center justify-center gap-1.5 shadow-sm hover:shadow-md active:scale-[0.99] transition-all disabled:opacity-45"
                 >
-                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  {processingArcaSale ? (
+                    <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4 shrink-0" />
+                  )}
                   <span className="truncate">Factura (AFIP)</span>
-                  <kbd className="hidden md:inline-flex px-1.5 py-0.5 bg-black/25 rounded font-mono text-[11px] text-white shrink-0">
+                  <kbd className="hidden md:inline-flex px-1 py-0.5 bg-black/25 rounded font-mono text-[10px] text-white shrink-0">
                     F9
                   </kbd>
                   {arcaContingencyCount > 0 && (
                     <span
                       title={`${arcaContingencyCount} factura(s) en cola offline AFIP`}
-                      className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-amber-400 text-[#171412] font-mono text-[11px] font-bold shrink-0"
+                      className="inline-flex items-center justify-center min-w-[18px] h-4.5 px-1 rounded-full bg-amber-400 text-[#171412] font-mono text-[10px] font-bold shrink-0"
                     >
                       {arcaContingencyCount}
                     </span>
@@ -5119,7 +5091,7 @@ export default function PosView({
                 </button>
               </div>
             </div>
-          )}
+          </div>
         </section>
       </div>
 
@@ -5497,7 +5469,10 @@ export default function PosView({
               </div>
               <button
                 type="button"
-                onClick={() => setPostSaleReceipt(null)}
+                onClick={() => {
+                  setPostSaleReceipt(null);
+                  focusSearchInput();
+                }}
                 aria-label="Cerrar ticket"
                 className="min-h-[38px] min-w-[38px] rounded-xl flex items-center justify-center text-[#6E655F] hover:bg-[#FAF8F5]"
               >
@@ -5688,7 +5663,10 @@ export default function PosView({
 
                 <button
                   type="button"
-                  onClick={() => setPostSaleReceipt(null)}
+                  onClick={() => {
+                    setPostSaleReceipt(null);
+                    focusSearchInput();
+                  }}
                   className="min-h-[44px] px-4 rounded-xl bg-[#171412] text-white text-xs font-semibold hover:bg-[#2F2A27] whitespace-nowrap"
                 >
                   Nueva venta
@@ -5852,7 +5830,7 @@ export default function PosView({
         />
       )}
 
-      {/* Cash Shift & Arqueo Modal (100% Opcional, aislado Fiscal vs No Fiscal) */}
+      {/* Cash Shift & Arqueo Modal (Unificada con Alt+B / Alt+N / Alt+T) */}
       <CashShiftModal
         isOpen={showCashShiftModal}
         onClose={() => {
@@ -5866,44 +5844,21 @@ export default function PosView({
         sales={sales}
         arcaInvoices={arcaInvoices}
         isFiscal={effectiveCashShiftScope === "fiscal"}
-        scopeSwitcher={
-          ledgerMode === "combined"
-            ? {
-                value: effectiveCashShiftScope,
-                onChange: setCashShiftScopeChoice,
-              }
-            : undefined
-        }
+        ledgerMode={effectiveCashShiftScope}
+        scopeSwitcher={{
+          value: effectiveCashShiftScope,
+          onChange: setCashShiftScopeChoice,
+        }}
         ticketTemplate={ticketTemplate}
-        activeShift={
-          effectiveCashShiftScope === "fiscal"
-            ? activeArcaCashShift
-            : controlledActiveCashShift
-        }
+        activeShift={activeCashShift}
         shiftsHistory={
-          effectiveCashShiftScope === "fiscal"
-            ? arcaCashShiftsHistory
-            : cashShiftsHistory
+          ((cashShiftsHistory?.length ?? 0) > 0 ? cashShiftsHistory : arcaCashShiftsHistory) ?? []
         }
         canDeleteHistory={canDeleteShiftHistory}
-        onOpenShift={
-          effectiveCashShiftScope === "fiscal" ? onOpenArcaCashShift : onOpenCashShift
-        }
-        onRecordMovement={
-          effectiveCashShiftScope === "fiscal"
-            ? onRecordArcaCashMovement
-            : onRecordCashMovement
-        }
-        onCloseShift={
-          effectiveCashShiftScope === "fiscal"
-            ? onCloseArcaCashShift
-            : onCloseCashShift
-        }
-        onDeleteShift={
-          effectiveCashShiftScope === "fiscal"
-            ? onDeleteArcaCashShift
-            : onDeleteCashShift
-        }
+        onOpenShift={onOpenCashShift || onOpenArcaCashShift}
+        onRecordMovement={onRecordCashMovement || onRecordArcaCashMovement}
+        onCloseShift={onCloseCashShift || onCloseArcaCashShift}
+        onDeleteShift={onDeleteCashShift || onDeleteArcaCashShift}
         onShiftStateChanged={() => {
           if (!isControlledShift) {
             setLocalActiveCashShift(loadActiveShift(tenantUid));

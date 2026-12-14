@@ -38,21 +38,32 @@ import {
 import { resolvePendingRowsWithAiFallback } from "../lib/importer/aiFallback";
 import {
   buildDeterministicImportArticleId,
+  clearActiveImportQueue,
   clearPausedImportCheckpoint,
   executeSerialTenantImportBatches,
+  loadActiveImportQueue,
   loadPausedImportCheckpoint,
+  saveActiveImportQueue,
   type ImportBatchEntryInput,
   type PausedImportCheckpointState,
 } from "../lib/importer/batchWriter";
 
 export type ListImportDuplicateMode = "update_existing" | "create_new";
 export type ListImportPriceMode = "as_extracted" | "cost_plus_margin" | "as_retail";
+export type ListImportIvaMode = "included" | "add_21" | "add_10_5";
+
+export function getIvaMultiplier(mode: ListImportIvaMode): number {
+  if (mode === "add_21") return 1.21;
+  if (mode === "add_10_5") return 1.105;
+  return 1;
+}
 
 export function computeEffectiveImportPrices(
   ext: ExtractedListItem,
   importWithPrices: boolean,
   priceImportMode: ListImportPriceMode,
-  retailMarginPct: number
+  retailMarginPct: number,
+  ivaMultiplier = 1
 ): {
   costo: number | null;
   costoCaja: number | null;
@@ -74,35 +85,46 @@ export function computeEffectiveImportPrices(
     };
   }
 
+  const safeIva =
+    Number.isFinite(ivaMultiplier) && ivaMultiplier > 0 ? ivaMultiplier : 1;
+
+  const scalePrice2 = (val: number | null | undefined): number | null =>
+    val != null && Number.isFinite(val)
+      ? Math.round(val * safeIva * 100) / 100
+      : null;
+
+  const adjCosto = scalePrice2(ext.costo);
+  const adjPrecio = scalePrice2(ext.precio);
+
   const rawSuggested =
     ext.precioSugeridoBodega != null && Number.isFinite(ext.precioSugeridoBodega)
-      ? Math.round(ext.precioSugeridoBodega)
+      ? Math.round(ext.precioSugeridoBodega * safeIva)
       : null;
 
   const rawWholesale =
     ext.precioMayorista != null && Number.isFinite(ext.precioMayorista)
-      ? Math.round(ext.precioMayorista)
+      ? Math.round(ext.precioMayorista * safeIva)
       : null;
 
   const rawBoxCost =
-    ext.costoCaja ??
-    (ext.costo != null && ext.unidadesPorCaja && ext.unidadesPorCaja > 1
-      ? Math.round(ext.costo * ext.unidadesPorCaja * 100) / 100
+    scalePrice2(ext.costoCaja) ??
+    (adjCosto != null && ext.unidadesPorCaja && ext.unidadesPorCaja > 1
+      ? Math.round(adjCosto * ext.unidadesPorCaja * 100) / 100
       : null);
 
   if (priceImportMode === "as_retail") {
-    if (ext.precio != null) {
+    if (adjPrecio != null) {
       return {
-        costo: ext.costo ?? null,
+        costo: adjCosto,
         costoCaja: rawBoxCost,
-        retailPrice: Math.round(ext.precio),
+        retailPrice: Math.round(adjPrecio),
         wholesalePrice: rawWholesale,
         suggestedPrice: rawSuggested,
         isSuggestedOnly: false,
         isCalculatedFromCost: false,
       };
     }
-    const unitAsRetail = ext.costo ?? rawSuggested ?? null;
+    const unitAsRetail = adjCosto ?? rawSuggested ?? null;
     return {
       costo: null,
       costoCaja: null,
@@ -115,13 +137,13 @@ export function computeEffectiveImportPrices(
   }
 
   if (priceImportMode === "cost_plus_margin") {
-    const baseCost = ext.costo ?? ext.precio ?? null;
+    const baseCost = adjCosto ?? adjPrecio ?? null;
     const safePct = Number.isFinite(retailMarginPct) && retailMarginPct >= 0 ? retailMarginPct : 50;
     const computedRetail =
       baseCost !== null
         ? Math.round(baseCost * (1 + safePct / 100))
-        : ext.precio !== null
-          ? Math.round(ext.precio)
+        : adjPrecio !== null
+          ? Math.round(adjPrecio)
           : rawSuggested;
     return {
       costo: baseCost,
@@ -139,18 +161,18 @@ export function computeEffectiveImportPrices(
   }
 
   const retailPrice =
-    ext.precio !== null
-      ? Math.round(ext.precio)
+    adjPrecio !== null
+      ? Math.round(adjPrecio)
       : rawSuggested !== null
         ? Math.round(rawSuggested)
         : null;
   return {
-    costo: ext.costo ?? null,
+    costo: adjCosto,
     costoCaja: rawBoxCost,
     retailPrice,
     wholesalePrice: rawWholesale,
     suggestedPrice: rawSuggested,
-    isSuggestedOnly: ext.precio === null && rawSuggested !== null,
+    isSuggestedOnly: adjPrecio === null && rawSuggested !== null,
     isCalculatedFromCost: false,
   };
 }
@@ -161,6 +183,9 @@ export interface BulkImportCommitProgress {
   batchIndex: number;
   totalBatches: number;
   label?: string;
+  stage?: "preparing" | "committing" | "confirmed";
+  inFlightCount?: number;
+  committedIdsChunk?: string[];
 }
 
 export interface BulkImportCommitResult {
@@ -526,6 +551,8 @@ export function useListImport({
   const [importWithPrices, setImportWithPrices] = useState<boolean>(true);
   const [priceImportMode, setPriceImportMode] =
     useState<ListImportPriceMode>("as_extracted");
+  const [ivaAdjustmentMode, setIvaAdjustmentMode] =
+    useState<ListImportIvaMode>("included");
   const [retailMarginPct, setRetailMarginPct] = useState<number>(50);
   const [searchMissingImages, setSearchMissingImages] = useState<boolean>(false);
   const [enrichMissingPrices, setEnrichMissingPrices] = useState<boolean>(false);
@@ -536,17 +563,235 @@ export function useListImport({
   const [aiFallbackRunning, setAiFallbackRunning] = useState<boolean>(false);
   const [pausedCheckpoint, setPausedCheckpoint] =
     useState<PausedImportCheckpointState | null>(null);
+  const [autoResumingQueue, setAutoResumingQueue] = useState<boolean>(false);
+
+  const columnMappingRef = useRef<ProviderColumnMapping | undefined>(undefined);
+  const stockEditedIdsRef = useRef<Set<string>>(new Set());
+  const runTokenRef = useRef(0);
+  const resumedImportIdsRef = useRef<Set<string>>(new Set());
+  const onBulkImportWinesRef = useRef(onBulkImportWines);
+  onBulkImportWinesRef.current = onBulkImportWines;
+  const onContributeGlobalCatalogRef = useRef(onContributeGlobalCatalog);
+  onContributeGlobalCatalogRef.current = onContributeGlobalCatalog;
+  const quotaCapsRef = useRef({
+    maxArticulosImportacion,
+    maxEscriturasDia,
+    escriturasHoyCantidad,
+  });
+  quotaCapsRef.current = {
+    maxArticulosImportacion,
+    maxEscriturasDia,
+    escriturasHoyCantidad,
+  };
 
   useEffect(() => {
     if (!tenantUid) {
       setPausedCheckpoint(null);
       return;
     }
-    setPausedCheckpoint(loadPausedImportCheckpoint(tenantUid));
-  }, [tenantUid]);
+    let cancelled = false;
+    void loadActiveImportQueue(tenantUid).then(async (savedQueue) => {
+      if (cancelled) return;
+      if (!savedQueue) {
+        setPausedCheckpoint(null);
+        return;
+      }
+      if (savedQueue.queueMode === "paused_quota") {
+        setPausedCheckpoint(savedQueue);
+        return;
+      }
 
-  const columnMappingRef = useRef<ProviderColumnMapping | undefined>(undefined);
-  const runTokenRef = useRef(0);
+      // Auto-resume interrupted or active mobile import queue if online
+      const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+      if (
+        !isOnline ||
+        !onBulkImportWinesRef.current ||
+        resumedImportIdsRef.current.has(savedQueue.importId)
+      ) {
+        setPausedCheckpoint({ ...savedQueue, queueMode: "interrupted" });
+        return;
+      }
+
+      const committedSet = new Set(savedQueue.committedWineIds ?? []);
+      const remainingCreates = (savedQueue.winesCreates ?? []).filter(
+        (w) => !committedSet.has(w.id)
+      );
+      const remainingUpdates = (savedQueue.winesUpdates ?? []).filter(
+        (w) => !committedSet.has(w.id)
+      );
+      const remainingEntries = savedQueue.entries.filter(
+        (entry) =>
+          !committedSet.has(entry.wine.id) &&
+          !savedQueue.createdIds.includes(entry.wine.id) &&
+          !savedQueue.updatedIds.includes(entry.wine.id)
+      );
+
+      if (
+        remainingCreates.length === 0 &&
+        remainingUpdates.length === 0 &&
+        remainingEntries.length === 0
+      ) {
+        await clearActiveImportQueue(tenantUid);
+        setPausedCheckpoint(null);
+        return;
+      }
+
+      resumedImportIdsRef.current.add(savedQueue.importId);
+      setPausedCheckpoint(null);
+      setAutoResumingQueue(true);
+      setFileName(savedQueue.archivo);
+      setPhase("importing");
+
+      const sourceEntries =
+        remainingEntries.length > 0 ? remainingEntries : savedQueue.entries;
+      const resumedItems: ListImportItem[] = sourceEntries.map((entry, idx) => ({
+        id: `resumed-${idx}-${entry.wine.id}`,
+        extracted: {
+          nombre: entry.wine.nombre,
+          bodega: entry.wine.bodega,
+          varietal: entry.wine.varietal,
+          tipo: entry.wine.tipo,
+          cosecha: entry.wine.cosecha,
+          region: entry.wine.region,
+          volumen: entry.wine.volumen,
+          costo: entry.wine.costo ?? null,
+          precio: entry.wine.precio ?? null,
+          cantidad: entry.wine.cantidad,
+          outOfStock: entry.wine.outOfStock,
+          notas: entry.wine.notas,
+          codigoBarra: entry.wine.codigoBarra,
+          codigoProveedor: entry.wine.sku,
+          unidadesPorCaja: entry.wine.unidadesPorCaja,
+        },
+        selected: true,
+        wineId: entry.wine.id,
+        diffStatus: entry.isUpdate ? "modificado" : "nuevo",
+        huella: entry.huella,
+        status: committedSet.has(entry.wine.id) ? "done" : "pending",
+        statusDetail: committedSet.has(entry.wine.id)
+          ? "Guardado en nube"
+          : "Reanudando envío en nube...",
+      }));
+      setItems(resumedItems);
+      const totalRemaining = remainingCreates.length + remainingUpdates.length || remainingEntries.length;
+      setBulkProgress({
+        completed: 0,
+        total: Math.max(1, totalRemaining),
+        batchIndex: 0,
+        totalBatches: Math.max(1, Math.ceil(totalRemaining / 100)),
+        stage: "preparing",
+        inFlightCount: Math.min(100, totalRemaining),
+        label: `Reanudando automáticamente ${totalRemaining} artículos pendientes...`,
+      });
+
+      try {
+        let bulkResult: BulkImportCommitResult = {
+          createdIds: [],
+          updatedIds: [],
+          skippedQuotaIds: [],
+          failedIds: [],
+        };
+        if (remainingCreates.length > 0 || remainingUpdates.length > 0) {
+          const allCommittedIds = new Set(committedSet);
+          bulkResult = await onBulkImportWinesRef.current(
+            { creates: remainingCreates, updates: remainingUpdates },
+            (progress) => {
+              if (cancelled) return;
+              setBulkProgress(progress);
+              if (progress.committedIdsChunk && progress.committedIdsChunk.length > 0) {
+                for (const cid of progress.committedIdsChunk) {
+                  allCommittedIds.add(cid);
+                }
+                const chunkSet = new Set(progress.committedIdsChunk);
+                setItems((prev) =>
+                  prev.map((it) =>
+                    it.wineId && chunkSet.has(it.wineId)
+                      ? {
+                          ...it,
+                          status: "done",
+                          statusDetail: "Guardado en inventario",
+                        }
+                      : it
+                  )
+                );
+                void saveActiveImportQueue({
+                  ...savedQueue,
+                  committedWineIds: Array.from(allCommittedIds),
+                  queueMode: "active",
+                  savedAt: Date.now(),
+                });
+              }
+            }
+          );
+        }
+
+        if (remainingEntries.length > 0) {
+          await executeSerialTenantImportBatches({
+            comercioId: tenantUid,
+            archivo: savedQueue.archivo,
+            entries: savedQueue.entries,
+            sinCambiosCount: savedQueue.sinCambios,
+            descartadosCount: savedQueue.descartados,
+            maxArticulosImportacion: quotaCapsRef.current.maxArticulosImportacion,
+            maxEscriturasDia: quotaCapsRef.current.maxEscriturasDia,
+            escriturasHoyCantidad: quotaCapsRef.current.escriturasHoyCantidad,
+            resumeFromBatchIndex: savedQueue.nextBatchIndex,
+            existingImportId: savedQueue.importId,
+            priorCreatedIds: savedQueue.createdIds,
+            priorUpdatedIds: savedQueue.updatedIds,
+            onProgress: (p) => {
+              if (!cancelled) {
+                setBulkProgress({
+                  completed: p.completed,
+                  total: p.total,
+                  batchIndex: p.batchIndex,
+                  totalBatches: p.totalBatches,
+                  label: p.label,
+                  stage: p.stage,
+                  inFlightCount: p.inFlightCount,
+                  committedIdsChunk: p.committedIdsChunk,
+                });
+              }
+            },
+          });
+        }
+
+        if (!cancelled) {
+          await clearActiveImportQueue(tenantUid);
+          setDiagnostics((prev) => ({
+            ...prev,
+            lastSaveReport: {
+              created: bulkResult.createdIds.length,
+              updated: bulkResult.updatedIds.length,
+              skippedQuota: bulkResult.skippedQuotaIds.length,
+              failed: bulkResult.failedIds.length,
+              skippedReasons: [
+                ...bulkResult.skippedQuotaIds.map((x) => ({ nombre: x.nombre, motivo: x.reason })),
+                ...bulkResult.failedIds.map((x) => ({ nombre: x.nombre, motivo: x.reason })),
+              ],
+            },
+          }));
+          setBulkProgress(null);
+          setAutoResumingQueue(false);
+          setPhase("completed");
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setAutoResumingQueue(false);
+          setBulkProgress(null);
+          setPhase("error");
+          setErrorMessage(
+            err instanceof Error
+              ? err.message
+              : "No se pudo reanudar automáticamente la carga pendiente."
+          );
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [tenantUid]);
   const lastAttemptRef = useRef<{
     file: File;
     pdfRange?: PdfBatchProcessRange;
@@ -558,6 +803,7 @@ export function useListImport({
   // Keep inventory duplicate flags, huellas, and diffStatus live during review
   const resolvedItems = useMemo(() => {
     if (phase !== "review" || items.length === 0) return items;
+    const ivaMultiplier = getIvaMultiplier(ivaAdjustmentMode);
     return items.map((item) => {
       if (item.diffStatus === "descartado") {
         return item.selected ? { ...item, selected: false } : item;
@@ -570,7 +816,8 @@ export function useListImport({
         item.extracted,
         importWithPrices,
         priceImportMode,
-        retailMarginPct
+        retailMarginPct,
+        ivaMultiplier
       );
       const diff = classifyImportRowDiff({
         extracted: item.extracted,
@@ -618,6 +865,7 @@ export function useListImport({
     existingWines,
     importWithPrices,
     items,
+    ivaAdjustmentMode,
     phase,
     priceImportMode,
     retailMarginPct,
@@ -634,6 +882,9 @@ export function useListImport({
 
   const updateExtractedItem = useCallback(
     (id: string, patch: Partial<ExtractedListItem>) => {
+      if (patch.cantidad !== undefined) {
+        stockEditedIdsRef.current.add(id);
+      }
       setItems((prev) =>
         prev.map((item) => {
           if (item.id !== id) return item;
@@ -680,6 +931,7 @@ export function useListImport({
     runTokenRef.current += 1;
     lastAttemptRef.current = null;
     columnMappingRef.current = undefined;
+    stockEditedIdsRef.current.clear();
     setPhase("idle");
     setFileName("");
     setPendingPdfConfig(null);
@@ -1090,7 +1342,8 @@ export function useListImport({
             ext,
             importWithPrices,
             priceImportMode,
-            retailMarginPct
+            retailMarginPct,
+            getIvaMultiplier(ivaAdjustmentMode)
           );
 
           const diff = classifyImportRowDiff({
@@ -1293,6 +1546,7 @@ export function useListImport({
       diagnostics,
       importWithPrices,
       items,
+      ivaAdjustmentMode,
       priceImportMode,
       retailMarginPct,
       tenantUid,
@@ -1479,15 +1733,38 @@ export function useListImport({
   ]);
 
   const dismissPausedCheckpoint = useCallback(() => {
-    clearPausedImportCheckpoint();
+    clearPausedImportCheckpoint(tenantUid ?? undefined);
     setPausedCheckpoint(null);
-  }, []);
+  }, [tenantUid]);
 
   const resumePausedImport = useCallback(async () => {
     if (!pausedCheckpoint || !tenantUid) return;
     setPhase("importing");
     setPartialWarning(null);
+    setBulkProgress({
+      completed: 0,
+      total: Math.max(1, pausedCheckpoint.entries.length),
+      batchIndex: pausedCheckpoint.nextBatchIndex,
+      totalBatches: Math.max(1, Math.ceil(pausedCheckpoint.entries.length / 100)),
+      stage: "preparing",
+      inFlightCount: Math.min(100, pausedCheckpoint.entries.length),
+      label: "Reanudando lotes pendientes desde respaldo local...",
+    });
     try {
+      const committedSet = new Set(pausedCheckpoint.committedWineIds ?? []);
+      const remainingCreates = (pausedCheckpoint.winesCreates ?? []).filter(
+        (w) => !committedSet.has(w.id)
+      );
+      const remainingUpdates = (pausedCheckpoint.winesUpdates ?? []).filter(
+        (w) => !committedSet.has(w.id)
+      );
+      if ((remainingCreates.length > 0 || remainingUpdates.length > 0) && onBulkImportWines) {
+        await onBulkImportWines(
+          { creates: remainingCreates, updates: remainingUpdates },
+          (p) => setBulkProgress(p)
+        );
+      }
+
       const batchRes = await executeSerialTenantImportBatches({
         comercioId: tenantUid,
         archivo: pausedCheckpoint.archivo,
@@ -1508,16 +1785,20 @@ export function useListImport({
             batchIndex: p.batchIndex,
             totalBatches: p.totalBatches,
             label: p.label,
+            stage: p.stage,
+            inFlightCount: p.inFlightCount,
+            committedIdsChunk: p.committedIdsChunk,
           }),
       });
 
       if (batchRes.pausedByQuota) {
-        setPausedCheckpoint(loadPausedImportCheckpoint(tenantUid));
+        setPausedCheckpoint(await loadActiveImportQueue(tenantUid));
         setPartialWarning(
           batchRes.errorMessage ||
             `Importación pausada en lote ${batchRes.ultimoLote}. Podés reanudarla cuando recuperes cuota.`
         );
       } else {
+        await clearActiveImportQueue(tenantUid);
         setPausedCheckpoint(null);
         setPartialWarning(null);
       }
@@ -1539,6 +1820,7 @@ export function useListImport({
     escriturasHoyCantidad,
     maxArticulosImportacion,
     maxEscriturasDia,
+    onBulkImportWines,
     pausedCheckpoint,
     tenantUid,
   ]);
@@ -1558,17 +1840,30 @@ export function useListImport({
 
     const withPrices = importWithPrices;
     const currentPriceMode = priceImportMode;
+    const currentIvaMultiplier = getIvaMultiplier(ivaAdjustmentMode);
     const currentMarginPct = retailMarginPct;
     const doImageSearch = searchMissingImages;
     const doPriceEnrich = withPrices && enrichMissingPrices;
     const currentDuplicateMode = duplicateMode;
     const doReplaceExistingImages = replaceExistingImages;
 
-    setBulkProgress(null);
+    setBulkProgress({
+      completed: 0,
+      total: selectedEntries.length,
+      batchIndex: 0,
+      totalBatches: Math.max(1, Math.ceil(selectedEntries.length / 100)),
+      stage: "preparing",
+      inFlightCount: Math.min(100, selectedEntries.length),
+      label: `Preparando ${selectedEntries.length} artículo(s) para guardar en nube...`,
+    });
     setItems(
       resolvedItems.map((item) =>
         item.selected
-          ? { ...item, status: "pending", statusDetail: "En espera..." }
+          ? {
+              ...item,
+              status: "pending",
+              statusDetail: "Pendiente de envío en nube (aún no guardado)",
+            }
           : {
               ...item,
               status: "skipped",
@@ -1601,7 +1896,6 @@ export function useListImport({
         if (b2.length >= 4 && !invBarcodeMap.has(b2)) invBarcodeMap.set(b2, w);
       }
 
-      const baseTimestamp = Date.now();
       for (let i = 0; i < selectedEntries.length; i++) {
         if (i > 0 && i % 400 === 0) {
           await new Promise((r) => setTimeout(r, 0));
@@ -1643,7 +1937,8 @@ export function useListImport({
           ext,
           withPrices,
           currentPriceMode,
-          currentMarginPct
+          currentMarginPct,
+          currentIvaMultiplier
         );
         const finalCosto = effectivePrices.costo;
         const finalSugerido = effectivePrices.suggestedPrice;
@@ -1694,6 +1989,13 @@ export function useListImport({
             Boolean(scannedImageDataUrl) &&
             (doReplaceExistingImages || !existingInventoryMatch.scannedImageDataUrl);
 
+          const shouldUpdateStock =
+            columnMappingRef.current?.cantidad !== undefined ||
+            stockEditedIdsRef.current.has(entry.id);
+          const nextQty = ext.outOfStock
+            ? 0
+            : Math.max(0, Math.round(ext.cantidad ?? existingInventoryMatch.cantidad));
+
           const updatedExistingRaw: WineItem = {
             ...existingInventoryMatch,
             bodega: existingInventoryMatch.bodega || ext.bodega,
@@ -1705,6 +2007,9 @@ export function useListImport({
             precio: nextPrecio,
             precioMayorista: nextMayorista,
             markupValue: nextMarkupValue,
+            ...(shouldUpdateStock
+              ? { cantidad: nextQty, outOfStock: nextQty === 0 }
+              : {}),
             unidadesPorCaja:
               ext.unidadesPorCaja ?? existingInventoryMatch.unidadesPorCaja,
             codigoBarra: existingInventoryMatch.codigoBarra || ext.codigoBarra,
@@ -1825,27 +2130,123 @@ export function useListImport({
 
       if (runTokenRef.current !== token) return;
 
+      const entryToWineId = new Map<string, string>();
+      const wineIdToEntryInfo = new Map<string, { entryId: string; isUpdate: boolean }>();
+      for (const [wineId, entryId] of createEntryIds.entries()) {
+        entryToWineId.set(entryId, wineId);
+        wineIdToEntryInfo.set(wineId, { entryId, isUpdate: false });
+      }
+      for (const [wineId, entryId] of updateEntryIds.entries()) {
+        entryToWineId.set(entryId, wineId);
+        wineIdToEntryInfo.set(wineId, { entryId, isUpdate: true });
+      }
+
+      const preImportId = `imp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const unchangedSkipped = resolvedItems.filter(
+        (it) => it.diffStatus === "sin_cambios"
+      ).length;
+      const discardedSkipped = resolvedItems.filter(
+        (it) => it.diffStatus === "descartado"
+      ).length;
+
+      const activeQueueBase: PausedImportCheckpointState | null = tenantUid
+        ? {
+            importId: preImportId,
+            archivo: fileName || "importacion",
+            comercioId: tenantUid,
+            entries: batchEntries,
+            nextBatchIndex: 0,
+            sinCambios: unchangedSkipped,
+            descartados: discardedSkipped,
+            createdIds: [],
+            updatedIds: [],
+            savedAt: Date.now(),
+            queueMode: "active",
+            ivaMultiplier: currentIvaMultiplier,
+            importWithPrices: withPrices,
+            priceImportMode: currentPriceMode,
+            retailMarginPct: currentMarginPct,
+            winesCreates: creates,
+            winesUpdates: updates,
+            committedWineIds: [],
+          }
+        : null;
+
+      if (activeQueueBase) {
+        await saveActiveImportQueue(activeQueueBase);
+      }
+
+      const committedWineIdsSoFar = new Set<string>();
       const bulkResult = await onBulkImportWines(
         { creates, updates },
         (progress) => {
-          if (runTokenRef.current === token) {
-            setBulkProgress(progress);
+          if (runTokenRef.current !== token) return;
+          setBulkProgress(progress);
+
+          if (progress.stage === "committing") {
+            const inFlightBudget = progress.inFlightCount ?? 100;
+            setItems((prev) => {
+              let marked = 0;
+              return prev.map((it) => {
+                if (it.status !== "pending") return it;
+                if (marked < inFlightBudget && entryToWineId.has(it.id)) {
+                  marked += 1;
+                  return {
+                    ...it,
+                    status: "importing",
+                    statusDetail: "Confirmando escritura en nube...",
+                  };
+                }
+                return it;
+              });
+            });
+          } else if (
+            progress.stage === "confirmed" &&
+            progress.committedIdsChunk &&
+            progress.committedIdsChunk.length > 0
+          ) {
+            const chunkEntryMap = new Map<string, { wineId: string; isUpdate: boolean }>();
+            for (const wId of progress.committedIdsChunk) {
+              committedWineIdsSoFar.add(wId);
+              const info = wineIdToEntryInfo.get(wId);
+              if (info) {
+                chunkEntryMap.set(info.entryId, { wineId: wId, isUpdate: info.isUpdate });
+              }
+            }
+            if (chunkEntryMap.size > 0) {
+              setItems((prev) =>
+                prev.map((it) => {
+                  const match = chunkEntryMap.get(it.id);
+                  if (!match) return it;
+                  return {
+                    ...it,
+                    status: "done",
+                    wineId: match.wineId,
+                    statusDetail: match.isUpdate
+                      ? "Precio/stock actualizado"
+                      : "Cargado en inventario",
+                  };
+                })
+              );
+            }
+            if (activeQueueBase) {
+              void saveActiveImportQueue({
+                ...activeQueueBase,
+                committedWineIds: Array.from(committedWineIdsSoFar),
+                savedAt: Date.now(),
+              });
+            }
           }
         }
       );
 
       let tenantCheckpointId: string | undefined;
+      let stoppedByQuota = false;
       if (
         tenantUid &&
         batchEntries.length > 0 &&
         (typeof navigator === "undefined" || navigator.onLine !== false)
       ) {
-        const unchangedSkipped = resolvedItems.filter(
-          (it) => it.diffStatus === "sin_cambios"
-        ).length;
-        const discardedSkipped = resolvedItems.filter(
-          (it) => it.diffStatus === "descartado"
-        ).length;
         const tenantBatchRes = await executeSerialTenantImportBatches({
           comercioId: tenantUid,
           archivo: fileName || "importacion",
@@ -1855,6 +2256,7 @@ export function useListImport({
           maxArticulosImportacion,
           maxEscriturasDia,
           escriturasHoyCantidad,
+          existingImportId: preImportId,
           onProgress: (p) => {
             if (runTokenRef.current === token) {
               setBulkProgress({
@@ -1863,6 +2265,9 @@ export function useListImport({
                 batchIndex: p.batchIndex,
                 totalBatches: p.totalBatches,
                 label: p.label,
+                stage: p.stage,
+                inFlightCount: p.inFlightCount,
+                committedIdsChunk: p.committedIdsChunk,
               });
             }
           },
@@ -1871,6 +2276,7 @@ export function useListImport({
         if (tenantBatchRes) {
           tenantCheckpointId = tenantBatchRes.importId;
           if (tenantBatchRes.pausedByQuota) {
+            stoppedByQuota = true;
             setPausedCheckpoint(loadPausedImportCheckpoint(tenantUid));
             setPartialWarning(
               tenantBatchRes.errorMessage ||
@@ -1880,6 +2286,10 @@ export function useListImport({
             setPausedCheckpoint(null);
           }
         }
+      }
+
+      if (!stoppedByQuota && tenantUid) {
+        await clearActiveImportQueue(tenantUid);
       }
 
       if (runTokenRef.current !== token) return;
@@ -1892,14 +2302,6 @@ export function useListImport({
       const failedMap = new Map(
         bulkResult.failedIds.map((x) => [x.id, x.reason])
       );
-
-      const entryToWineId = new Map<string, string>();
-      for (const [wineId, entryId] of createEntryIds.entries()) {
-        entryToWineId.set(entryId, wineId);
-      }
-      for (const [wineId, entryId] of updateEntryIds.entries()) {
-        entryToWineId.set(entryId, wineId);
-      }
 
       setItems((prev) =>
         prev.map((item) => {
@@ -2002,7 +2404,8 @@ export function useListImport({
         ext,
         withPrices,
         currentPriceMode,
-        currentMarginPct
+        currentMarginPct,
+        currentIvaMultiplier
       );
       const finalCosto = effectivePrices.costo;
       const finalSugerido = effectivePrices.suggestedPrice;
@@ -2091,6 +2494,13 @@ export function useListImport({
             Boolean(scannedImageDataUrl) &&
             (doReplaceExistingImages || !existingInventoryMatch.scannedImageDataUrl);
 
+          const shouldUpdateStock =
+            columnMappingRef.current?.cantidad !== undefined ||
+            stockEditedIdsRef.current.has(entry.id);
+          const nextQty = ext.outOfStock
+            ? 0
+            : Math.max(0, Math.round(ext.cantidad ?? existingInventoryMatch.cantidad));
+
           const updatedExistingRaw: WineItem = {
             ...existingInventoryMatch,
             bodega: existingInventoryMatch.bodega || finalBodega,
@@ -2102,6 +2512,9 @@ export function useListImport({
             precio: nextPrecio,
             precioMayorista: nextMayorista,
             markupValue: nextMarkupValue,
+            ...(shouldUpdateStock
+              ? { cantidad: nextQty, outOfStock: nextQty === 0 }
+              : {}),
             unidadesPorCaja:
               ext.unidadesPorCaja ?? existingInventoryMatch.unidadesPorCaja,
             codigoBarra: existingInventoryMatch.codigoBarra || ext.codigoBarra,
@@ -2404,6 +2817,7 @@ export function useListImport({
     escriturasHoyCantidad,
     fileName,
     importWithPrices,
+    ivaAdjustmentMode,
     maxArticulosImportacion,
     maxEscriturasDia,
     onBulkImportWines,
@@ -2504,6 +2918,8 @@ export function useListImport({
     setImportWithPrices,
     priceImportMode,
     setPriceImportMode,
+    ivaAdjustmentMode,
+    setIvaAdjustmentMode,
     retailMarginPct,
     setRetailMarginPct,
     searchMissingImages,
@@ -2518,6 +2934,7 @@ export function useListImport({
     setDuplicateMode,
     aiFallbackRunning,
     pausedCheckpoint,
+    autoResumingQueue,
     processFile,
     confirmPdfRangeExtraction,
     processNextPdfBatch,

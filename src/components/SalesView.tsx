@@ -185,17 +185,16 @@ export default function SalesView({
   onDeleteArcaCashShift,
 }: SalesViewProps) {
   const [showCashShiftModal, setShowCashShiftModal] = useState(false);
-  const [cashShiftScopeChoice, setCashShiftScopeChoice] = useState<"fiscal" | "non_fiscal">(
-    ledgerMode === "fiscal" ? "fiscal" : "non_fiscal"
+  const [cashShiftScopeChoice, setCashShiftScopeChoice] = useState<"fiscal" | "non_fiscal" | "combined">(
+    ledgerMode
   );
-  const effectiveCashShiftScope: "fiscal" | "non_fiscal" =
+  const effectiveCashShiftScope: "fiscal" | "non_fiscal" | "combined" =
     ledgerMode === "fiscal"
       ? "fiscal"
       : ledgerMode === "non_fiscal"
         ? "non_fiscal"
         : cashShiftScopeChoice;
-  const displayedActiveShift =
-    effectiveCashShiftScope === "fiscal" ? activeArcaCashShift : activeCashShift;
+  const displayedActiveShift = activeCashShift ?? activeArcaCashShift;
 
   const [period, setPeriod] = useState<"today" | "7d" | "month" | "all">("month");
   const [paymentFilter, setPaymentFilter] = useState<
@@ -513,10 +512,12 @@ export default function SalesView({
             />
             <span>
               {displayedActiveShift
-                ? `${effectiveCashShiftScope === "fiscal" ? "Caja Fiscal" : "Caja Abierta"} (${displayedActiveShift.operatorName})`
+                ? `${effectiveCashShiftScope === "fiscal" ? "Caja Fiscal (Alt+B)" : effectiveCashShiftScope === "combined" ? "Caja Total (Alt+T)" : "Caja No Fiscal (Alt+N)"} (${displayedActiveShift.operatorName})`
                 : effectiveCashShiftScope === "fiscal"
-                  ? "Arqueos Caja Fiscal"
-                  : "Arqueos y Caja"}
+                  ? "Arqueos Caja Fiscal (Alt+B)"
+                  : effectiveCashShiftScope === "combined"
+                    ? "Arqueos Caja Total (Alt+T)"
+                    : "Arqueos y Caja (Alt+N)"}
             </span>
           </button>
 
@@ -1235,44 +1236,21 @@ export default function SalesView({
         sales={sales}
         arcaInvoices={arcaInvoices}
         isFiscal={effectiveCashShiftScope === "fiscal"}
-        scopeSwitcher={
-          ledgerMode === "combined"
-            ? {
-                value: effectiveCashShiftScope,
-                onChange: setCashShiftScopeChoice,
-              }
-            : undefined
-        }
+        ledgerMode={effectiveCashShiftScope}
+        scopeSwitcher={{
+          value: effectiveCashShiftScope,
+          onChange: setCashShiftScopeChoice,
+        }}
         ticketTemplate={ticketTemplate}
-        activeShift={
-          effectiveCashShiftScope === "fiscal"
-            ? activeArcaCashShift
-            : activeCashShift
-        }
+        activeShift={displayedActiveShift}
         shiftsHistory={
-          effectiveCashShiftScope === "fiscal"
-            ? arcaCashShiftsHistory
-            : cashShiftsHistory
+          ((cashShiftsHistory?.length ?? 0) > 0 ? cashShiftsHistory : arcaCashShiftsHistory) ?? []
         }
         canDeleteHistory={canDeleteShiftHistory}
-        onOpenShift={
-          effectiveCashShiftScope === "fiscal" ? onOpenArcaCashShift : onOpenCashShift
-        }
-        onRecordMovement={
-          effectiveCashShiftScope === "fiscal"
-            ? onRecordArcaCashMovement
-            : onRecordCashMovement
-        }
-        onCloseShift={
-          effectiveCashShiftScope === "fiscal"
-            ? onCloseArcaCashShift
-            : onCloseCashShift
-        }
-        onDeleteShift={
-          effectiveCashShiftScope === "fiscal"
-            ? onDeleteArcaCashShift
-            : onDeleteCashShift
-        }
+        onOpenShift={onOpenCashShift || onOpenArcaCashShift}
+        onRecordMovement={onRecordCashMovement || onRecordArcaCashMovement}
+        onCloseShift={onCloseCashShift || onCloseArcaCashShift}
+        onDeleteShift={onDeleteCashShift || onDeleteArcaCashShift}
       />
     </div>
   );

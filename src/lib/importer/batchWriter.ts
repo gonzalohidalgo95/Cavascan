@@ -26,6 +26,7 @@ import type { ImportacionCheckpointDoc } from "../../types/globalCatalog";
 import { getCategoryFieldProfile, type WineItem } from "../../types/wine";
 
 export const MAX_WRITE_BATCH_DOCS = 400;
+export const SERIAL_WRITE_CHUNK_DOCS = 100;
 export const MAX_BATCH_RETRIES = 3;
 
 export interface ImportBatchEntryInput {
@@ -43,6 +44,9 @@ export interface BatchWriteProgress {
   created: number;
   updated: number;
   label: string;
+  stage?: "preparing" | "committing" | "confirmed";
+  inFlightCount?: number;
+  committedIdsChunk?: string[];
 }
 
 export interface BatchWriteResult {
@@ -57,6 +61,8 @@ export interface BatchWriteResult {
 }
 
 const PAUSED_CHECKPOINT_STORAGE_KEY = "cavascan_paused_import_checkpoint_v1";
+const IDB_QUEUE_DB_NAME = "cavascan_import_queue_v2";
+const IDB_QUEUE_STORE_NAME = "queues";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -205,6 +211,154 @@ export interface PausedImportCheckpointState {
   createdIds: string[];
   updatedIds: string[];
   savedAt: number;
+  queueMode?: "active" | "paused_quota" | "interrupted";
+  ivaMultiplier?: number;
+  importWithPrices?: boolean;
+  priceImportMode?: string;
+  retailMarginPct?: number;
+  winesCreates?: WineItem[];
+  winesUpdates?: WineItem[];
+  committedWineIds?: string[];
+}
+
+function openImportQueueIdb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_QUEUE_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const dbInst = req.result;
+        if (!dbInst.objectStoreNames.contains(IDB_QUEUE_STORE_NAME)) {
+          dbInst.createObjectStore(IDB_QUEUE_STORE_NAME, { keyPath: "comercioId" });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function persistPausedImportCheckpointLocal(state: PausedImportCheckpointState): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(PAUSED_CHECKPOINT_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota limit on large catalogs; IndexedDB remains primary
+  }
+}
+
+export async function saveActiveImportQueue(
+  state: PausedImportCheckpointState
+): Promise<void> {
+  const normalized: PausedImportCheckpointState = {
+    ...state,
+    queueMode: state.queueMode ?? "active",
+    savedAt: Date.now(),
+  };
+  persistPausedImportCheckpointLocal(normalized);
+
+  const idb = await openImportQueueIdb();
+  if (!idb) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = idb.transaction(IDB_QUEUE_STORE_NAME, "readwrite");
+      tx.objectStore(IDB_QUEUE_STORE_NAME).put(normalized);
+      tx.oncomplete = () => {
+        idb.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        idb.close();
+        resolve();
+      };
+    } catch {
+      try {
+        idb.close();
+      } catch {
+        // Ignore
+      }
+      resolve();
+    }
+  });
+}
+
+export async function loadActiveImportQueue(
+  comercioId: string
+): Promise<PausedImportCheckpointState | null> {
+  if (!comercioId) return null;
+  const idb = await openImportQueueIdb();
+  if (idb) {
+    const idbResult = await new Promise<PausedImportCheckpointState | null>((resolve) => {
+      try {
+        const tx = idb.transaction(IDB_QUEUE_STORE_NAME, "readonly");
+        const req = tx.objectStore(IDB_QUEUE_STORE_NAME).get(comercioId);
+        req.onsuccess = () => {
+          const val = req.result as PausedImportCheckpointState | undefined;
+          idb.close();
+          if (val && val.comercioId === comercioId && Array.isArray(val.entries)) {
+            resolve(val);
+          } else {
+            resolve(null);
+          }
+        };
+        req.onerror = () => {
+          idb.close();
+          resolve(null);
+        };
+      } catch {
+        try {
+          idb.close();
+        } catch {
+          // Ignore
+        }
+        resolve(null);
+      }
+    });
+    if (idbResult) {
+      return idbResult;
+    }
+  }
+  return loadPausedImportCheckpoint(comercioId);
+}
+
+export async function clearActiveImportQueue(comercioId?: string): Promise<void> {
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.removeItem(PAUSED_CHECKPOINT_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+  }
+  const idb = await openImportQueueIdb();
+  if (!idb) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = idb.transaction(IDB_QUEUE_STORE_NAME, "readwrite");
+      const store = tx.objectStore(IDB_QUEUE_STORE_NAME);
+      if (comercioId) {
+        store.delete(comercioId);
+      } else {
+        store.clear();
+      }
+      tx.oncomplete = () => {
+        idb.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        idb.close();
+        resolve();
+      };
+    } catch {
+      try {
+        idb.close();
+      } catch {
+        // Ignore
+      }
+      resolve();
+    }
+  });
 }
 
 export function loadPausedImportCheckpoint(comercioId: string): PausedImportCheckpointState | null {
@@ -222,22 +376,8 @@ export function loadPausedImportCheckpoint(comercioId: string): PausedImportChec
   }
 }
 
-export function clearPausedImportCheckpoint(): void {
-  if (typeof localStorage === "undefined") return;
-  try {
-    localStorage.removeItem(PAUSED_CHECKPOINT_STORAGE_KEY);
-  } catch {
-    // Ignore
-  }
-}
-
-function persistPausedImportCheckpoint(state: PausedImportCheckpointState): void {
-  if (typeof localStorage === "undefined") return;
-  try {
-    localStorage.setItem(PAUSED_CHECKPOINT_STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // Ignore storage limit
-  }
+export function clearPausedImportCheckpoint(comercioId?: string): void {
+  void clearActiveImportQueue(comercioId);
 }
 
 async function writeImportCheckpointDoc(
@@ -292,8 +432,8 @@ async function writeImportCheckpointDoc(
 
 /**
  * Writes ONLY new or modified tenant articles into `comercios/{comercioId}/articulos/{id}`
- * using serial `writeBatch` (max 400 docs), up to 3 exponential retries, daily/import caps,
- * and `comercios/{comercioId}/importaciones/{importId}` resume checkpointing on `resource-exhausted`.
+ * using serial `writeBatch` (max 100 docs per mobile-safe commit, strictly below 400 cap),
+ * up to 3 exponential retries, daily/import caps, and IndexedDB + Firestore resume checkpointing.
  */
 export async function executeSerialTenantImportBatches(input: {
   comercioId: string;
@@ -332,7 +472,6 @@ export async function executeSerialTenantImportBatches(input: {
   }
 
   if (input.entries.length > remainingToday && remainingToday > 0) {
-    // Allowed up to remainingToday? Let's cap safely or fail clearly before exhausting day quota
     return {
       importId,
       estado: "pausada_cuota",
@@ -345,7 +484,8 @@ export async function executeSerialTenantImportBatches(input: {
     };
   }
 
-  const totalBatches = Math.max(1, Math.ceil(input.entries.length / MAX_WRITE_BATCH_DOCS));
+  const chunkSize = Math.min(MAX_WRITE_BATCH_DOCS, SERIAL_WRITE_CHUNK_DOCS);
+  const totalBatches = Math.max(1, Math.ceil(input.entries.length / chunkSize));
   const startBatch = Math.max(0, input.resumeFromBatchIndex ?? 0);
   const createdIds = [...(input.priorCreatedIds ?? [])];
   const updatedIds = [...(input.priorUpdatedIds ?? [])];
@@ -367,7 +507,7 @@ export async function executeSerialTenantImportBatches(input: {
   });
 
   if (input.entries.length === 0) {
-    clearPausedImportCheckpoint();
+    await clearActiveImportQueue(input.comercioId);
     await writeImportCheckpointDoc(input.comercioId, {
       id: importId,
       archivo: input.archivo,
@@ -393,10 +533,24 @@ export async function executeSerialTenantImportBatches(input: {
     };
   }
 
+  await saveActiveImportQueue({
+    importId,
+    archivo: input.archivo,
+    comercioId: input.comercioId,
+    entries: input.entries,
+    nextBatchIndex: startBatch,
+    sinCambios: input.sinCambiosCount,
+    descartados: input.descartadosCount,
+    createdIds,
+    updatedIds,
+    savedAt: Date.now(),
+    queueMode: "active",
+  });
+
   for (let bIdx = startBatch; bIdx < totalBatches; bIdx++) {
     const chunk = input.entries.slice(
-      bIdx * MAX_WRITE_BATCH_DOCS,
-      (bIdx + 1) * MAX_WRITE_BATCH_DOCS
+      bIdx * chunkSize,
+      (bIdx + 1) * chunkSize
     );
 
     input.onProgress?.({
@@ -406,12 +560,13 @@ export async function executeSerialTenantImportBatches(input: {
       totalBatches,
       created: createdIds.length,
       updated: updatedIds.length,
-      label: `Escribiendo lote serial ${bIdx + 1}/${totalBatches} (${chunk.length} docs)...`,
+      stage: "committing",
+      inFlightCount: chunk.length,
+      label: `Confirmando escritura en nube — lote ${bIdx + 1} de ${totalBatches} (${chunk.length} ítems en envío)...`,
     });
 
-    // Query existing IDs in comercios/{comercioId}/articulos (batches of 30 for Firestore `in`)
-    // so existing docs use batch.update (preserving creadoEn) and new docs use batch.set (creadoEn: serverTimestamp()).
-    const chunkDocIds = chunk.map((item) => {
+    const batch = writeBatch(db);
+    for (const item of chunk) {
       const articuloId =
         sanitizeDisplayText(item.wine.id, 128).replace(/[^a-zA-Z0-9_-]/g, "_") ||
         buildDeterministicImportArticleId({
@@ -421,41 +576,46 @@ export async function executeSerialTenantImportBatches(input: {
           bodega: item.wine.bodega,
           volumen: item.wine.volumen,
         });
-      return { item, articuloId };
-    });
-
-    const existingDocIdSet = new Set<string>();
-    const idsToProbe = chunkDocIds.map((x) => x.articuloId);
-    const articulosCol = collection(db, "comercios", input.comercioId, "articulos");
-    for (let p = 0; p < idsToProbe.length; p += 30) {
-      const subIds = idsToProbe.slice(p, p + 30);
-      try {
-        const snap = await getDocs(query(articulosCol, where(documentId(), "in", subIds)));
-        snap.forEach((d) => existingDocIdSet.add(d.id));
-      } catch {
-        // Fallback: treat based on item.isUpdate if query unavailable
-      }
-    }
-
-    const batch = writeBatch(db);
-    for (const { item, articuloId } of chunkDocIds) {
       const ref = doc(db, "comercios", input.comercioId, "articulos", articuloId);
-      const existsInComercio = existingDocIdSet.has(articuloId);
-      const payload = buildComercioArticuloWritePayload(item.wine, articuloId, item.huella, false);
-      if (existsInComercio) {
-        const { creadoEn: _ignored, ...rest } = payload;
-        batch.update(ref, rest);
-      } else {
-        batch.set(ref, payload);
-      }
+      const payload = buildComercioArticuloWritePayload(item.wine, articuloId, item.huella, item.isUpdate);
+      batch.set(ref, payload, { merge: true });
     }
 
     try {
       await commitSerialBatchWithRetry(batch, MAX_BATCH_RETRIES);
+      const committedIdsChunk: string[] = [];
       for (const item of chunk) {
         if (item.isUpdate) updatedIds.push(item.wine.id);
         else createdIds.push(item.wine.id);
+        committedIdsChunk.push(item.wine.id);
       }
+
+      await saveActiveImportQueue({
+        importId,
+        archivo: input.archivo,
+        comercioId: input.comercioId,
+        entries: input.entries,
+        nextBatchIndex: bIdx + 1,
+        sinCambios: input.sinCambiosCount,
+        descartados: input.descartadosCount,
+        createdIds,
+        updatedIds,
+        savedAt: Date.now(),
+        queueMode: "active",
+      });
+
+      input.onProgress?.({
+        completed: createdIds.length + updatedIds.length,
+        total: input.entries.length,
+        batchIndex: bIdx + 1,
+        totalBatches,
+        created: createdIds.length,
+        updated: updatedIds.length,
+        stage: "confirmed",
+        committedIdsChunk,
+        label: `Lote ${bIdx + 1} de ${totalBatches} confirmado (${createdIds.length + updatedIds.length}/${input.entries.length} guardados).`,
+      });
+
       await writeImportCheckpointDoc(input.comercioId, {
         id: importId,
         archivo: input.archivo,
@@ -473,7 +633,7 @@ export async function executeSerialTenantImportBatches(input: {
     } catch (err) {
       if (isFirestoreQuotaError(err)) {
         const msg = "Cuota de Firestore alcanzada (resource-exhausted). Guardamos el punto exacto para reanudar.";
-        persistPausedImportCheckpoint({
+        await saveActiveImportQueue({
           importId,
           archivo: input.archivo,
           comercioId: input.comercioId,
@@ -484,6 +644,7 @@ export async function executeSerialTenantImportBatches(input: {
           createdIds,
           updatedIds,
           savedAt: Date.now(),
+          queueMode: "paused_quota",
         });
         await writeImportCheckpointDoc(input.comercioId, {
           id: importId,
@@ -521,7 +682,7 @@ export async function executeSerialTenantImportBatches(input: {
     }
   }
 
-  clearPausedImportCheckpoint();
+  await clearActiveImportQueue(input.comercioId);
   const finalState: ImportacionCheckpointDoc["estado"] =
     failedIds.length > 0 && createdIds.length === 0 && updatedIds.length === 0 ? "error" : "completada";
 
