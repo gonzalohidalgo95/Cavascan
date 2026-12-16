@@ -365,6 +365,26 @@ export type ActiveImagePreference = 'scanned' | 'store';
 
 export type PriceMarkupMode = 'percent' | 'fixed';
 
+export type WineLifecycleStatus = 'activo' | 'eliminado';
+
+export type WineChangeHistoryTipo =
+  | 'stock'
+  | 'costo'
+  | 'precio_venta'
+  | 'sin_stock'
+  | 'eliminado'
+  | 'restaurado';
+
+export interface WineChangeHistoryEntry {
+  id: string;
+  fechaHora: string;
+  tipo: WineChangeHistoryTipo;
+  valorAnterior: string | number | null;
+  valorNuevo: string | number | null;
+  origen: string;
+  usuario: string;
+}
+
 export interface WinePriceHistoryEntry {
   id: string;
   changedAt: string;
@@ -375,6 +395,43 @@ export interface WinePriceHistoryEntry {
   previousWholesalePrice: number | null;
   newWholesalePrice: number | null;
   source: string;
+}
+
+export function isWineDiscontinued(
+  wine: Pick<WineItem, 'estado' | 'discontinuado'> | null | undefined
+): boolean {
+  return Boolean(wine && (wine.discontinuado === true || wine.estado === 'eliminado'));
+}
+
+export function appendWineChangeHistory(
+  prevHistory: WineChangeHistoryEntry[] | undefined,
+  entry: Omit<WineChangeHistoryEntry, 'id' | 'fechaHora'> & {
+    id?: string;
+    fechaHora?: string;
+  }
+): WineChangeHistoryEntry[] {
+  const safeId = (
+    entry.id || `hc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+  )
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .slice(0, 128);
+  const normalizeVal = (v: string | number | null): string | number | null => {
+    if (v === null || v === undefined) return null;
+    if (typeof v === 'number') {
+      return Number.isFinite(v) ? Math.round(v * 100) / 100 : null;
+    }
+    return String(v).slice(0, 110);
+  };
+  const nextEntry: WineChangeHistoryEntry = {
+    id: safeId || `hc_${Date.now()}`,
+    fechaHora: (entry.fechaHora || new Date().toISOString()).slice(0, 64),
+    tipo: entry.tipo,
+    valorAnterior: normalizeVal(entry.valorAnterior),
+    valorNuevo: normalizeVal(entry.valorNuevo),
+    origen: (entry.origen || 'Panel Inventario').slice(0, 80),
+    usuario: (entry.usuario || 'Operador').slice(0, 120),
+  };
+  return [nextEntry, ...(Array.isArray(prevHistory) ? prevHistory : [])].slice(0, 80);
 }
 
 export function computePriceFromCostAndMarkup(
@@ -584,6 +641,10 @@ export interface WineItem {
   supplierIds?: string[];
   supplierNames?: string[];
   priceHistory?: WinePriceHistoryEntry[];
+  estado?: WineLifecycleStatus;
+  discontinuado?: boolean;
+  fechaEliminacion?: string | null;
+  historialCambios?: WineChangeHistoryEntry[];
 }
 
 function escapeRegExpForWineName(str: string): string {
@@ -995,10 +1056,33 @@ export interface ShippingZone {
   cost: number;
 }
 
+export type PublicCatalogPriceTier = 'retail' | 'wholesale';
+
+export type PublicCatalogAccentTheme =
+  | 'burgundy'
+  | 'emerald'
+  | 'navy'
+  | 'charcoal'
+  | 'gold';
+
+export type PublicCatalogCardLayout = 'grid' | 'compact';
+
 export interface PublicCatalogSummary {
   catalogId: string;
   ownerId?: string;
+  catalogLabel?: string;
+  priceTier?: PublicCatalogPriceTier;
   storeName: string;
+  heroBadge?: string;
+  heroSubtitle?: string;
+  bannerDataUrl?: string;
+  accentTheme?: PublicCatalogAccentTheme;
+  cardLayout?: PublicCatalogCardLayout;
+  showOutOfStock?: boolean;
+  showStockQty?: boolean;
+  applyPromotions?: boolean;
+  minOrderAmount?: number;
+  minOrderUnits?: number;
   ntfyTopic: string;
   whatsappNumber: string;
   shortUrl?: string;
@@ -1032,8 +1116,27 @@ export type WebOrderStatus =
   | 'finalizado'
   | 'Pendiente'
   | 'Confirmado'
+  | 'Preparado'
+  | 'En camino / Listo'
   | 'Completado'
   | 'Cancelado';
+
+export type WebOrderStatusHistoryActorRole =
+  | 'owner'
+  | 'employee'
+  | 'superadmin'
+  | 'customer'
+  | 'system';
+
+export interface WebOrderStatusHistoryEntry {
+  fromStatus: WebOrderStatus | null;
+  toStatus: WebOrderStatus;
+  timestamp: string;
+  actorUid?: string;
+  actorName: string;
+  actorRole?: WebOrderStatusHistoryActorRole;
+  note?: string;
+}
 
 export interface OrderComboComponent {
   wineId: string;
@@ -1077,6 +1180,7 @@ export interface WebOrder {
   totalUnits: number;
   paymentMethod?: string;
   status: WebOrderStatus;
+  statusHistory?: WebOrderStatusHistoryEntry[];
   stockDeducted: boolean;
   posSaleId: string;
   createdAt: string;

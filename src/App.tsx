@@ -27,6 +27,8 @@ import {
   Lock,
   LogIn,
   LogOut,
+  MonitorDown,
+  MoreVertical,
   Package,
   PackagePlus,
   PanelLeftClose,
@@ -56,13 +58,16 @@ import {
   type User,
 } from "firebase/auth";
 import {
+  appendWineChangeHistory,
   appendWinePriceHistoryIfChanged,
+  isWineDiscontinued,
   migrateLegacyWineVariantsToIndependentArticles,
   type AppTab,
   type BackgroundScanJob,
   type CustomWineList,
   type PosSale,
   type PosTicketTemplate,
+  type PublicCatalogPriceTier,
   type PublicCatalogSummary,
   type ScannerCaptureMode,
   type ShippingZone,
@@ -161,6 +166,7 @@ import {
   createCreditNoteWithStockReturnInFirestore,
   createCustomerDebtMovementInFirestore,
   createCustomWineList,
+  createSecondaryPublicCatalog,
   createSupplierPaymentInFirestore,
   createWineInFirestore,
   deleteCashShiftInFirestore,
@@ -171,9 +177,11 @@ import {
   deletePromotionInFirestore,
   deletePurchaseWithStockInFirestore,
   deleteQuoteInFirestore,
+  deleteSecondaryPublicCatalog,
   deleteSupplierInFirestore,
   deleteSupplierPaymentInFirestore,
   deleteWineInFirestore,
+  getSecondaryCatalogIdForOwner,
   incrementPosQuoteNumberInFirestore,
   incrementPosTicketNumberInFirestore,
   loadErpAlertConfigFromFirestore,
@@ -196,6 +204,7 @@ import {
   saveQuoteInFirestore,
   saveSupplierInFirestore,
   setCustomWineListProducts,
+  setPublicCatalogPublishedState,
   subscribePosConfigFromFirestore,
   subscribeUserCashShifts,
   subscribeUserCreditNotes,
@@ -203,7 +212,7 @@ import {
   subscribeUserCustomers,
   subscribeUserPosSales,
   subscribeUserPromotions,
-  subscribeUserPublicCatalog,
+  subscribeUserPublicCatalogs,
   subscribeUserPurchases,
   subscribeUserQuotes,
   subscribeUserSupplierPayments,
@@ -220,6 +229,7 @@ import {
   voidPosSaleInFirestore,
   type BatchWinePriceUpdate,
   type PosStockDecrementUpdate,
+  type WebOrderHistoryActor,
   type WineStockBatchUpdateItem,
 } from "./lib/firestoreStore";
 import {
@@ -332,10 +342,17 @@ import DuplicateConfirmModal from "./components/DuplicateConfirmModal";
 import PublishCatalogModal from "./components/PublishCatalogModal";
 import AdminSettingsModal from "./components/AdminSettingsModal";
 import TenantMigrationModal from "./components/TenantMigrationModal";
-import { OfflineIndicator, PWAInstallButton, PWAUpdateBanner } from "./components/PWAInstallButton";
+import PrinterSettingsModal from "./components/PrinterSettingsModal";
+import {
+  OfflineIndicator,
+  PWAInstallGuideModal,
+  PWAUpdateBanner,
+} from "./components/PWAInstallButton";
+import { usePWAInstall } from "./hooks/usePWAInstall";
 import { SyncStatusIndicator } from "./components/SyncStatusIndicator";
 
 import type { StockUpdateEntry } from "./components/StocksView";
+import type { SaveCatalogSettingsInput } from "./components/CatalogHubView";
 const CatalogHubView = lazy(() => import("./components/CatalogHubView"));
 const CustomersView = lazy(() => import("./components/CustomersView"));
 const EmployeesView = lazy(() => import("./components/EmployeesView"));
@@ -437,6 +454,8 @@ function AuthenticatedCavaScanApp() {
 
   const [activeTab, setActiveTab] = useState<AppTab>("dashboard");
   const [articlesSubTab, setArticlesSubTab] = useState<ArticlesSubTab>("scanner");
+  const [manualGlobalAutocompleteTick, setManualGlobalAutocompleteTick] = useState(0);
+  const [manualGlobalAutocompleteBusy, setManualGlobalAutocompleteBusy] = useState(false);
   const [suppliersSubTab, setSuppliersSubTab] = useState<SuppliersSubTab>("list");
   const [customersSubTab, setCustomersSubTab] = useState<CustomersSubTab>("list");
   const [purchasesSubTab, setPurchasesSubTab] = useState<PurchasesSubTab>("register");
@@ -451,7 +470,12 @@ function AuthenticatedCavaScanApp() {
   const [customLists, setCustomLists] = useState<CustomWineList[]>([]);
   const customListsRef = useRef<CustomWineList[]>([]);
   const [activeListId, setActiveListId] = useState<string>("all");
-  const [publishedCatalog, setPublishedCatalog] = useState<PublicCatalogSummary | null>(null);
+  const [publishedCatalogs, setPublishedCatalogs] = useState<PublicCatalogSummary[]>([]);
+  const publishedCatalog = publishedCatalogs[0] ?? null;
+  const hasAnyPublishedCatalog = useMemo(
+    () => publishedCatalogs.some((c) => c.published),
+    [publishedCatalogs]
+  );
   const storeNameRef = useRef<string | undefined>(undefined);
   storeNameRef.current = publishedCatalog?.storeName;
   const [loading, setLoading] = useState(true);
@@ -507,10 +531,12 @@ function AuthenticatedCavaScanApp() {
   const [showBackups, setShowBackups] = useState(false);
   const [showPublishCatalog, setShowPublishCatalog] = useState(false);
   const [showAdminSettings, setShowAdminSettings] = useState(false);
+  const [showPrinterSettings, setShowPrinterSettings] = useState(false);
   const [showTenantMigration, setShowTenantMigration] = useState(false);
   const [verificationSending, setVerificationSending] = useState(false);
   const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
   const [publishCatalogInitialListId, setPublishCatalogInitialListId] = useState<string>("all");
+  const [publishCatalogTargetId, setPublishCatalogTargetId] = useState<string | undefined>(undefined);
   const [pendingPricingFocusIds, setPendingPricingFocusIds] = useState<string[]>([]);
   const [pendingWizardOpenToken, setPendingWizardOpenToken] = useState(0);
   const [rateLimitBanner, setRateLimitBanner] = useState<string | null>(null);
@@ -600,6 +626,47 @@ function AuthenticatedCavaScanApp() {
       return next;
     });
   }, []);
+  const {
+    isInstallable: pwaInstallable,
+    isInstalled: pwaInstalled,
+    install: triggerPwaInstall,
+  } = usePWAInstall();
+  const [showPwaGuide, setShowPwaGuide] = useState(false);
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  const desktopHeaderMenuRef = useRef<HTMLDivElement>(null);
+  const mobileHeaderMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!headerMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        desktopHeaderMenuRef.current?.contains(target) ||
+        mobileHeaderMenuRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setHeaderMenuOpen(false);
+    };
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHeaderMenuOpen(false);
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [headerMenuOpen]);
+
+  const handleHeaderInstallClick = useCallback(async () => {
+    setHeaderMenuOpen(false);
+    if (pwaInstallable) {
+      await triggerPwaInstall();
+      return;
+    }
+    setShowPwaGuide(true);
+  }, [pwaInstallable, triggerPwaInstall]);
   const pendingWinesRef = useRef<Map<string, WineItem>>(new Map());
   const pendingDeletesRef = useRef<Set<string>>(new Set());
   const pendingOpsCountRef = useRef<Map<string, number>>(new Map());
@@ -872,7 +939,7 @@ function AuthenticatedCavaScanApp() {
   const isPhotoPurchaseImportDisabled = Boolean(
     globalConfig.disablePhotoPurchaseImportGlobal || tenantEntitlement?.disablePhotoPurchaseImport
   );
-  const isGlobalCatalogDisabled = Boolean(
+  const isGlobalCatalogDisabled = !isSuperAdmin || Boolean(
     globalConfig.disableGlobalCatalogGlobal || tenantEntitlement?.disableGlobalCatalog
   );
 
@@ -911,7 +978,7 @@ function AuthenticatedCavaScanApp() {
         setWines([]);
         customListsRef.current = [];
         setCustomLists([]);
-        setPublishedCatalog(null);
+        setPublishedCatalogs([]);
         setPosSales([]);
         setWebOrders([]);
         setPendingWebOrderForPos(null);
@@ -1009,8 +1076,10 @@ function AuthenticatedCavaScanApp() {
 
       let ensuredSent = false;
       if (resolved.role === "owner" && !resolved.accessBlockedReason) {
-        const hasCachedTenant = Boolean(loadCachedSaasTenant(resolved.cuentaPadreId));
-        if (!hasCachedTenant) {
+        const cachedTenant = loadCachedSaasTenant(resolved.cuentaPadreId);
+        const shouldEnsure =
+          !cachedTenant || (resolved.isSuperAdmin && cachedTenant.status !== "active");
+        if (shouldEnsure) {
           ensuredSent = true;
           try {
             const ensured = await ensureSaasTenantForOwner(currentUser, storeNameRef.current);
@@ -1018,8 +1087,8 @@ function AuthenticatedCavaScanApp() {
               setTenantEntitlement(ensured);
               void ensureComercioConfigDoc(resolved.cuentaPadreId, ensured);
             }
-          } catch {
-            // Fall through so offline/fallback does not hang loading gate
+          } catch (err) {
+            console.warn("Tenant entitlement initialization warning:", err);
           }
         }
       }
@@ -1052,7 +1121,9 @@ function AuthenticatedCavaScanApp() {
               .catch(() => undefined);
           }
         },
-        () => undefined
+        (err) => {
+          console.warn("Tenant entitlement subscription warning:", err);
+        }
       );
 
       if (resolved.role === "employee") {
@@ -1696,9 +1767,13 @@ function AuthenticatedCavaScanApp() {
       }
       const cachedCatRaw = localStorage.getItem(catalogCacheKey);
       if (cachedCatRaw) {
-        const parsedCat = JSON.parse(cachedCatRaw) as PublicCatalogSummary;
-        if (parsedCat && typeof parsedCat === "object") {
-          setPublishedCatalog((prev) => prev ?? parsedCat);
+        const parsedCat = JSON.parse(cachedCatRaw) as
+          | PublicCatalogSummary
+          | PublicCatalogSummary[];
+        if (Array.isArray(parsedCat)) {
+          setPublishedCatalogs((prev) => (prev.length === 0 ? parsedCat : prev));
+        } else if (parsedCat && typeof parsedCat === "object") {
+          setPublishedCatalogs((prev) => (prev.length === 0 ? [parsedCat] : prev));
         }
       }
     } catch {
@@ -1833,14 +1908,14 @@ function AuthenticatedCavaScanApp() {
       }
     );
 
-    const unsubPublicCatalog = subscribeUserPublicCatalog(
+    const unsubPublicCatalog = subscribeUserPublicCatalogs(
       tenantUid,
-      (catalog) => {
+      (catalogs) => {
         if (!active) return;
-        setPublishedCatalog(catalog);
+        setPublishedCatalogs(catalogs);
         try {
-          if (catalog) {
-            localStorage.setItem(catalogCacheKey, JSON.stringify(catalog));
+          if (catalogs.length > 0) {
+            localStorage.setItem(catalogCacheKey, JSON.stringify(catalogs));
           } else {
             localStorage.removeItem(catalogCacheKey);
           }
@@ -3074,14 +3149,28 @@ function AuthenticatedCavaScanApp() {
       const previousWines = winesRef.current;
       const updatedWineObjects: WineItem[] = [];
       const firestorePayload: BatchWinePriceUpdate[] = [];
+      const batchOperatorName =
+        tenantSession?.employeeRecord?.displayName ||
+        user?.displayName ||
+        user?.email ||
+        "Operador";
       const nextWines = previousWines.map((w) => {
         if (!updateMap.has(w.id)) return w;
         const nextPrice = updateMap.get(w.id) ?? null;
         const nextFuente = nextPrice !== null ? "Manual" : "";
+        const nextHistorial = appendWineChangeHistory(w.historialCambios, {
+          tipo: "precio_venta",
+          valorAnterior: w.precio ?? null,
+          valorNuevo: nextPrice,
+          origen: "Edición rápida en lote",
+          usuario: batchOperatorName,
+          fechaHora: nowIso,
+        });
         const updatedBase: WineItem = {
           ...w,
           precio: nextPrice,
           fuentePrecio: nextFuente,
+          historialCambios: nextHistorial,
           updatedAt: nowIso,
         };
         const updated = appendWinePriceHistoryIfChanged(
@@ -3096,6 +3185,7 @@ function AuthenticatedCavaScanApp() {
           precio: nextPrice,
           fuentePrecio: nextFuente,
           priceHistory: updated.priceHistory,
+          historialCambios: updated.historialCambios,
         });
         return updated;
       });
@@ -4832,18 +4922,40 @@ function AuthenticatedCavaScanApp() {
     setShowMobileModulesDrawer(false);
   }, []);
 
+  const upsertCatalogInState = useCallback((summary: PublicCatalogSummary) => {
+    setPublishedCatalogs((prev) => {
+      const idx = prev.findIndex((c) => c.catalogId === summary.catalogId);
+      if (idx === -1) return [...prev, summary];
+      const next = [...prev];
+      next[idx] = summary;
+      return next;
+    });
+  }, []);
+
   const handlePublishPublicCatalog = useCallback(
-    async (input: { listId: string; listName: string; wines: WineItem[] }) => {
+    async (input: {
+      catalogId?: string;
+      catalogLabel?: string;
+      priceTier?: PublicCatalogPriceTier;
+      fallbackToRetail?: boolean;
+      listId: string;
+      listName: string;
+      wines: WineItem[];
+    }) => {
       if (!tenantUid) throw new Error("Iniciá sesión para publicar el catálogo.");
       setSyncStatus("saving");
       try {
         const summary = await publishListToPublicCatalog(tenantUid, input);
-        await publishPromotionsToPublicCatalog(tenantUid, promotionsRef.current).catch(
-          () => undefined
-        );
-        setPublishedCatalog(summary);
+        await publishPromotionsToPublicCatalog(
+          tenantUid,
+          promotionsRef.current,
+          summary.catalogId
+        ).catch(() => undefined);
+        upsertCatalogInState(summary);
         setSyncStatus("saved");
-        setSyncMessage(`Catálogo público actualizado (${summary.itemCount} productos).`);
+        setSyncMessage(
+          `Catálogo «${summary.catalogLabel || summary.storeName}» actualizado (${summary.itemCount} productos).`
+        );
         return summary;
       } catch (err) {
         setSyncStatus("error");
@@ -4853,7 +4965,7 @@ function AuthenticatedCavaScanApp() {
         throw err;
       }
     },
-    [tenantUid]
+    [tenantUid, upsertCatalogInState]
   );
 
   const handleSavePromotion = useCallback(
@@ -4903,7 +5015,7 @@ function AuthenticatedCavaScanApp() {
         },
       });
 
-      if (publishedCatalog?.published) {
+      if (hasAnyPublishedCatalog) {
         void publishPromotionsToPublicCatalog(tenantUid, nextPromos).catch(
           () => undefined
         );
@@ -4917,7 +5029,7 @@ function AuthenticatedCavaScanApp() {
           : `Promoción «${saved.name}» guardada en la PC (pendiente de Firebase).`
       );
     },
-    [publishedCatalog?.published, tenantUid]
+    [hasAnyPublishedCatalog, tenantUid]
   );
 
   const handleDeletePromotion = useCallback(
@@ -4939,7 +5051,7 @@ function AuthenticatedCavaScanApp() {
         executeRemote: () => deletePromotionInFirestore(promoId),
       });
 
-      if (publishedCatalog?.published) {
+      if (hasAnyPublishedCatalog) {
         void publishPromotionsToPublicCatalog(tenantUid, nextPromos).catch(
           () => undefined
         );
@@ -4953,7 +5065,7 @@ function AuthenticatedCavaScanApp() {
           : "Promoción eliminada en la PC (pendiente de Firebase)."
       );
     },
-    [publishedCatalog?.published, tenantUid]
+    [hasAnyPublishedCatalog, tenantUid]
   );
 
   const handleSyncPromotionsToCatalog = useCallback(async () => {
@@ -4991,30 +5103,25 @@ function AuthenticatedCavaScanApp() {
   );
 
   const handleSaveAdminSettings = useCallback(
-    async (input: {
-      storeName: string;
-      ntfyTopic: string;
-      whatsappNumber: string;
-      shortUrl?: string;
-      shortUrlAlias?: string;
-      logoDataUrl?: string;
-      logoUrl?: string;
-      storeAddress?: string;
-      googleMapsUrl?: string;
-      instagramUrl?: string;
-      storeInfoText?: string;
-      defaultShippingCost?: number;
-      freeShippingEnabled?: boolean;
-      freeShippingThreshold?: number;
-      globalCatalogEnabled?: boolean;
-      compartirEnGlobal?: boolean;
-    }) => {
+    async (
+      input: SaveCatalogSettingsInput & {
+        globalCatalogEnabled?: boolean;
+        compartirEnGlobal?: boolean;
+      }
+    ) => {
       if (!tenantUid) throw new Error("Iniciá sesión para guardar la configuración.");
       setSyncStatus("saving");
       try {
         const { globalCatalogEnabled, compartirEnGlobal, ...storefrontInput } = input;
         const summary = await savePublicStorefrontSettings(tenantUid, storefrontInput);
-        setPublishedCatalog(summary);
+        upsertCatalogInState(summary);
+        if (summary.published) {
+          void publishPromotionsToPublicCatalog(
+            tenantUid,
+            promotionsRef.current,
+            summary.catalogId
+          ).catch(() => undefined);
+        }
         if (
           typeof globalCatalogEnabled === "boolean" &&
           !globalConfig.disableGlobalCatalogGlobal
@@ -5037,14 +5144,14 @@ function AuthenticatedCavaScanApp() {
           );
         }
         setSyncStatus("saved");
-        setSyncMessage("Configuración del comercio guardada en la nube.");
+        setSyncMessage("Configuración del catálogo guardada en la nube.");
         return summary;
       } catch (err) {
         setSyncStatus("error");
         setSyncMessage(
           formatFirestoreUserError(
             err,
-            "No se pudo guardar la configuración del panel de administrador."
+            "No se pudo guardar la configuración del catálogo."
           )
         );
         throw err;
@@ -5055,6 +5162,7 @@ function AuthenticatedCavaScanApp() {
       tenantEntitlement?.compartirEnGlobal,
       tenantEntitlement?.disableGlobalCatalog,
       tenantUid,
+      upsertCatalogInState,
     ]
   );
 
@@ -5073,12 +5181,12 @@ function AuthenticatedCavaScanApp() {
   }, []);
 
   const handleSaveShippingZones = useCallback(
-    async (zones: ShippingZone[]) => {
+    async (zones: ShippingZone[], catalogId?: string) => {
       if (!tenantUid) throw new Error("Iniciá sesión para guardar zonas de envío.");
       setSyncStatus("saving");
       try {
-        const updated = await savePublicCatalogShippingZones(tenantUid, zones);
-        setPublishedCatalog(updated);
+        const updated = await savePublicCatalogShippingZones(tenantUid, zones, catalogId);
+        upsertCatalogInState(updated);
         setSyncStatus("saved");
         setSyncMessage(`Zonas de envío actualizadas (${updated.shippingZones?.length ?? 0}).`);
       } catch (err) {
@@ -5091,7 +5199,87 @@ function AuthenticatedCavaScanApp() {
         throw new Error(msg);
       }
     },
+    [tenantUid, upsertCatalogInState]
+  );
+
+  const handleToggleCatalogPublished = useCallback(
+    async (catalogId: string, published: boolean) => {
+      if (!tenantUid) throw new Error("Iniciá sesión para actualizar el catálogo.");
+      setSyncStatus("saving");
+      try {
+        const updated = await setPublicCatalogPublishedState(tenantUid, catalogId, published);
+        upsertCatalogInState(updated);
+        setSyncStatus("saved");
+        setSyncMessage(
+          published
+            ? `Catálogo «${updated.catalogLabel || updated.storeName}» puesto en línea.`
+            : `Catálogo «${updated.catalogLabel || updated.storeName}» pausado.`
+        );
+      } catch (err) {
+        setSyncStatus("error");
+        const msg = formatFirestoreUserError(
+          err,
+          "No se pudo cambiar el estado de publicación del catálogo."
+        );
+        setSyncMessage(msg);
+        throw err instanceof Error ? err : new Error(msg);
+      }
+    },
+    [tenantUid, upsertCatalogInState]
+  );
+
+  const handleCreateSecondaryCatalog = useCallback(async () => {
+    if (!tenantUid) throw new Error("Iniciá sesión para crear un segundo catálogo.");
+    setSyncStatus("saving");
+    try {
+      const created = await createSecondaryPublicCatalog(tenantUid);
+      upsertCatalogInState(created);
+      setSyncStatus("saved");
+      setSyncMessage("Segundo catálogo creado. Elegí su listado y publicalo.");
+      return created;
+    } catch (err) {
+      setSyncStatus("error");
+      const msg = formatFirestoreUserError(err, "No se pudo crear el segundo catálogo.");
+      setSyncMessage(msg);
+      throw err instanceof Error ? err : new Error(msg);
+    }
+  }, [tenantUid, upsertCatalogInState]);
+
+  const handleDeleteSecondaryCatalog = useCallback(
+    async (catalogId: string) => {
+      if (!tenantUid) throw new Error("Iniciá sesión para eliminar el catálogo.");
+      setSyncStatus("saving");
+      try {
+        await deleteSecondaryPublicCatalog(tenantUid, catalogId);
+        setPublishedCatalogs((prev) => prev.filter((c) => c.catalogId !== catalogId));
+        setSyncStatus("saved");
+        setSyncMessage("Segundo catálogo eliminado.");
+      } catch (err) {
+        setSyncStatus("error");
+        const msg = formatFirestoreUserError(err, "No se pudo eliminar el segundo catálogo.");
+        setSyncMessage(msg);
+        throw err instanceof Error ? err : new Error(msg);
+      }
+    },
     [tenantUid]
+  );
+
+  const getCurrentOrderActor = useCallback(
+    (note?: string): WebOrderHistoryActor => {
+      const actorName =
+        tenantSession?.employeeRecord?.displayName ||
+        userRef.current?.displayName ||
+        userRef.current?.email ||
+        (isEmployee ? "Empleado" : "Propietario");
+      const trimmedNote = note?.trim();
+      return {
+        ...(userUid ? { actorUid: userUid } : {}),
+        actorName,
+        actorRole: isSuperAdmin ? "superadmin" : isEmployee ? "employee" : "owner",
+        ...(trimmedNote ? { note: trimmedNote } : {}),
+      };
+    },
+    [isEmployee, isSuperAdmin, tenantSession?.employeeRecord?.displayName, userUid]
   );
 
   const handleConfirmWebOrder = useCallback(async (order: WebOrder) => {
@@ -5100,7 +5288,8 @@ function AuthenticatedCavaScanApp() {
     try {
       const stockUpdates = await confirmWebOrderWithStockInFirestore(
         order,
-        winesRef.current
+        winesRef.current,
+        getCurrentOrderActor()
       );
       if (stockUpdates.length > 0) {
         const nowIso = new Date().toISOString();
@@ -5140,15 +5329,16 @@ function AuthenticatedCavaScanApp() {
       setSyncMessage(msg);
       throw new Error(msg);
     }
-  }, [isEmployee, isSuperAdmin, tenantUid, userUid]);
+  }, [getCurrentOrderActor, isEmployee, isSuperAdmin, tenantUid, userUid]);
 
-  const handleCancelWebOrder = useCallback(async (order: WebOrder) => {
+  const handleCancelWebOrder = useCallback(async (order: WebOrder, note?: string) => {
     setSyncStatus("saving");
     setSyncMessage(null);
     try {
       const stockRestorations = await cancelWebOrderWithStockInFirestore(
         order,
-        winesRef.current
+        winesRef.current,
+        getCurrentOrderActor(note)
       );
       if (stockRestorations.length > 0) {
         const nowIso = new Date().toISOString();
@@ -5169,6 +5359,7 @@ function AuthenticatedCavaScanApp() {
         setWines(nextWines);
       }
       if (tenantUid && userUid) {
+        const cleanNote = note?.trim();
         void logTenantAuditEvent({
           ownerId: tenantUid,
           actorUid: userUid,
@@ -5179,7 +5370,7 @@ function AuthenticatedCavaScanApp() {
           targetId: order.id,
           summary: `Canceló pedido web de "${order.customerName}"${
             stockRestorations.length > 0 ? " (stock restaurado)" : ""
-          }`,
+          }${cleanNote ? ` · Motivo: ${cleanNote}` : ""}`,
         });
       }
       setSyncStatus("saved");
@@ -5194,7 +5385,7 @@ function AuthenticatedCavaScanApp() {
       setSyncMessage(msg);
       throw new Error(msg);
     }
-  }, [isEmployee, isSuperAdmin, tenantUid, userUid]);
+  }, [getCurrentOrderActor, isEmployee, isSuperAdmin, tenantUid, userUid]);
 
   const handleSendWebOrderToPos = useCallback((order: WebOrder) => {
     setPendingWebOrderForPos(order);
@@ -5202,19 +5393,24 @@ function AuthenticatedCavaScanApp() {
   }, []);
 
   const handleUpdateOrderStatus = useCallback(
-    async (orderId: string, nextStatus: WebOrderStatus) => {
+    async (orderId: string, nextStatus: WebOrderStatus, note?: string) => {
       await persistMutation(
-        () => updateWebOrderStatusInFirestore(orderId, nextStatus),
+        () => updateWebOrderStatusInFirestore(orderId, nextStatus, getCurrentOrderActor(note)),
         `Estado del pedido actualizado a "${nextStatus}".`
       );
     },
-    [persistMutation]
+    [getCurrentOrderActor, persistMutation]
   );
 
   const handleWebOrderBilled = useCallback(
     async (orderId: string, posSaleId: string, stockAlreadyDeducted: boolean) => {
       try {
-        await completeWebOrderInFirestore(orderId, posSaleId, stockAlreadyDeducted);
+        await completeWebOrderInFirestore(
+          orderId,
+          posSaleId,
+          stockAlreadyDeducted,
+          getCurrentOrderActor()
+        );
         setSyncStatus("saved");
         setSyncMessage("Pedido web facturado y marcado como Completado.");
       } catch (err) {
@@ -5227,7 +5423,7 @@ function AuthenticatedCavaScanApp() {
         );
       }
     },
-    []
+    [getCurrentOrderActor]
   );
 
   const handleSaveQuote = useCallback(
@@ -6519,7 +6715,7 @@ function AuthenticatedCavaScanApp() {
     if (activeTab === "quotes") return "Presupuestos";
     if (activeTab === "promotions") return "Promociones y Combos";
     if (activeTab === "orders") return "Pedidos Web";
-    if (activeTab === "catalog") return "Catálogo Público y Vinotecas";
+    if (activeTab === "catalog") return "Catálogo Público";
     if (activeTab === "employees") return "Empleados y Cajeros";
     if (activeTab === "superadmin") return "Panel Super-Administrador";
     if (activeTab === "guide") return "¿Cómo se usa? · Guía de uso";
@@ -6531,13 +6727,18 @@ function AuthenticatedCavaScanApp() {
     (q) => q.status === "draft" || q.status === "pending" || q.status === "confirmed"
   ).length;
   const arcaContingencyCount = arcaContingencyList.length;
+  const activeWines = useMemo(
+    () => wines.filter((w) => !isWineDiscontinued(w)),
+    [wines]
+  );
+
   const stockAlertCount = useMemo(
     () =>
-      wines.reduce((acc, w) => {
+      activeWines.reduce((acc, w) => {
         const qty = Math.round(Number(w.cantidad) || 0);
         return qty <= lowStockThreshold ? acc + 1 : acc;
       }, 0),
-    [lowStockThreshold, wines]
+    [activeWines, lowStockThreshold]
   );
 
   const navigateSidebarGroup = (
@@ -6562,11 +6763,24 @@ function AuthenticatedCavaScanApp() {
 
   const showAppShell = Boolean(user && tenantSessionReady && tenantAccess.allowed);
   const isPosFixedViewport = showAppShell && activeTab === "pos" && canUsePos;
+  const isManualArticleFixedViewport =
+    showAppShell &&
+    activeTab === "articles" &&
+    canUseInventory &&
+    !isEmployee &&
+    articlesSubTab === "manual";
+  const isInventoryFixedViewport =
+    showAppShell &&
+    activeTab === "articles" &&
+    canUseInventory &&
+    (isEmployee || articlesSubTab === "inventory");
+  const isFixedDesktopViewport =
+    isPosFixedViewport || isManualArticleFixedViewport || isInventoryFixedViewport;
 
   return (
     <div
       className={`${
-        isPosFixedViewport
+        isFixedDesktopViewport
           ? "lg:h-screen lg:overflow-hidden min-h-screen"
           : "min-h-screen"
       } flex flex-col bg-[#fbf9f6] text-[#171412]`}
@@ -6710,7 +6924,7 @@ function AuthenticatedCavaScanApp() {
                           : "bg-[#F2EEE8] text-[#6E655F]"
                       }`}
                     >
-                      {wines.length}
+                      {activeWines.length}
                     </span>
                   </button>
 
@@ -6802,7 +7016,7 @@ function AuthenticatedCavaScanApp() {
                               : "bg-[#F2EEE8] text-[#6E655F]"
                           }`}
                         >
-                          {wines.length}
+                          {activeWines.length}
                         </span>
                         {expandedSidebarGroup === "articles" ? (
                           <ChevronDown className="w-3.5 h-3.5" />
@@ -6914,7 +7128,7 @@ function AuthenticatedCavaScanApp() {
                             : "bg-[#F2EEE8] text-[#6E655F]"
                         }`}
                       >
-                        {wines.length}
+                        {activeWines.length}
                       </span>
                     )}
                   </button>
@@ -7303,7 +7517,7 @@ function AuthenticatedCavaScanApp() {
                     </span>
                     {!canUseCatalog ? (
                       <Lock className="w-3.5 h-3.5 opacity-60 shrink-0" />
-                    ) : publishedCatalog?.published ? (
+                    ) : hasAnyPublishedCatalog ? (
                       <span
                         className="w-2 h-2 rounded-full bg-[#1E6B43] shrink-0"
                         title="Catálogo publicado"
@@ -7446,7 +7660,7 @@ function AuthenticatedCavaScanApp() {
 
       <div
         className={`flex flex-col ${
-          isPosFixedViewport
+          isFixedDesktopViewport
             ? "lg:h-full lg:min-h-0 lg:overflow-hidden min-h-screen"
             : "min-h-screen"
         } transition-[padding] duration-200 ease-out ${
@@ -7456,11 +7670,11 @@ function AuthenticatedCavaScanApp() {
         {/* PC Desktop Fixed Top Bar (lg+ when authenticated & allowed) */}
         {showAppShell && (
           <header
-            className={`hidden lg:flex fixed top-0 right-0 h-16 bg-[#fbf9f6]/92 backdrop-blur-xl z-30 px-6 items-center justify-between gap-4 border-b border-[#E6DFD5]/80 transition-[left] duration-200 ease-out ${
+            className={`hidden lg:flex fixed top-0 right-0 h-12 bg-[#fbf9f6]/95 backdrop-blur-xl z-30 px-5 items-center justify-between gap-3 border-b border-[#E6DFD5]/80 transition-[left] duration-200 ease-out ${
               sidebarCollapsed ? "left-0" : "left-64"
             }`}
           >
-            <div className="flex items-center gap-3 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0">
               {sidebarCollapsed && (
                 <>
                   <button
@@ -7468,12 +7682,12 @@ function AuthenticatedCavaScanApp() {
                     onClick={toggleSidebarCollapsed}
                     title="Mostrar panel lateral"
                     aria-label="Mostrar panel lateral"
-                    className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 shrink-0 transition-colors"
+                    className="h-8 px-2.5 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 shrink-0 transition-colors"
                   >
-                    <PanelLeftOpen className="w-4 h-4 text-[#7A1C2E]" />
+                    <PanelLeftOpen className="w-3.5 h-3.5 text-[#7A1C2E]" />
                     <span>Menú</span>
                   </button>
-                  <span className="font-editorial text-xl font-bold text-[#171412] shrink-0">
+                  <span className="font-editorial text-lg font-bold text-[#171412] shrink-0">
                     CavaScan
                   </span>
                   <span className="text-[#E6DFD5]">|</span>
@@ -7483,66 +7697,26 @@ function AuthenticatedCavaScanApp() {
                 {posConfig.storeTitle || "CavaScan"} ·{" "}
                 <strong className="text-[#171412] font-semibold">{activeTabLabel}</strong>
               </span>
-              <span className="text-[#E6DFD5]">|</span>
-              {syncStatus === "saving" ? (
-                <span className="inline-flex items-center gap-1.5 text-xs text-[#7A1C2E] font-medium whitespace-nowrap">
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  <span>Guardando en Firestore...</span>
-                </span>
-              ) : syncStatus === "error" ? (
-                isSuperAdmin ? (
-                  <span
-                    className="relative group inline-flex items-center gap-1.5 text-xs text-[#B91C1C] cursor-help shrink-0"
-                    title={syncMessage || "Error de guardado"}
-                    aria-label={syncMessage || "Error de guardado"}
-                  >
-                    <AlertCircle className="w-4 h-4 shrink-0 text-[#B91C1C]" />
-                    {syncQuotaExceeded && (
-                      <a
-                        href={FIRESTORE_UPGRADE_URL}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="underline font-semibold text-[#7A1C2E] shrink-0 text-[11px]"
-                      >
-                        Ampliar
-                      </a>
-                    )}
-                    <span
-                      role="tooltip"
-                      className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-0 top-full mt-2 z-50 w-max max-w-xs px-2.5 py-1.5 rounded-lg bg-[#171412] text-white text-[11px] font-medium shadow-lg whitespace-normal"
-                    >
-                      {syncMessage || "Error de guardado en Firestore"}
-                    </span>
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 text-xs text-[#1E6B43] font-mono whitespace-nowrap">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#1E6B43]" />
-                    <span>Nube sincronizada</span>
-                  </span>
-                )
-              ) : syncStatus === "saved" ? (
-                <span className="inline-flex items-center gap-1.5 text-xs text-[#1E6B43] font-medium truncate">
-                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">{syncMessage || "Guardado en la nube"}</span>
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 text-xs text-[#1E6B43] font-mono whitespace-nowrap">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#1E6B43]" />
-                  <span>Nube sincronizada</span>
-                </span>
-              )}
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <SyncStatusIndicator uid={tenantUid} getLatestWines={getWinesSnapshot} />
-              <PWAInstallButton />
+              <SyncStatusIndicator
+                uid={tenantUid}
+                getLatestWines={getWinesSnapshot}
+                syncStatus={syncStatus}
+                syncMessage={syncMessage}
+                isSuperAdmin={isSuperAdmin}
+                syncQuotaExceeded={syncQuotaExceeded}
+                upgradeUrl={FIRESTORE_UPGRADE_URL}
+              />
+
               {!isEmployee && (
                 <>
                   <button
                     type="button"
                     onClick={() => setShowAdminSettings(true)}
                     title="Configuración del Comercio (marca, logo, ubicación y envíos)"
-                    className="min-h-[38px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-[#171412] text-xs font-medium hover:bg-[#F2EEE8] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                    className="h-8 px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[#171412] text-xs font-medium hover:bg-[#F2EEE8] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
                   >
                     <SlidersHorizontal className="w-3.5 h-3.5 text-[#7A1C2E]" />
                     <span>Comercio</span>
@@ -7551,69 +7725,121 @@ function AuthenticatedCavaScanApp() {
                     type="button"
                     onClick={() => setShowBackups(true)}
                     title="Base de datos y respaldos"
-                    className="min-h-[38px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-[#171412] text-xs font-medium hover:bg-[#F2EEE8] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                    className="h-8 px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[#171412] text-xs font-medium hover:bg-[#F2EEE8] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
                   >
                     <ShieldCheck className="w-3.5 h-3.5 text-[#1E6B43]" />
                     <span>Nube</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      openExportModal(
-                        activeTab === "articles" &&
-                          articlesSubTab === "inventory" &&
-                          activeListId !== "all"
-                          ? activeListId
-                          : null
-                      )
-                    }
-                    className="min-h-[38px] px-3.5 rounded-lg bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Exportar</span>
-                  </button>
                 </>
               )}
 
-              <div className="h-6 w-px bg-[#E6DFD5] mx-1" />
-
-              <div className="flex items-center gap-2.5">
-                <div className="text-right leading-tight">
-                  <p className="text-xs font-semibold text-[#171412] max-w-[160px] truncate flex items-center justify-end gap-1.5">
-                    <span className="truncate">
-                      {user?.displayName || user?.email?.split("@")[0] || "Usuario"}
-                    </span>
-                    {isEmployee && (
-                      <span className="px-1.5 py-0.5 rounded bg-[#7A1C2E]/10 text-[#7A1C2E] text-[9px] font-bold uppercase shrink-0">
-                        Empleado
-                      </span>
-                    )}
-                  </p>
-                  <p className="text-[11px] text-[#6E655F] max-w-[160px] truncate">
-                    {user?.email}
-                  </p>
-                </div>
-                {user?.photoURL ? (
-                  <img
-                    src={user.photoURL}
-                    alt={user.displayName || "Usuario"}
-                    referrerPolicy="no-referrer"
-                    className="w-8 h-8 rounded-full border border-[#E6DFD5] object-cover shrink-0"
-                  />
-                ) : (
-                  <div className="w-8 h-8 rounded-full bg-[#7A1C2E] text-white flex items-center justify-center shrink-0">
-                    <UserIcon className="w-4 h-4" />
-                  </div>
-                )}
+              <div className="relative" ref={desktopHeaderMenuRef}>
                 <button
                   type="button"
-                  onClick={handleSignOut}
-                  title="Cerrar sesión"
-                  className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#6E655F] hover:text-[#171412] hover:bg-[#F2EEE8] inline-flex items-center gap-1 shrink-0"
+                  onClick={() => setHeaderMenuOpen((v) => !v)}
+                  aria-expanded={headerMenuOpen}
+                  aria-haspopup="menu"
+                  title="Cuenta y acciones secundarias"
+                  className="h-8 pl-1.5 pr-2.5 rounded-full border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center gap-1.5 transition-colors"
                 >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span>Salir</span>
+                  {user?.photoURL ? (
+                    <img
+                      src={user.photoURL}
+                      alt={user.displayName || "Usuario"}
+                      referrerPolicy="no-referrer"
+                      className="w-5 h-5 rounded-full border border-[#E6DFD5] object-cover shrink-0"
+                    />
+                  ) : (
+                    <span className="w-5 h-5 rounded-full bg-[#7A1C2E] text-white flex items-center justify-center shrink-0">
+                      <UserIcon className="w-3 h-3" />
+                    </span>
+                  )}
+                  <span className="max-w-[120px] truncate">
+                    {user?.displayName || user?.email?.split("@")[0] || "Cuenta"}
+                  </span>
+                  {isEmployee && (
+                    <span className="px-1 py-0.5 rounded bg-[#7A1C2E]/10 text-[#7A1C2E] text-[9px] font-bold uppercase">
+                      Emp.
+                    </span>
+                  )}
+                  <ChevronDown className="w-3.5 h-3.5 text-[#6E655F]" />
                 </button>
+
+                {headerMenuOpen && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 top-full mt-1.5 w-60 rounded-2xl border border-[#E6DFD5] bg-white shadow-xl p-1.5 z-50 flex flex-col gap-0.5"
+                  >
+                    <div className="px-2.5 py-2 border-b border-[#F2EEE8] mb-0.5">
+                      <p className="text-xs font-semibold text-[#171412] truncate">
+                        {user?.displayName || user?.email?.split("@")[0] || "Usuario"}
+                      </p>
+                      <p className="text-[11px] text-[#6E655F] truncate">{user?.email}</p>
+                    </div>
+
+                    {!isEmployee && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            openExportModal(
+                              activeTab === "articles" &&
+                                articlesSubTab === "inventory" &&
+                                activeListId !== "all"
+                                ? activeListId
+                                : null
+                            );
+                          }}
+                          className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-medium text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-2 transition-colors"
+                        >
+                          <Download className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                          <span>Exportar catálogo / datos</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            setShowPrinterSettings(true);
+                          }}
+                          className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-medium text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-2 transition-colors"
+                        >
+                          <Printer className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                          <span>Configurar impresoras (QZ Tray)</span>
+                        </button>
+                      </>
+                    )}
+
+                    {!pwaInstalled && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void handleHeaderInstallClick()}
+                        className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-medium text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-2 transition-colors"
+                      >
+                        <MonitorDown className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                        <span>Instalar app</span>
+                      </button>
+                    )}
+
+                    <div className="my-0.5 border-t border-[#F2EEE8]" />
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        void handleSignOut();
+                      }}
+                      className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-medium text-[#B91C1C] hover:bg-[#FEF2F2] inline-flex items-center gap-2 transition-colors"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Cerrar sesión (Salir)</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           </header>
@@ -7621,19 +7847,19 @@ function AuthenticatedCavaScanApp() {
 
         {/* Mobile / Tablet Top Bar (only when app shell is visible) */}
         {showAppShell && (
-          <header className="lg:hidden sticky top-0 z-30 h-13 sm:h-16 bg-[#FAF8F5]/92 backdrop-blur-md border-b border-[#E6DFD5]">
-            <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-4">
+          <header className="lg:hidden sticky top-0 z-30 h-12 bg-[#FAF8F5]/95 backdrop-blur-md border-b border-[#E6DFD5]">
+            <div className="max-w-7xl mx-auto h-full px-3 sm:px-5 flex items-center justify-between gap-2.5">
               <button
                 type="button"
                 onClick={() =>
                   isEmployee ? setActiveTab("pos") : setActiveTab("dashboard")
                 }
-                className="font-editorial text-2xl font-bold tracking-tight text-[#171412] whitespace-nowrap shrink-0"
+                className="font-editorial text-xl sm:text-2xl font-bold tracking-tight text-[#171412] whitespace-nowrap shrink-0"
               >
                 CavaScan
               </button>
 
-              <nav className="hidden md:flex items-center gap-4 text-xs font-medium text-[#6E655F] overflow-x-auto">
+              <nav className="hidden md:flex flex-1 min-w-0 items-center gap-3.5 text-xs font-medium text-[#6E655F] overflow-x-auto no-scrollbar px-1">
                 {isEmployee ? (
                   <>
                     <button
@@ -7688,7 +7914,7 @@ function AuthenticatedCavaScanApp() {
                           : "border-transparent hover:text-[#171412]"
                       }`}
                     >
-                      Inventario ({wines.length})
+                      Inventario ({activeWines.length})
                     </button>
                     {canUseArca && canViewArca && (
                       <button
@@ -7731,7 +7957,7 @@ function AuthenticatedCavaScanApp() {
                           : "border-transparent hover:text-[#171412]"
                       }`}
                     >
-                      Artículos ({wines.length})
+                      Artículos ({activeWines.length})
                     </button>
                     <button
                       type="button"
@@ -7885,49 +8111,146 @@ function AuthenticatedCavaScanApp() {
                 )}
               </nav>
 
-              <div className="flex items-center gap-2 shrink-0">
-                <SyncStatusIndicator uid={tenantUid} getLatestWines={getWinesSnapshot} />
-                <PWAInstallButton />
+              <div className="flex items-center gap-1.5 shrink-0">
+                <SyncStatusIndicator
+                  uid={tenantUid}
+                  getLatestWines={getWinesSnapshot}
+                  syncStatus={syncStatus}
+                  syncMessage={syncMessage}
+                  isSuperAdmin={isSuperAdmin}
+                  syncQuotaExceeded={syncQuotaExceeded}
+                  upgradeUrl={FIRESTORE_UPGRADE_URL}
+                />
+
                 {!isEmployee && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setShowAdminSettings(true)}
-                      aria-label="Configuración del Comercio"
-                      title="Configuración del Comercio (marca, logo, ubicación y envíos)"
-                      className="min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-[#171412] text-xs font-medium hover:bg-[#F2EEE8] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                    >
-                      <SlidersHorizontal className="w-4 h-4 text-[#7A1C2E]" />
-                      <span className="hidden sm:inline">Comercio</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowBackups(true)}
-                      aria-label="Respaldos en la nube"
-                      title="Base de datos y respaldos"
-                      className="min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-[#171412] text-xs font-medium hover:bg-[#F2EEE8] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                    >
-                      <ShieldCheck className="w-4 h-4 text-[#1E6B43]" />
-                      <span className="hidden sm:inline">Nube</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openExportModal(
-                          activeTab === "articles" &&
-                            articlesSubTab === "inventory" &&
-                            activeListId !== "all"
-                            ? activeListId
-                            : null
-                        )
-                      }
-                      className="min-h-[40px] px-4 rounded-lg bg-[#7A1C2E] text-white text-xs sm:text-sm font-medium hover:bg-[#9E2A3F] transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
-                    >
-                      <Download className="w-4 h-4" />
-                      <span>Exportar</span>
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminSettings(true)}
+                    aria-label="Configuración del Comercio"
+                    title="Configuración del Comercio"
+                    className="hidden sm:inline-flex h-8 px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[#171412] text-xs font-medium hover:bg-[#F2EEE8] transition-colors items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                    <span>Comercio</span>
+                  </button>
                 )}
+
+                <div className="relative" ref={mobileHeaderMenuRef}>
+                  <button
+                    type="button"
+                    onClick={() => setHeaderMenuOpen((v) => !v)}
+                    aria-expanded={headerMenuOpen}
+                    aria-haspopup="menu"
+                    aria-label="Más acciones y cuenta"
+                    className="h-8 px-2.5 rounded-full border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center gap-1 shrink-0 transition-colors"
+                  >
+                    <MoreVertical className="w-3.5 h-3.5 text-[#6E655F]" />
+                    <span className="hidden sm:inline">Más</span>
+                  </button>
+
+                  {headerMenuOpen && (
+                    <div
+                      role="menu"
+                      className="absolute right-0 top-full mt-1.5 w-56 rounded-2xl border border-[#E6DFD5] bg-white shadow-xl p-1.5 z-50 flex flex-col gap-0.5"
+                    >
+                      <div className="px-2.5 py-2 border-b border-[#F2EEE8] mb-0.5">
+                        <p className="text-xs font-semibold text-[#171412] truncate">
+                          {user?.displayName || user?.email?.split("@")[0] || "Sesión activa"}
+                        </p>
+                        <p className="text-[11px] text-[#6E655F] truncate">
+                          {user?.email}
+                          {isEmployee ? " · Empleado" : ""}
+                        </p>
+                      </div>
+
+                      {!isEmployee && (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setHeaderMenuOpen(false);
+                              openExportModal(
+                                activeTab === "articles" &&
+                                  articlesSubTab === "inventory" &&
+                                  activeListId !== "all"
+                                  ? activeListId
+                                  : null
+                              );
+                            }}
+                            className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-medium text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-2 transition-colors"
+                          >
+                            <Download className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                            <span>Exportar</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setHeaderMenuOpen(false);
+                              setShowAdminSettings(true);
+                            }}
+                            className="sm:hidden w-full px-2.5 py-2 rounded-xl text-left text-xs font-medium text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-2 transition-colors"
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                            <span>Comercio</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setHeaderMenuOpen(false);
+                              setShowBackups(true);
+                            }}
+                            className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-medium text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-2 transition-colors"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5 text-[#1E6B43]" />
+                            <span>Nube y respaldos</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setHeaderMenuOpen(false);
+                              setShowPrinterSettings(true);
+                            }}
+                            className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-medium text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-2 transition-colors"
+                          >
+                            <Printer className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                            <span>Configurar impresoras</span>
+                          </button>
+                        </>
+                      )}
+
+                      {!pwaInstalled && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => void handleHeaderInstallClick()}
+                          className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-medium text-[#171412] hover:bg-[#FAF8F5] inline-flex items-center gap-2 transition-colors"
+                        >
+                          <MonitorDown className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                          <span>Instalar app</span>
+                        </button>
+                      )}
+
+                      <div className="my-0.5 border-t border-[#F2EEE8]" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          void handleSignOut();
+                        }}
+                        className="w-full px-2.5 py-2 rounded-xl text-left text-xs font-medium text-[#B91C1C] hover:bg-[#FEF2F2] inline-flex items-center gap-2 transition-colors"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        <span>Salir</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           </header>
@@ -7935,18 +8258,18 @@ function AuthenticatedCavaScanApp() {
 
       {/* Main Content Viewport */}
       <main
-        className={`flex-1 w-full mx-auto px-4 sm:px-6 ${
+        className={`flex-1 w-full mx-auto px-3 sm:px-5 ${
           showAppShell
-            ? isPosFixedViewport
-              ? `py-3 pb-20 md:pb-6 lg:pt-[70px] lg:pb-2.5 lg:min-h-0 lg:overflow-hidden lg:flex lg:flex-col ${
+            ? isFixedDesktopViewport
+              ? `py-3 pb-20 md:pb-6 lg:pt-[58px] lg:pb-2.5 lg:min-h-0 lg:overflow-hidden lg:flex lg:flex-col ${
                   sidebarCollapsed
                     ? "lg:px-6 max-w-[1920px]"
                     : "lg:px-5 max-w-[1720px]"
                 }`
-              : `py-5 pb-24 md:pb-10 ${
+              : `py-3 pb-20 md:pb-8 ${
                   sidebarCollapsed
-                    ? "lg:pt-20 lg:px-8 max-w-[1920px]"
-                    : "lg:pt-20 lg:px-7 max-w-[1720px]"
+                    ? "lg:pt-16 lg:px-7 max-w-[1920px]"
+                    : "lg:pt-16 lg:px-6 max-w-[1720px]"
                 }`
             : "py-5 pb-24 md:pb-10 max-w-7xl"
         }`}
@@ -8318,61 +8641,6 @@ function AuthenticatedCavaScanApp() {
               </div>
             )}
 
-            {/* Authenticated Cloud Sync Strip & Save Confirmation (Mobile / Tablet) */}
-            <div className="mb-4 flex lg:hidden flex-wrap items-center justify-between gap-2 text-xs text-[#6E655F]">
-              <div className="flex items-center gap-2 min-w-0">
-                {syncStatus === "saving" ? (
-                  <span className="inline-flex items-center gap-1.5 text-[#7A1C2E] font-medium">
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>Guardando en Firestore...</span>
-                  </span>
-                ) : syncStatus === "error" ? (
-                  isSuperAdmin ? (
-                    <span
-                      className="inline-flex items-center gap-1.5 text-[#B91C1C] font-medium"
-                      title={syncMessage || "Error de guardado en la nube"}
-                    >
-                      <AlertCircle className="w-4 h-4 shrink-0" />
-                      {syncQuotaExceeded && (
-                        <a
-                          href={FIRESTORE_UPGRADE_URL}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="underline font-semibold text-[#7A1C2E] hover:text-[#9E2A3F]"
-                        >
-                          Ampliar plan en Firebase
-                        </a>
-                      )}
-                    </span>
-                  ) : (
-                    <span className="truncate">
-                      Sesión activa: <strong className="text-[#171412] font-medium">{user?.email}</strong>
-                      {isEmployee && " (Empleado)"}
-                    </span>
-                  )
-                ) : syncStatus === "saved" ? (
-                  <span className="inline-flex items-center gap-1.5 text-[#1E6B43] font-medium">
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    <span>{syncMessage || "Guardado en la nube"}</span>
-                  </span>
-                ) : (
-                  <span className="truncate">
-                    Sesión activa: <strong className="text-[#171412] font-medium">{user?.email}</strong>
-                    {isEmployee && " (Empleado)"}
-                  </span>
-                )}
-              </div>
-
-              <button
-                type="button"
-                onClick={handleSignOut}
-                className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#6E655F] hover:text-[#171412] inline-flex items-center gap-1.5 shrink-0"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Salir</span>
-              </button>
-            </div>
-
             {/* 0. PANEL PRINCIPAL / INICIO */}
             {!isEmployee && activeTab === "dashboard" && (
               <DashboardView
@@ -8396,7 +8664,7 @@ function AuthenticatedCavaScanApp() {
                 canUseCatalog={canUseCatalog}
                 canUseAdvancedReports={canUseAdvancedReports}
                 canViewCost={canViewCost}
-                wines={wines}
+                wines={activeWines}
                 posSales={posSales}
                 arcaInvoices={arcaInvoices}
                 ledgerMode={effectiveLedgerMode}
@@ -8441,7 +8709,7 @@ function AuthenticatedCavaScanApp() {
             {activeTab === "stocks" && (
               canUseInventory ? (
                 <StocksView
-                  wines={wines}
+                  wines={activeWines}
                   lowStockThreshold={lowStockThreshold}
                   onChangeLowStockThreshold={handleChangeLowStockThreshold}
                   onApplyStockUpdates={handleApplyStockUpdates}
@@ -8457,12 +8725,18 @@ function AuthenticatedCavaScanApp() {
             {/* 1. ARTICULOS */}
             {activeTab === "articles" && (
               canUseInventory ? (
-              <div className="flex flex-col gap-4">
+              <div
+                className={
+                  isManualArticleFixedViewport || isInventoryFixedViewport
+                    ? "lg:flex-1 lg:min-h-0 flex flex-col gap-2.5"
+                    : "flex flex-col gap-4"
+                }
+              >
                 {isEmployee ? (
-                  <div className="bg-white border border-[#E6DFD5] rounded-2xl px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
+                  <div className="shrink-0 bg-white border border-[#E6DFD5] rounded-2xl px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
                     <span className="font-semibold text-[#171412] inline-flex items-center gap-2">
                       <ListChecks className="w-4 h-4 text-[#7A1C2E]" />
-                      <span>Inventario de productos ({wines.length})</span>
+                      <span>Inventario de productos ({activeWines.length})</span>
                     </span>
                     <span className="px-2.5 py-1 rounded-lg bg-[#FAF8F5] border border-[#E6DFD5] text-[#6E655F] font-medium">
                       Solo lectura (Empleado)
@@ -8475,7 +8749,7 @@ function AuthenticatedCavaScanApp() {
                     listImport.phase === "review" ||
                     listImport.phase === "importing")
                 ) ? (
-                  <div className="bg-white border border-[#E6DFD5] rounded-2xl p-2 flex flex-wrap items-center gap-1.5">
+                  <div className="shrink-0 bg-white border border-[#E6DFD5] rounded-2xl p-2 flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => handleOpenArticlesSection("manual")}
@@ -8524,7 +8798,7 @@ function AuthenticatedCavaScanApp() {
                       }`}
                     >
                       <ListChecks className="w-3.5 h-3.5" />
-                      <span>Inventario ({wines.length})</span>
+                      <span>Inventario ({activeWines.length})</span>
                     </button>
                     {!isGlobalCatalogDisabled && (
                       <button
@@ -8540,16 +8814,47 @@ function AuthenticatedCavaScanApp() {
                         <span>Base Global</span>
                       </button>
                     )}
+
+                    {articlesSubTab === "manual" && (
+                      <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                        {!isGlobalCatalogDisabled && (
+                          <button
+                            type="button"
+                            disabled={manualGlobalAutocompleteBusy}
+                            onClick={() =>
+                              setManualGlobalAutocompleteTick((prev) => prev + 1)
+                            }
+                            className="min-h-[34px] px-3 rounded-xl border border-[#7A1C2E]/30 bg-[#7A1C2E]/[0.06] text-xs font-semibold text-[#7A1C2E] hover:bg-[#7A1C2E]/10 inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                          >
+                            {manualGlobalAutocompleteBusy ? (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Globe className="w-3.5 h-3.5" />
+                            )}
+                            <span>Autocompletar desde Base Global</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleOpenInventoryTab}
+                          className="min-h-[34px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] hover:bg-[#F2EEE8] whitespace-nowrap"
+                        >
+                          Ver inventario ({activeWines.length})
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ) : null}
 
                 {!isEmployee && articlesSubTab === "manual" && (
                   <ManualArticleView
-                    wines={wines}
+                    wines={activeWines}
                     suppliers={suppliers}
                     userUid={userUid}
                     isSuperAdmin={isSuperAdmin}
                     disableGlobalCatalog={isGlobalCatalogDisabled}
+                    globalAutocompleteRequestTick={manualGlobalAutocompleteTick}
+                    onAutocompletingGlobalChange={setManualGlobalAutocompleteBusy}
                     onCreateWine={handleCreateManualWine}
                     onOpenWineDetail={(wine) => setSelectedWineState({ wine })}
                     onGoToInventory={handleOpenInventoryTab}
@@ -8558,7 +8863,7 @@ function AuthenticatedCavaScanApp() {
 
                 {!isEmployee && articlesSubTab === "scanner" && (
                   <CameraScanner
-                    wines={wines}
+                    wines={activeWines}
                     captureMode={captureMode}
                     onCaptureModeChange={(mode) => {
                       setRateLimitBanner(null);
@@ -8696,7 +9001,7 @@ function AuthenticatedCavaScanApp() {
 
                 {!isEmployee && articlesSubTab === "global_catalog" && !isGlobalCatalogDisabled && (
                   <GlobalCatalogView
-                    wines={wines}
+                    wines={activeWines}
                     userUid={userUid}
                     onImportWines={handleImportFromGlobalCatalog}
                     onGoToPendingPricing={(ids) => {
@@ -8729,6 +9034,7 @@ function AuthenticatedCavaScanApp() {
                     publishedCatalog={publishedCatalog}
                     onOpenPublishCatalog={(initialListId) => {
                       setPublishCatalogInitialListId(initialListId || activeListId);
+                      setPublishCatalogTargetId(undefined);
                       setShowPublishCatalog(true);
                     }}
                     onOpenAdminSettings={() => setShowAdminSettings(true)}
@@ -8757,7 +9063,6 @@ function AuthenticatedCavaScanApp() {
                     onUpdateWine={handleUpdateWine}
                     onBatchUpdatePrices={handleBatchUpdateWinePrices}
                     onDeleteWine={handleDeleteWine}
-                    onClearAll={handleClearAll}
                     onSelectWine={(wine, options) => {
                       if (isEmployee) return;
                       setSelectedWineState({
@@ -8779,6 +9084,12 @@ function AuthenticatedCavaScanApp() {
                       fileName: listImport.fileName,
                     }}
                     readOnlyEmployee={isEmployee}
+                    operatorName={
+                      tenantSession?.employeeRecord?.displayName ||
+                      user?.displayName ||
+                      user?.email ||
+                      "Operador"
+                    }
                     pendingPricingFocusIds={pendingPricingFocusIds}
                     onClearPendingPricingFocus={() => setPendingPricingFocusIds([])}
                     openPendingWizardToken={pendingWizardOpenToken}
@@ -8805,7 +9116,7 @@ function AuthenticatedCavaScanApp() {
                   activeSubTab={suppliersSubTab}
                   onChangeSubTab={setSuppliersSubTab}
                   suppliers={suppliers}
-                  wines={wines}
+                  wines={activeWines}
                   purchases={purchases}
                   supplierPayments={supplierPayments}
                   preselectedPaymentTarget={preselectedPaymentTarget}
@@ -8868,7 +9179,7 @@ function AuthenticatedCavaScanApp() {
                   activeSubTab={purchasesSubTab}
                   onChangeSubTab={setPurchasesSubTab}
                   suppliers={suppliers}
-                  wines={wines}
+                  wines={activeWines}
                   purchases={purchases}
                   editingPurchase={editingPurchase}
                   preselectedSupplierId={preselectedPurchaseSupplierId}
@@ -8908,7 +9219,7 @@ function AuthenticatedCavaScanApp() {
             {!isEmployee && activeTab === "sales" && (
               canUsePos ? (
                 <SalesView
-                  wines={wines}
+                  wines={activeWines}
                   sales={posSales}
                   arcaInvoices={arcaInvoices}
                   arcaConfig={arcaConfig}
@@ -8958,7 +9269,7 @@ function AuthenticatedCavaScanApp() {
             {activeTab === "pos" && (
               canUsePos ? (
                 <PosView
-                  wines={wines}
+                  wines={activeWines}
                   sales={posSales}
                   arcaInvoices={arcaInvoices}
                   arcaConfig={arcaConfig}
@@ -8977,6 +9288,7 @@ function AuthenticatedCavaScanApp() {
                   onQueueArcaContingency={handleQueueArcaContingency}
                   onGoToArcaConfig={() => setActiveTab("arca")}
                   onTriggerSystemPrint={handleTriggerSystemPrint}
+                  onOpenPrinterSettings={() => setShowPrinterSettings(true)}
                   onOpenWineDetail={
                     isEmployee ? undefined : (wine) => setSelectedWineState({ wine })
                   }
@@ -9034,7 +9346,7 @@ function AuthenticatedCavaScanApp() {
               canUseQuotes ? (
                 <QuotesView
                   quotes={quotes}
-                  wines={wines}
+                  wines={activeWines}
                   customers={customers}
                   promotions={promotions}
                   ticketTemplate={posConfig}
@@ -9061,7 +9373,7 @@ function AuthenticatedCavaScanApp() {
             {!isEmployee && activeTab === "promotions" && (
               canUsePos || canUseInventory || canUseCatalog ? (
                 <PromotionsView
-                  wines={wines}
+                  wines={activeWines}
                   promotions={promotions}
                   canUseCatalog={canUseCatalog}
                   initialDraftRequest={promoDraftIntent}
@@ -9087,7 +9399,7 @@ function AuthenticatedCavaScanApp() {
                     user?.displayName ||
                     "Usuario"
                   }
-                  wines={wines}
+                  wines={activeWines}
                   arcaInvoices={arcaInvoices}
                   arcaContingencyList={arcaContingencyList}
                   ticketTemplate={posConfig}
@@ -9116,7 +9428,7 @@ function AuthenticatedCavaScanApp() {
               canUseWebOrders ? (
                 <WebOrdersView
                   orders={webOrders}
-                  wines={wines}
+                  wines={activeWines}
                   soundMuted={soundMuted}
                   onToggleSoundMute={handleToggleSoundMuted}
                   onConfirmOrder={handleConfirmWebOrder}
@@ -9141,18 +9453,20 @@ function AuthenticatedCavaScanApp() {
             {!isEmployee && activeTab === "catalog" && (
               canUseCatalog ? (
                 <CatalogHubView
-                  wines={wines}
+                  wines={activeWines}
                   customLists={customLists}
-                  publishedCatalog={publishedCatalog}
-                  onOpenPublishCatalog={(initialListId) => {
+                  publishedCatalogs={publishedCatalogs}
+                  onOpenPublishCatalog={(initialListId, targetCatalogId) => {
                     setPublishCatalogInitialListId(initialListId || activeListId);
+                    setPublishCatalogTargetId(targetCatalogId);
                     setShowPublishCatalog(true);
                   }}
                   onOpenAdminSettings={() => setShowAdminSettings(true)}
+                  onSaveCatalogSettings={handleSaveAdminSettings}
                   onSaveShippingZones={handleSaveShippingZones}
-                  onAddWineFromStoreSearch={(wine) => {
-                    handleWineScanned(wine, true);
-                  }}
+                  onToggleCatalogPublished={handleToggleCatalogPublished}
+                  onCreateSecondaryCatalog={handleCreateSecondaryCatalog}
+                  onDeleteSecondaryCatalog={handleDeleteSecondaryCatalog}
                 />
               ) : (
                 <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 text-center flex flex-col items-center gap-3">
@@ -9195,7 +9509,7 @@ function AuthenticatedCavaScanApp() {
             {!isEmployee && activeTab === "export" && (
               canUseAdvancedReports ? (
                 <ExportView
-                  wines={wines}
+                  wines={activeWines}
                   customLists={customLists}
                   initialListId={exportInitialListId}
                   onBackToInventory={handleOpenInventoryTab}
@@ -9787,13 +10101,19 @@ function AuthenticatedCavaScanApp() {
       {/* Publish Public Catalog Modal (Owner only) */}
       {showAppShell && !isEmployee && showPublishCatalog && canUseCatalog && user && (
         <PublishCatalogModal
-          wines={wines}
+          wines={activeWines}
           customLists={customLists}
           initialListId={publishCatalogInitialListId}
+          initialCatalogId={publishCatalogTargetId}
+          secondaryCatalogId={tenantUid ? getSecondaryCatalogIdForOwner(tenantUid) : undefined}
+          publishedCatalogs={publishedCatalogs}
           publishedCatalog={publishedCatalog}
           onPublish={handlePublishPublicCatalog}
           onOpenAdminSettings={() => setShowAdminSettings(true)}
-          onClose={() => setShowPublishCatalog(false)}
+          onClose={() => {
+            setPublishCatalogTargetId(undefined);
+            setShowPublishCatalog(false);
+          }}
         />
       )}
 
@@ -9801,6 +10121,7 @@ function AuthenticatedCavaScanApp() {
       {showAppShell && !isEmployee && showAdminSettings && user && (
         <AdminSettingsModal
           publishedCatalog={publishedCatalog}
+          publishedCatalogs={publishedCatalogs}
           arcaConfig={arcaConfig}
           globalCatalogEnabled={!tenantEntitlement?.disableGlobalCatalog}
           globalCatalogLockedBySuperAdmin={Boolean(globalConfig.disableGlobalCatalogGlobal)}
@@ -9808,9 +10129,14 @@ function AuthenticatedCavaScanApp() {
           localProductCount={wines.length}
           pendingSyncCount={syncQueueState?.pendingCount ?? 0}
           onSaveSettings={handleSaveAdminSettings}
-          onOpenPublishCatalog={() => {
+          onOpenPublishCatalog={(targetCatId) => {
             setPublishCatalogInitialListId(activeListId);
+            setPublishCatalogTargetId(targetCatId);
             setShowPublishCatalog(true);
+          }}
+          onOpenCatalogDesigner={() => {
+            setShowAdminSettings(false);
+            setActiveTab("catalog");
           }}
           onOpenArcaSettings={() => {
             setShowAdminSettings(false);
@@ -9821,6 +10147,16 @@ function AuthenticatedCavaScanApp() {
             setShowTenantMigration(true);
           }}
           onClose={() => setShowAdminSettings(false)}
+        />
+      )}
+
+      {showAppShell && showPrinterSettings && (
+        <PrinterSettingsModal
+          open={showPrinterSettings}
+          onClose={() => setShowPrinterSettings(false)}
+          ticketTemplate={posConfig}
+          onSaveTicketTemplate={handleSavePosConfig}
+          arcaConfig={arcaConfig}
         />
       )}
 
@@ -9984,6 +10320,7 @@ function AuthenticatedCavaScanApp() {
 
       <OfflineIndicator />
       {showAppShell && <PWAUpdateBanner />}
+      <PWAInstallGuideModal open={showPwaGuide} onClose={() => setShowPwaGuide(false)} />
 
       {/* Real-time Floating Alert for Incoming Web Orders */}
       {showAppShell && canUseWebOrders && newOrderToast && (

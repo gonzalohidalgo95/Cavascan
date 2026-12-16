@@ -222,6 +222,41 @@
             ]
           }
         },
+        "estado": {
+          "type": "string",
+          "enum": ["activo", "eliminado"],
+          "description": "Estado del producto en inventario (activo o movido a Eliminados / No se traen más)"
+        },
+        "discontinuado": {
+          "type": "boolean",
+          "description": "Marca lógica de producto discontinuado (soft delete)"
+        },
+        "fechaEliminacion": {
+          "type": ["string", "null"],
+          "maxLength": 64,
+          "description": "Fecha ISO en que el producto fue movido a Eliminados / No se traen más"
+        },
+        "historialCambios": {
+          "type": "array",
+          "description": "Auditoría cronológica de modificaciones de stock, costos, precios, sin stock y bajas/restauraciones",
+          "maxItems": 80,
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "maxLength": 128 },
+              "fechaHora": { "type": "string", "maxLength": 64 },
+              "tipo": {
+                "type": "string",
+                "enum": ["stock", "costo", "precio_venta", "sin_stock", "eliminado", "restaurado"]
+              },
+              "valorAnterior": { "type": ["string", "number", "null"], "maxLength": 120 },
+              "valorNuevo": { "type": ["string", "number", "null"], "maxLength": 120 },
+              "origen": { "type": "string", "maxLength": 80 },
+              "usuario": { "type": "string", "maxLength": 120 }
+            },
+            "required": ["id", "fechaHora", "tipo", "valorAnterior", "valorNuevo", "origen", "usuario"]
+          }
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -507,6 +542,49 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 120
+        },
+        "catalogLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "priceTier": {
+          "type": "string",
+          "enum": ["retail", "wholesale"]
+        },
+        "heroBadge": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "heroSubtitle": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "bannerDataUrl": {
+          "type": "string",
+          "maxLength": 180000
+        },
+        "accentTheme": {
+          "type": "string",
+          "enum": ["burgundy", "emerald", "navy", "charcoal", "gold"]
+        },
+        "cardLayout": {
+          "type": "string",
+          "enum": ["grid", "compact"]
+        },
+        "showOutOfStock": {
+          "type": "boolean"
+        },
+        "showStockQty": {
+          "type": "boolean"
+        },
+        "applyPromotions": {
+          "type": "boolean"
+        },
+        "minOrderAmount": {
+          "type": "number"
+        },
+        "minOrderUnits": {
+          "type": "integer"
         },
         "ntfyTopic": {
           "type": "string",
@@ -1077,6 +1155,13 @@
         "paymentStatus": { "type": "string", "enum": ["paid", "partial", "pending"] },
         "stockApplied": { "type": "boolean" },
         "notes": { "type": "string", "maxLength": 1000 },
+        "tenantUid": { "type": "string", "maxLength": 128 },
+        "operatorUid": { "type": "string", "maxLength": 128 },
+        "operatorName": { "type": "string", "maxLength": 120 },
+        "advancePaid": { "type": "number" },
+        "paidImmediately": { "type": "boolean" },
+        "totalArticles": { "type": "integer" },
+        "itemsCount": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -1237,6 +1322,8 @@
           "enum": [
             "Pendiente",
             "Confirmado",
+            "Preparado",
+            "En camino / Listo",
             "recibido",
             "preparado",
             "facturado",
@@ -1246,6 +1333,23 @@
             "Completado",
             "Cancelado"
           ]
+        },
+        "statusHistory": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "properties": {
+              "fromStatus": { "type": ["string", "null"] },
+              "toStatus": { "type": "string" },
+              "timestamp": { "type": "string", "minLength": 10, "maxLength": 40 },
+              "actorUid": { "type": "string", "maxLength": 128 },
+              "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+              "actorRole": { "type": "string", "enum": ["owner", "employee", "superadmin", "customer", "system"] },
+              "note": { "type": "string", "maxLength": 250 }
+            },
+            "required": ["fromStatus", "toStatus", "timestamp", "actorName"]
+          }
         },
         "stockDeducted": { "type": "boolean" },
         "posSaleId": { "type": "string", "maxLength": 128 },

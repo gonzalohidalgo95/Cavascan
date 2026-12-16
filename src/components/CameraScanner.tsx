@@ -1051,7 +1051,7 @@ export default function CameraScanner({
                     onChange={(e) => setAutoEnrich(e.target.checked)}
                     className="w-4 h-4 accent-[#7A1C2E]"
                   />
-                  <span>Buscar precios y fotos en vinotecas online</span>
+                  <span>Autocompletar precios y fotos de referencia</span>
                 </label>
 
                 <label className="flex items-center gap-2.5 text-xs text-[#171412] cursor-pointer min-h-[40px]">

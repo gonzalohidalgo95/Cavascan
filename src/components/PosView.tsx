@@ -20,7 +20,6 @@ import {
   Minus,
   PauseCircle,
   Pencil,
-  Percent,
   Play,
   Plus,
   Printer,
@@ -119,7 +118,6 @@ import {
 } from "../lib/receiptShare";
 import { formatARS, getDisplayImage, matchesWineSearch, normalizeSearchText } from "../lib/storage";
 import BarcodeCameraModal from "./BarcodeCameraModal";
-import PosHardwareModal, { type PosHardwareTab } from "./PosHardwareModal";
 import ThermalReceiptPreview from "./ThermalReceiptPreview";
 import CashShiftModal from "./CashShiftModal";
 import ArcaPosCheckoutModal, { type ArcaCheckoutCartItem } from "./ArcaPosCheckoutModal";
@@ -339,6 +337,7 @@ interface PosViewProps {
   }) => Promise<CashShift | null> | CashShift | null;
   onDeleteCashShift?: (shiftId: string) => Promise<void> | void;
   disableGlobalCatalog?: boolean;
+  onOpenPrinterSettings?: () => void;
   onQuickCreateFromGlobalCatalog?: (
     wine: WineItem
   ) => Promise<WineItem | null> | WineItem | null;
@@ -409,6 +408,7 @@ export default function PosView({
   onCloseCashShift,
   onDeleteCashShift,
   disableGlobalCatalog = false,
+  onOpenPrinterSettings,
   onQuickCreateFromGlobalCatalog,
   ledgerMode = "fiscal",
   isMobileViewport = false,
@@ -526,7 +526,6 @@ export default function PosView({
   const [aliasCopied, setAliasCopied] = useState(false);
 
   // Modals & Post-sale receipt
-  const [hardwareModalTab, setHardwareModalTab] = useState<PosHardwareTab | null>(null);
   const [showCameraScanner, setShowCameraScanner] = useState(false);
   const [postSaleReceipt, setPostSaleReceipt] = useState<PosSale | null>(null);
   const [waPromptOpen, setWaPromptOpen] = useState(false);
@@ -1512,7 +1511,6 @@ export default function PosView({
     const onKeyDown = (e: KeyboardEvent) => {
       // Pause global scanner capture while any modal/drawer is open
       if (
-        hardwareModalTab !== null ||
         showCameraScanner ||
         postSaleReceipt !== null ||
         showCustomItemModal ||
@@ -1571,7 +1569,6 @@ export default function PosView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     handleBarcodeDetected,
-    hardwareModalTab,
     postSaleReceipt,
     showCameraScanner,
     showCustomItemModal,
@@ -2961,7 +2958,6 @@ export default function PosView({
 
   pcShortcutsRef.current = {
     hasOpenModal:
-      hardwareModalTab !== null ||
       showCameraScanner ||
       postSaleReceipt !== null ||
       showCustomItemModal ||
@@ -2995,7 +2991,6 @@ export default function PosView({
         else if (showCustomItemModal) setShowCustomItemModal(false);
         else if (showArcaCheckoutModal) setShowArcaCheckoutModal(false);
         else if (showCashShiftModal) setShowCashShiftModal(false);
-        else if (hardwareModalTab !== null) setHardwareModalTab(null);
         else if (showCameraScanner) setShowCameraScanner(false);
         else if (postSaleReceipt !== null) {
           setPostSaleReceipt(null);
@@ -3042,7 +3037,6 @@ export default function PosView({
   }, [
     focusSearchInput,
     globalBarcodePrompt,
-    hardwareModalTab,
     postSaleReceipt,
     showArcaCheckoutModal,
     showCameraScanner,
@@ -3371,16 +3365,16 @@ export default function PosView({
                     type="button"
                     onClick={() => {
                       setShowToolsPopover(false);
-                      setHardwareModalTab("scanner");
+                      setShowCameraScanner(true);
                     }}
                     className="w-full min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] flex items-center justify-between gap-2"
                   >
                     <span className="inline-flex items-center gap-2">
                       <ScanBarcode className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                      <span>Escáner de códigos</span>
+                      <span>Escanear con cámara</span>
                     </span>
                     <span className="font-mono text-[10px] text-[#1E6B43] font-semibold">
-                      {serialScannerPort ? "Serie OK" : "HID USB"}
+                      {serialScannerPort ? "Serie OK" : "Cámara / HID"}
                     </span>
                   </button>
 
@@ -3388,32 +3382,16 @@ export default function PosView({
                     type="button"
                     onClick={() => {
                       setShowToolsPopover(false);
-                      setHardwareModalTab(
-                        printerPrefs.fiscalMode === "afip_fiscal_bridge"
-                          ? "fiscal"
-                          : printerPrefs.connectionType === "network"
-                            ? "network"
-                            : "usb"
-                      );
+                      onOpenPrinterSettings?.();
                     }}
                     className="w-full min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] flex items-center justify-between gap-2"
                   >
                     <span className="inline-flex items-center gap-2">
-                      {serialPrinterPort ? (
-                        <Usb className="w-3.5 h-3.5 text-[#1E6B43]" />
-                      ) : (
-                        <Printer className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                      )}
-                      <span>Impresora {ticketTemplate.paperWidthMm}mm</span>
+                      <Printer className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                      <span>Configuración de QZ Tray e Impresoras</span>
                     </span>
                     <span className="font-mono text-[10px] text-[#6E655F]">
-                      {serialPrinterPort
-                        ? "USB Listo"
-                        : printerPrefs.connectionType === "network"
-                          ? "Red / IP"
-                          : printerPrefs.fiscalMode === "afip_fiscal_bridge"
-                            ? "Controlador AFIP"
-                            : "Sistema"}
+                      80mm · A4 · Fiscal
                     </span>
                   </button>
 
@@ -3421,13 +3399,13 @@ export default function PosView({
                     type="button"
                     onClick={() => {
                       setShowToolsPopover(false);
-                      setHardwareModalTab("ticket");
+                      onOpenPrinterSettings?.();
                     }}
                     className="w-full min-h-[36px] px-2.5 rounded-lg bg-[#171412] hover:bg-[#2F2A27] text-white text-xs font-semibold flex items-center justify-between gap-2"
                   >
                     <span className="inline-flex items-center gap-2">
                       <Sliders className="w-3.5 h-3.5" />
-                      <span>Editar Ticket</span>
+                      <span>Editar Formatos e Impresión</span>
                     </span>
                     <span className="font-mono text-[10px] text-white/75">
                       {formatTicketNumber(ticketTemplate.nextTicketNumber)}
@@ -4362,10 +4340,10 @@ export default function PosView({
             </div>
           </div>
 
-          {/* Independently Scrollable Ticket Items List */}
-          <div className="flex-1 min-h-0 overflow-y-auto p-2.5 flex flex-col gap-1.5 bg-white">
+          {/* Independently Scrollable Ticket Items List (Compact Single-Line Rows) */}
+          <div className="flex-1 min-h-0 overflow-y-auto bg-white">
             {evalResult.lines.length === 0 ? (
-              <div className="flex-1 min-h-[140px] p-6 text-center flex flex-col items-center justify-center gap-1.5 text-[#6E655F]">
+              <div className="h-full min-h-[140px] p-6 text-center flex flex-col items-center justify-center gap-1.5 text-[#6E655F]">
                 <ScanBarcode className="w-7 h-7 text-[#C8B9AA]" />
                 <p className="text-xs font-medium text-[#171412]">
                   Escaneá o tocá un producto para empezar
@@ -4413,33 +4391,93 @@ export default function PosView({
                     );
 
                 const isBonusLine = Boolean(ev.isBonus || rawLine?.isBonus);
-                const isPriceEditing =
-                  editingPriceKey === primaryKey &&
-                  !isBonusLine &&
-                  !ev.isAutoCombo &&
-                  Boolean(rawLine);
+                const canEditInline =
+                  !isBonusLine && !ev.isAutoCombo && Boolean(rawLine);
+                const isInlineOpen =
+                  canEditInline &&
+                  (editingPriceKey === primaryKey || Boolean(rawLine?.discountOpen));
+
+                const toggleInlineEditor = (focusMode: "price" | "discount") => {
+                  if (!canEditInline || !rawLine) return;
+                  if (focusMode === "price") {
+                    if (isInlineOpen) {
+                      setEditingPriceKey(null);
+                      if (rawLine.discountOpen) {
+                        toggleCartLineDiscount(primaryKey);
+                      }
+                    } else {
+                      setEditingPriceKey(primaryKey);
+                    }
+                  } else {
+                    if (isInlineOpen && rawLine.discountOpen) {
+                      toggleCartLineDiscount(primaryKey);
+                      setEditingPriceKey(null);
+                    } else if (isInlineOpen && !rawLine.discountOpen) {
+                      setEditingPriceKey(null);
+                    } else {
+                      toggleCartLineDiscount(primaryKey);
+                    }
+                  }
+                };
 
                 return (
                   <div
                     key={ev.key}
-                    className={`px-2.5 py-1.5 border rounded-lg flex flex-col gap-1 transition-colors ${
+                    className={`border-b border-gray-200/70 transition-colors ${
                       isBonusLine
-                        ? "bg-[#F2FBF6] border-[#A7F3D0]"
+                        ? "bg-[#F2FBF6]/75"
                         : ev.isCombo
-                          ? "bg-[#FAF6F0] border-[#7A1C2E]/30"
-                          : "bg-[#fbf9f6] border-[#E6DFD5]/80"
+                          ? "bg-[#FAF6F0]/75"
+                          : isInlineOpen
+                            ? "bg-[#FAF8F5]"
+                            : "bg-white hover:bg-[#FAF8F5]/70"
                     }`}
                   >
-                    {/* Main Line: Wine Name + [- qty +] + Bold Line Subtotal + Remove X */}
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        title={ev.nombre}
-                        className="text-xs font-semibold text-[#171412] truncate flex-1 min-w-0"
-                      >
-                        {ev.nombre}
-                      </span>
+                    {/* Compact Single Horizontal Row (~38-42px) */}
+                    <div className="py-1.5 px-2 flex items-center justify-between gap-1.5 min-h-[38px]">
+                      {/* Left: Name + Inline Combo/Promo Badge + Unit Price if qty > 1 */}
+                      <div className="flex-1 min-w-0 flex items-center gap-1.5">
+                        <span
+                          title={ev.nombre}
+                          className="text-[13px] font-semibold text-[#171412] truncate"
+                        >
+                          {ev.nombre}
+                        </span>
 
-                      <div className="flex items-center gap-0.5 bg-[#efeeeb] rounded-md p-0.5 shrink-0">
+                        {isBonusLine && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#ECFDF5] text-[#1E6B43] text-[10px] font-semibold shrink-0 leading-none">
+                            Bonif.
+                          </span>
+                        )}
+
+                        {ev.isCombo && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#7A1C2E]/10 text-[#7A1C2E] text-[10px] font-semibold shrink-0 leading-none">
+                            Combo
+                          </span>
+                        )}
+
+                        {hasLineDiscount && (
+                          <span
+                            title={
+                              !ev.manualDiscountLocked && ev.promoName
+                                ? ev.promoName
+                                : "Descuento aplicado"
+                            }
+                            className="px-1.5 py-0.5 rounded bg-[#ECFDF5] text-[#1E6B43] text-[10px] font-mono font-semibold shrink-0 leading-none"
+                          >
+                            -{formatARS(ev.discountAmount)}
+                          </span>
+                        )}
+
+                        {ev.qty > 1 && !isBonusLine && (
+                          <span className="text-xs text-gray-500 font-mono tabular-nums shrink-0 whitespace-nowrap">
+                            (x {formatARS(ev.unitPrice)})
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Center: Compact Quantity Control [- 1 +] */}
+                      <div className="flex items-center bg-[#efeeeb] rounded-md p-0.5 shrink-0">
                         <button
                           type="button"
                           onClick={() =>
@@ -4448,11 +4486,11 @@ export default function PosView({
                               : updateCartQty(primaryKey, -1)
                           }
                           aria-label="Restar unidad"
-                          className="w-6 h-5.5 rounded bg-transparent hover:bg-white text-[#171412] flex items-center justify-center transition-colors"
+                          className="w-6 h-6 rounded bg-transparent hover:bg-white text-[#171412] flex items-center justify-center transition-colors"
                         >
                           <Minus className="w-3 h-3" />
                         </button>
-                        <span className="w-6 text-center font-mono tabular-nums text-[11px] font-bold">
+                        <span className="w-6 text-center font-mono tabular-nums text-xs font-bold text-[#171412]">
                           {ev.qty}
                         </span>
                         <button
@@ -4468,139 +4506,85 @@ export default function PosView({
                               ? "Supera el stock actual (se descontará a saldo negativo en Caja POS)"
                               : "Sumar unidad"
                           }
-                          className="w-6 h-5.5 rounded bg-transparent hover:bg-white text-[#171412] flex items-center justify-center transition-colors"
+                          className="w-6 h-6 rounded bg-transparent hover:bg-white text-[#171412] flex items-center justify-center transition-colors"
                         >
                           <Plus className="w-3 h-3" />
                         </button>
                       </div>
 
-                      <span
-                        className={`font-mono tabular-nums text-xs font-bold shrink-0 min-w-[64px] text-right ${
-                          isBonusLine ? "text-[#1E6B43]" : "text-[#171412]"
-                        }`}
-                      >
-                        {formatARS(ev.lineTotal)}
-                      </span>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          ev.isAutoCombo
-                            ? adjustAutoComboQty(ev, -ev.qty)
-                            : removeCartLine(primaryKey)
-                        }
-                        aria-label={`Quitar ${ev.nombre}`}
-                        className="w-6 h-6 rounded text-[#6E655F] hover:text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center shrink-0"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    {/* Second Compact Line: Clickable Unit Price + Stock + Small % Icon */}
-                    <div className="flex items-center justify-between gap-2 text-xs text-gray-500">
-                      <div className="flex items-center gap-1.5 min-w-0 truncate">
-                        {isBonusLine ? (
-                          <span className="font-semibold text-[#1E6B43]">
-                            Bonificado · $0
-                          </span>
-                        ) : !ev.isAutoCombo && rawLine ? (
+                      {/* Right: Clickable Subtotal + Always-Visible % Button + Remove x */}
+                      <div className="shrink-0 flex items-center gap-1.5">
+                        {canEditInline ? (
                           <button
                             type="button"
-                            onClick={() =>
-                              setEditingPriceKey((prev) =>
-                                prev === primaryKey ? null : primaryKey
-                              )
-                            }
-                            title="Clic para editar el precio unitario manualmente"
-                            className="font-mono tabular-nums hover:text-[#7A1C2E] underline decoration-dotted underline-offset-2 cursor-pointer"
+                            onClick={() => toggleInlineEditor("price")}
+                            title="Clic para editar precio o descuento de este ítem"
+                            className={`font-mono tabular-nums text-sm font-bold min-w-[66px] text-right cursor-pointer hover:text-[#7A1C2E] transition-colors ${
+                              isInlineOpen ? "text-[#7A1C2E]" : "text-gray-900"
+                            }`}
                           >
-                            {formatARS(ev.unitPrice)} c/u
+                            {formatARS(ev.lineTotal)}
                           </button>
                         ) : (
-                          <span className="font-mono tabular-nums">
-                            {formatARS(ev.unitPrice)} c/u
+                          <span
+                            className={`font-mono tabular-nums text-sm font-bold min-w-[66px] text-right ${
+                              isBonusLine ? "text-[#1E6B43]" : "text-gray-900"
+                            }`}
+                          >
+                            {formatARS(ev.lineTotal)}
                           </span>
                         )}
 
-                        {liveWine && (
-                          <>
-                            <span>·</span>
-                            <span
-                              className={
-                                Boolean(liveWine.outOfStock) ||
-                                liveWine.cantidad <= 0 ||
-                                totalParentQtyInCart > liveWine.cantidad
-                                  ? "text-[#92400E] font-medium"
-                                  : ""
-                              }
-                            >
-                              {Boolean(liveWine.outOfStock) || liveWine.cantidad <= 0
-                                ? `Sin stock (${Math.round(liveWine.cantidad - totalParentQtyInCart)})`
-                                : `Stock: ${liveWine.cantidad}`}
-                            </span>
-                          </>
-                        )}
-
-                        {ev.isCombo && (
-                          <>
-                            <span>·</span>
-                            <span className="text-[#7A1C2E] font-medium">
-                              {ev.isAutoCombo ? "Combo auto" : "Combo"}
-                            </span>
-                          </>
-                        )}
-
-                        {hasLineDiscount && (
-                          <>
-                            <span>·</span>
-                            <span className="text-[#1E6B43] font-medium truncate">
-                              {!ev.manualDiscountLocked && ev.promoName
-                                ? `${ev.promoName} (-${formatARS(ev.discountAmount)})`
-                                : `-${formatARS(ev.discountAmount)}`}
-                            </span>
-                          </>
-                        )}
-                      </div>
-
-                      {!isBonusLine && !ev.isAutoCombo && rawLine && (
                         <button
                           type="button"
-                          onClick={() => toggleCartLineDiscount(primaryKey)}
-                          title="Aplicar descuento individual a este ítem"
-                          aria-label={`Descuento individual para ${ev.nombre}`}
-                          aria-expanded={Boolean(rawLine.discountOpen)}
-                          className={`h-5 px-1.5 rounded inline-flex items-center gap-0.5 text-[10px] font-mono font-semibold shrink-0 transition-colors ${
-                            rawLine.manualDiscountLocked && hasLineDiscount
-                              ? "bg-[#ECFDF5] text-[#1E6B43] border border-[#A7F3D0]"
-                              : rawLine.discountOpen
-                                ? "bg-[#7A1C2E]/10 text-[#7A1C2E]"
-                                : "hover:bg-[#efeeeb] text-gray-500 hover:text-[#7A1C2E]"
+                          disabled={!canEditInline}
+                          onClick={() => toggleInlineEditor("discount")}
+                          title={
+                            canEditInline
+                              ? "Editar precio o descuento individual"
+                              : "Ítem no editable individualmente"
+                          }
+                          aria-label={`Descuento o precio para ${ev.nombre}`}
+                          aria-expanded={isInlineOpen}
+                          className={`w-6 h-6 rounded border text-xs font-mono font-semibold inline-flex items-center justify-center shrink-0 transition-colors disabled:opacity-35 disabled:cursor-not-allowed ${
+                            rawLine?.manualDiscountLocked && hasLineDiscount
+                              ? "bg-[#ECFDF5] border-[#1E6B43]/40 text-[#1E6B43]"
+                              : isInlineOpen
+                                ? "bg-[#7A1C2E] border-[#7A1C2E] text-white"
+                                : "bg-white border-gray-300 text-gray-600 hover:border-[#7A1C2E] hover:text-[#7A1C2E]"
                           }`}
                         >
-                          <Percent className="w-2.5 h-2.5" />
-                          {rawLine.manualDiscountLocked && hasLineDiscount && (
-                            <span>
-                              {activeDiscountType === "percent"
-                                ? `${ev.discountValue ?? 0}%`
-                                : `-$`}
-                            </span>
-                          )}
+                          %
                         </button>
-                      )}
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            ev.isAutoCombo
+                              ? adjustAutoComboQty(ev, -ev.qty)
+                              : removeCartLine(primaryKey)
+                          }
+                          aria-label={`Quitar ${ev.nombre}`}
+                          title="Quitar del ticket"
+                          className="w-6 h-6 rounded text-gray-400 hover:text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center shrink-0 transition-colors"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
 
-                    {/* Inline Manual Price Editor (Only visible when unit price clicked) */}
-                    {isPriceEditing && rawLine && (
-                      <div className="rounded-md border border-[#E6DFD5] bg-white px-2 py-1.5 flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-medium text-[#6E655F]">
-                          Precio unitario ($):
-                        </span>
-                        <div className="flex items-center gap-1.5">
+                    {/* Inline Accordion: Unit Price + %/$ Discount Controls + Close */}
+                    {isInlineOpen && rawLine && (
+                      <div className="px-2 pb-2 pt-1 bg-[#FAF8F5] border-t border-gray-200/60 flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1">
+                          <span className="text-[11px] font-medium text-[#6E655F]">
+                            P.Unit $
+                          </span>
                           <input
                             type="number"
                             min={0}
                             step={1}
-                            autoFocus
+                            autoFocus={editingPriceKey === primaryKey}
                             value={rawLine.unitPrice}
                             aria-label={`Precio unitario de ${ev.nombre}`}
                             onChange={(e) =>
@@ -4610,26 +4594,17 @@ export default function PosView({
                               if (e.key === "Enter" || e.key === "Escape") {
                                 e.preventDefault();
                                 setEditingPriceKey(null);
+                                if (rawLine.discountOpen) {
+                                  toggleCartLineDiscount(primaryKey);
+                                }
                               }
                             }}
-                            className="w-24 min-h-[28px] px-2 rounded border border-[#7A1C2E]/40 bg-[#fbf9f6] text-right font-mono tabular-nums text-xs font-bold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                            className="w-20 h-7 px-1.5 rounded border border-[#E6DFD5] bg-white text-right font-mono tabular-nums text-xs font-bold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                           />
-                          <button
-                            type="button"
-                            onClick={() => setEditingPriceKey(null)}
-                            className="min-h-[28px] px-2 rounded bg-[#7A1C2E] text-white text-[11px] font-semibold"
-                          >
-                            OK
-                          </button>
                         </div>
-                      </div>
-                    )}
 
-                    {/* Inline Discount Editor (Only visible when % icon clicked) */}
-                    {!ev.isAutoCombo && rawLine?.discountOpen && (
-                      <div className="rounded-md border border-[#E6DFD5] bg-white px-2 py-1.5 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1 flex-1 min-w-[160px]">
-                          <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#F2EEE8] rounded shrink-0">
+                        <div className="flex items-center gap-1 flex-1 min-w-[140px]">
+                          <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#e4e2df]/80 rounded shrink-0">
                             <button
                               type="button"
                               onClick={() =>
@@ -4671,11 +4646,11 @@ export default function PosView({
                             min={0}
                             max={activeDiscountType === "percent" ? 100 : undefined}
                             step={activeDiscountType === "percent" ? "any" : 1}
-                            autoFocus
+                            autoFocus={Boolean(rawLine.discountOpen) && editingPriceKey !== primaryKey}
                             value={rawLine.discountValue ? rawLine.discountValue : ""}
                             aria-label={`Valor de descuento para ${ev.nombre}`}
                             placeholder={
-                              activeDiscountType === "percent" ? "Ej. 10%" : "Dto. $"
+                              activeDiscountType === "percent" ? "Dto %" : "Dto $"
                             }
                             onChange={(e) =>
                               updateCartLineDiscount(
@@ -4684,17 +4659,42 @@ export default function PosView({
                                 e.target.value
                               )
                             }
-                            className="flex-1 min-w-[68px] h-7 px-2 rounded border border-[#E6DFD5] bg-[#fbf9f6] font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === "Escape") {
+                                e.preventDefault();
+                                setEditingPriceKey(null);
+                                if (rawLine.discountOpen) {
+                                  toggleCartLineDiscount(primaryKey);
+                                }
+                              }
+                            }}
+                            className="flex-1 min-w-[60px] h-7 px-1.5 rounded border border-[#E6DFD5] bg-white font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                           />
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => clearCartLineDiscount(primaryKey)}
-                          className="h-7 px-2 rounded border border-[#E6DFD5] bg-[#fbf9f6] text-[11px] font-medium text-[#6E655F] hover:text-[#B91C1C]"
-                        >
-                          {rawLine.manualDiscountLocked ? "Quitar" : "Cerrar"}
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {rawLine.manualDiscountLocked && (
+                            <button
+                              type="button"
+                              onClick={() => clearCartLineDiscount(primaryKey)}
+                              className="h-7 px-2 rounded border border-[#FECACA] bg-[#FEF2F2] text-[11px] font-medium text-[#B91C1C] hover:bg-[#FEE2E2]"
+                            >
+                              Quitar dto.
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingPriceKey(null);
+                              if (rawLine.discountOpen) {
+                                toggleCartLineDiscount(primaryKey);
+                              }
+                            }}
+                            className="h-7 px-2 rounded border border-[#E6DFD5] bg-white text-[11px] font-semibold text-[#171412] hover:bg-[#F2EEE8]"
+                          >
+                            Cerrar
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -4802,7 +4802,7 @@ export default function PosView({
               )}
             </div>
 
-            {/* Payment Methods (6 buttons in 1 single row) + Conditional Helper + CTAs */}
+            {/* Payment Methods (6 compact 36px horizontal buttons) + Conditional Helper + CTAs */}
             <div className="p-2.5 lg:p-3 flex flex-col gap-2 bg-white">
               <div className="grid grid-cols-6 gap-1">
                 {(
@@ -4838,14 +4838,16 @@ export default function PosView({
                           }
                         }
                       }}
-                      className={`py-1.5 px-1 rounded-lg text-[10px] leading-tight flex flex-col items-center justify-center gap-0.5 transition-all ${
+                      className={`h-9 px-1 rounded-lg text-[10px] xl:text-[11px] leading-none flex flex-row items-center justify-center gap-1 transition-all ${
                         active
                           ? "bg-[#7A1C2E] text-white font-semibold shadow-xs"
                           : "bg-[#fbf9f6] border border-[#E6DFD5] hover:bg-[#F2EEE8] text-[#171412] font-medium"
                       }`}
                     >
-                      {getPaymentIcon(opt.key)}
-                      <span className="truncate max-w-full">{opt.label}</span>
+                      <span className="shrink-0 [&>svg]:w-3.5 [&>svg]:h-3.5">
+                        {getPaymentIcon(opt.key)}
+                      </span>
+                      <span className="truncate">{opt.label}</span>
                     </button>
                   );
                 })}
@@ -4905,50 +4907,36 @@ export default function PosView({
                 </div>
               )}
 
-              {/* Conditional Block for Efectivo, Transferencia or QR */}
+              {/* Single-Line Compact Efectivo Calculator */}
               {paymentMethod === "Efectivo" && (
-                <div className="rounded-lg border border-[#E6DFD5] bg-[#fbf9f6] px-2.5 py-2 flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between gap-2">
+                <div className="rounded-lg border border-[#E6DFD5] bg-[#fbf9f6] px-2 py-1.5 flex items-center justify-between gap-1.5 overflow-x-auto">
+                  <div className="flex items-center gap-1 shrink-0">
                     <label
                       htmlFor="pos-cash-received"
                       className="text-[11px] font-medium text-[#6E655F] whitespace-nowrap"
                     >
-                      Abona con $
+                      Abona $
                     </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="pos-cash-received"
-                        type="number"
-                        min={0}
-                        step={1}
-                        value={cashTenderedStr}
-                        onChange={(e) => setCashTenderedStr(e.target.value)}
-                        placeholder={String(total)}
-                        className="w-24 text-right font-mono tabular-nums text-xs font-bold bg-white border border-[#E6DFD5] px-2 py-1 rounded-md text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                      />
-                      <span
-                        className={`font-mono tabular-nums text-xs font-bold whitespace-nowrap ${
-                          cashTendered !== null && cashTendered < total
-                            ? "text-[#B91C1C]"
-                            : "text-[#1E6B43]"
-                        }`}
-                      >
-                        {cashTendered === null
-                          ? "Vuelto: $ 0"
-                          : cashTendered < total
-                            ? `Falta: ${formatARS(total - cashTendered)}`
-                            : `Vuelto: ${formatARS(cashTendered - total)}`}
-                      </span>
-                    </div>
+                    <input
+                      id="pos-cash-received"
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={cashTenderedStr}
+                      onChange={(e) => setCashTenderedStr(e.target.value)}
+                      placeholder={String(total)}
+                      className="w-20 h-7 text-right font-mono tabular-nums text-xs font-bold bg-white border border-[#E6DFD5] px-1.5 rounded-md text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                    />
                   </div>
+
                   {cashSuggestions.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
-                      {cashSuggestions.map((amt) => (
+                    <div className="flex items-center gap-1 font-mono text-[10px] shrink-0">
+                      {cashSuggestions.slice(0, 3).map((amt) => (
                         <button
                           key={amt}
                           type="button"
                           onClick={() => setCashTenderedStr(String(amt))}
-                          className={`px-1.5 py-0.5 rounded border transition-colors ${
+                          className={`h-6 px-1.5 rounded border transition-colors whitespace-nowrap ${
                             cashTendered === amt
                               ? "bg-[#e4e2df] border-[#7A1C2E]/40 font-bold text-[#171412]"
                               : "bg-white border-[#E6DFD5] hover:bg-[#efeeeb] text-[#171412]"
@@ -4959,6 +4947,20 @@ export default function PosView({
                       ))}
                     </div>
                   )}
+
+                  <span
+                    className={`font-mono tabular-nums text-xs font-bold whitespace-nowrap shrink-0 ${
+                      cashTendered !== null && cashTendered < total
+                        ? "text-[#B91C1C]"
+                        : "text-[#1E6B43]"
+                    }`}
+                  >
+                    {cashTendered === null
+                      ? "Vuelto: $ 0"
+                      : cashTendered < total
+                        ? `Falta: ${formatARS(total - cashTendered)}`
+                        : `Vuelto: ${formatARS(cashTendered - total)}`}
+                  </span>
                 </div>
               )}
 
@@ -5025,10 +5027,10 @@ export default function PosView({
                 ) : (
                   <button
                     type="button"
-                    onClick={() => setHardwareModalTab("ticket")}
+                    onClick={() => onOpenPrinterSettings?.()}
                     className="text-[#7A1C2E] hover:text-[#9E2A3F] underline font-medium"
                   >
-                    Configurar ticket
+                    Configurar ticket e impresoras
                   </button>
                 )}
               </div>
@@ -5677,62 +5679,7 @@ export default function PosView({
         </div>
       )}
 
-      {/* Hardware & Editable Non-Fiscal Ticket Designer Modal */}
-      {hardwareModalTab && (
-        <PosHardwareModal
-          initialTab={hardwareModalTab}
-          wines={wines}
-          template={ticketTemplate}
-          savingTemplate={savingTemplate}
-          serialPrinterConnected={Boolean(serialPrinterPort)}
-          serialPrinterLabel={serialPrinterLabel}
-          serialPrinterPort={serialPrinterPort}
-          serialPrinterBaudRate={serialPrinterBaudRate}
-          autoPrintOnConfirm={autoPrintOnConfirm}
-          systemPrinterName={printerPrefs.systemPrinterName}
-          printerPrefs={printerPrefs}
-          onUpdatePrinterPrefs={updatePrinterPrefs}
-          onChangePrinterBaudRate={(baud) => updatePrinterPrefs({ baudRate: baud })}
-          onChangeAutoPrintOnConfirm={(val) =>
-            updatePrinterPrefs({ autoPrintOnConfirm: val })
-          }
-          onChangeSystemPrinterName={(name) =>
-            updatePrinterPrefs({ systemPrinterName: name })
-          }
-          onConnectSerialPrinter={handleConnectSerialPrinter}
-          onDisconnectSerialPrinter={handleDisconnectSerialPrinter}
-          serialScannerConnected={Boolean(serialScannerPort)}
-          onConnectSerialScanner={handleConnectSerialScanner}
-          onDisconnectSerialScanner={handleDisconnectSerialScanner}
-          onTestSystemPrint={(sample, overrideTpl) =>
-            onTriggerSystemPrint(sample, overrideTpl)
-          }
-          onTestNetworkPrint={async (sample, overrideTpl) => {
-            await printReceiptToNetworkEndpoint(
-              printerPrefs.networkEndpoint,
-              sample,
-              overrideTpl,
-              printerPrefs.networkTimeoutMs
-            );
-          }}
-          onTestAfipFiscalPrint={async (sample, overrideTpl) => {
-            const p = buildAfipFiscalTicketPayload(sample, overrideTpl, printerPrefs);
-            await sendAfipFiscalTicket(printerPrefs.fiscalBridgeUrl, p);
-          }}
-          onTestAfipFiscalZClosure={async () => {
-            await sendAfipFiscalZClosure(
-              printerPrefs.fiscalBridgeUrl,
-              printerPrefs.fiscalPointOfSale
-            );
-          }}
-          onSaveTemplate={onSaveTicketTemplate}
-          onOpenCameraTest={() => {
-            setHardwareModalTab(null);
-            setShowCameraScanner(true);
-          }}
-          onClose={() => setHardwareModalTab(null)}
-        />
-      )}
+
 
       {/* Camera Barcode Scanner Modal */}
       {showCameraScanner && (

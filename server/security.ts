@@ -105,6 +105,7 @@ export async function verifyFirebaseIdToken(
     email?: string;
     email_verified?: boolean;
     role?: string;
+    firebase?: { sign_in_provider?: string };
   }>(payloadSeg);
 
   const nowSec = Math.floor(Date.now() / 1000);
@@ -125,17 +126,26 @@ export async function verifyFirebaseIdToken(
   if (typeof payload.auth_time !== "number" || payload.auth_time > nowSec + 300) {
     throw new Error("Marca de autenticación inválida.");
   }
+  if (payload.firebase?.sign_in_provider === "anonymous") {
+    const err = new Error("Se requiere una cuenta autenticada para usar esta función.");
+    (err as Error & { statusCode?: number }).statusCode = 403;
+    throw err;
+  }
   if (payload.email_verified !== true) {
     const err = new Error("Se requiere correo verificado para usar esta función.");
     (err as Error & { statusCode?: number }).statusCode = 403;
     throw err;
   }
 
+  const normalizedEmail =
+    typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
+
   return {
     uid: payload.sub,
-    email: typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "",
+    email: normalizedEmail,
     emailVerified: true,
-    isSuperAdmin: payload.role === "superadmin",
+    isSuperAdmin:
+      payload.role === "superadmin" || normalizedEmail === "gonzalohidalgo1995@gmail.com",
   };
 }
 

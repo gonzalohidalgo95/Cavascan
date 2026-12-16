@@ -1,4 +1,5 @@
 import {
+  arrayUnion,
   collection,
   deleteField,
   doc,
@@ -6,12 +7,16 @@ import {
   getDocFromCache,
   getDocFromServer,
   getDocs,
+  limit,
+  orderBy,
   query,
   serverTimestamp,
+  startAfter,
   Timestamp,
   updateDoc,
   where,
   writeBatch,
+  type QueryDocumentSnapshot,
   type Unsubscribe,
 } from "firebase/firestore";
 import {
@@ -31,15 +36,23 @@ import {
   type PosSinglePaymentMethod,
   type PosTicketTemplate,
   type PriceMarkupMode,
+  type PublicCatalogAccentTheme,
+  type PublicCatalogCardLayout,
   type PublicCatalogItem,
+  type PublicCatalogPriceTier,
   type PublicCatalogSummary,
   type ShippingZone,
   type WebOrder,
   type WebOrderDeliveryMode,
   type WebOrderItem,
   type WebOrderStatus,
+  type WebOrderStatusHistoryActorRole,
+  type WebOrderStatusHistoryEntry,
   type WineCategory,
+  type WineChangeHistoryEntry,
+  type WineChangeHistoryTipo,
   type WineItem,
+  type WineLifecycleStatus,
   type WinePriceHistoryEntry,
   type WineVariant,
 } from "../types/wine";
@@ -96,9 +109,11 @@ import {
   auth,
   db,
   handleFirestoreError,
+  isFirestoreIndexError,
   isFirestoreOfflineError,
   isFirestoreQuotaError,
   OperationType,
+  subscribeIndexedQueryWithFallback,
   subscribeResilientDoc,
   subscribeResilientQuery,
 } from "./firebase";
@@ -144,7 +159,8 @@ export function clampNumberOrNull(val: unknown): number | null {
   if (val === null || val === undefined || val === "") return null;
   const num = Number(val);
   if (!Number.isFinite(num) || num < 0) return null;
-  return Math.min(1_000_000_000, Math.round(num * 100) / 100);
+  const rounded = Math.min(1_000_000_000, Math.round(num * 100) / 100);
+  return rounded === 0 ? 0 : rounded;
 }
 
 export function timestampToIso(val: unknown, fallbackIso?: string): string {
@@ -306,6 +322,52 @@ function normalizePriceHistoryForFirestore(
   return out;
 }
 
+const VALID_CHANGE_HISTORY_TYPES = new Set<WineChangeHistoryTipo>([
+  "stock",
+  "costo",
+  "precio_venta",
+  "sin_stock",
+  "eliminado",
+  "restaurado",
+]);
+
+function normalizeChangeHistoryValueForFirestore(
+  raw: unknown
+): string | number | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) return null;
+    const rounded = Math.min(1_000_000_000, Math.max(-1_000_000_000, Math.round(raw * 100) / 100));
+    return rounded === 0 ? 0 : rounded;
+  }
+  return clampString(raw, 110);
+}
+
+function normalizeChangeHistoryForFirestore(
+  rawHistory: unknown
+): WineChangeHistoryEntry[] {
+  if (!Array.isArray(rawHistory) || rawHistory.length === 0) return [];
+  const out: WineChangeHistoryEntry[] = [];
+  for (let i = 0; i < rawHistory.length && i < 80; i++) {
+    const row = rawHistory[i] as Record<string, unknown> | null;
+    if (!row || typeof row !== "object") continue;
+    const rawTipo = String(row.tipo || "") as WineChangeHistoryTipo;
+    const tipo: WineChangeHistoryTipo = VALID_CHANGE_HISTORY_TYPES.has(rawTipo)
+      ? rawTipo
+      : "stock";
+    out.push({
+      id: sanitizeFirestoreId(String(row.id || `hc_${i + 1}`), "hc"),
+      fechaHora: clampString(row.fechaHora, 64) || new Date().toISOString(),
+      tipo,
+      valorAnterior: normalizeChangeHistoryValueForFirestore(row.valorAnterior),
+      valorNuevo: normalizeChangeHistoryValueForFirestore(row.valorNuevo),
+      origen: clampString(row.origen, 80) || "Panel Inventario",
+      usuario: clampString(row.usuario, 110) || "Operador",
+    });
+  }
+  return out;
+}
+
 async function normalizeWinePayload(
   uid: string,
   wine: WineItem
@@ -377,7 +439,7 @@ async function normalizeWinePayload(
         const safeCantidad = Number.isFinite(rawNum)
           ? Math.min(100_000, Math.max(-100_000, Math.round(rawNum)))
           : 0;
-        return safeCantidad;
+        return safeCantidad === 0 ? 0 : safeCantidad;
       })(),
       fuentePrecio: clampString(wine.fuentePrecio, 120),
       productoUrl: clampString(wine.productoUrl, 1000),
@@ -408,6 +470,16 @@ async function normalizeWinePayload(
       supplierIds,
       supplierNames,
       priceHistory: normalizePriceHistoryForFirestore(wine.priceHistory),
+      estado:
+        wine.discontinuado === true || wine.estado === "eliminado"
+          ? "eliminado"
+          : "activo",
+      discontinuado: Boolean(wine.discontinuado === true || wine.estado === "eliminado"),
+      fechaEliminacion:
+        wine.discontinuado === true || wine.estado === "eliminado"
+          ? clampString(wine.fechaEliminacion ?? "", 64) || new Date().toISOString()
+          : null,
+      historialCambios: normalizeChangeHistoryForFirestore(wine.historialCambios),
     },
   };
 }
@@ -489,18 +561,42 @@ function docToWineItem(data: Record<string, unknown>): WineItem {
     ...(supplierIds && supplierIds.length > 0 ? { supplierIds } : {}),
     ...(supplierNames && supplierNames.length > 0 ? { supplierNames } : {}),
     ...(priceHistory.length > 0 ? { priceHistory } : {}),
+    ...(() => {
+      const isDisc = Boolean(data.discontinuado === true || data.estado === "eliminado");
+      const estado: WineLifecycleStatus = isDisc ? "eliminado" : "activo";
+      const fechaEliminacion =
+        typeof data.fechaEliminacion === "string" && data.fechaEliminacion.trim()
+          ? clampString(data.fechaEliminacion, 64)
+          : null;
+      const historialCambios = normalizeChangeHistoryForFirestore(data.historialCambios);
+      return {
+        estado,
+        discontinuado: isDisc,
+        fechaEliminacion: isDisc ? fechaEliminacion : null,
+        ...(historialCambios.length > 0 ? { historialCambios } : {}),
+      };
+    })(),
   };
 }
 
 export function subscribeUserWines(
   uid: string,
   onData: (wines: WineItem[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 5000
 ): Unsubscribe {
   const path = "wines";
-  const q = query(collection(db, path), where("ownerId", "==", uid));
-  return subscribeResilientQuery(
-    q,
+  const safeLimit = Math.max(50, Math.min(10000, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, path),
+    where("ownerId", "==", uid),
+    orderBy("nombre", "asc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const items = snapshot.docs.map((d) => docToWineItem(d.data() as Record<string, unknown>));
       items.sort((a, b) => new Date(b.scannedAt).getTime() - new Date(a.scannedAt).getTime());
@@ -559,7 +655,9 @@ const ALLOWED_WINE_DOC_KEYS = new Set<string>([
   "scannedImageDataUrl", "storeImageDataUrl", "storeImageUrl",
   "activeImage", "scannedAt", "enriched", "outOfStock", "codigoBarra",
   "codigoBarraCaja", "unidadesPorCaja", "variants",
-  "supplierIds", "supplierNames", "priceHistory", "createdAt", "updatedAt",
+  "supplierIds", "supplierNames", "priceHistory",
+  "estado", "discontinuado", "fechaEliminacion", "historialCambios",
+  "createdAt", "updatedAt",
 ]);
 
 function buildWineUpdatePayload(
@@ -618,6 +716,131 @@ function buildWineUpdatePayload(
   };
 }
 
+const REQUIRED_WINE_RULE_KEYS = [
+  "id", "ownerId", "nombre", "bodega", "varietal", "tipo",
+  "cosecha", "region", "volumen", "precio", "precioEtiqueta",
+  "cantidad", "fuentePrecio", "productoUrl", "notas",
+  "scannedImageDataUrl", "storeImageDataUrl", "storeImageUrl",
+  "activeImage", "scannedAt", "enriched",
+] as const;
+
+export function findWinePayloadRuleViolations(
+  fields: Record<string, unknown>,
+  wineId: string
+): string[] {
+  const violations: string[] = [];
+  for (const reqKey of REQUIRED_WINE_RULE_KEYS) {
+    if (!(reqKey in fields)) {
+      violations.push(`missing:${reqKey}`);
+    }
+  }
+  for (const k of Object.keys(fields)) {
+    if (!ALLOWED_WINE_DOC_KEYS.has(k)) {
+      violations.push(`extra:${k}`);
+    }
+  }
+  if (fields.id !== wineId) violations.push("id_mismatch");
+  const checkStr = (key: string, minBytes: number, maxBytes: number) => {
+    const val = fields[key];
+    if (typeof val !== "string") {
+      violations.push(`${key}:type`);
+      return;
+    }
+    const bytes = utf8ByteLength(val);
+    if (bytes < minBytes || bytes > maxBytes) {
+      violations.push(`${key}:bytes(${bytes})`);
+    }
+  };
+  const checkOptStr = (key: string, maxBytes: number) => {
+    if (key in fields) checkStr(key, 0, maxBytes);
+  };
+  const checkNullMoney = (key: string, required = false) => {
+    if (!(key in fields)) {
+      if (required) violations.push(`missing:${key}`);
+      return;
+    }
+    const v = fields[key];
+    if (v === null) return;
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 1_000_000_000 || Object.is(v, -0)) {
+      violations.push(`${key}:money(${String(v)})`);
+    }
+  };
+
+  checkStr("nombre", 1, 200);
+  checkStr("bodega", 0, 150);
+  checkStr("varietal", 0, 120);
+  checkStr("tipo", 1, 40);
+  checkStr("cosecha", 0, 32);
+  checkStr("region", 0, 150);
+  checkStr("volumen", 0, 40);
+  checkNullMoney("costo");
+  if ("markupMode" in fields && fields.markupMode !== "percent" && fields.markupMode !== "fixed") {
+    violations.push("markupMode");
+  }
+  checkNullMoney("markupValue");
+  checkNullMoney("precio", true);
+  checkNullMoney("precioMayorista");
+  if (
+    "wholesaleMarkupMode" in fields &&
+    fields.wholesaleMarkupMode !== "percent" &&
+    fields.wholesaleMarkupMode !== "fixed"
+  ) {
+    violations.push("wholesaleMarkupMode");
+  }
+  checkNullMoney("wholesaleMarkupValue");
+  checkNullMoney("precioSugeridoBodega");
+  checkNullMoney("precioEtiqueta", true);
+  if (
+    typeof fields.cantidad !== "number" ||
+    !Number.isInteger(fields.cantidad) ||
+    Object.is(fields.cantidad, -0) ||
+    fields.cantidad < -100_000 ||
+    fields.cantidad > 100_000
+  ) {
+    violations.push(`cantidad(${String(fields.cantidad)})`);
+  }
+  checkStr("fuentePrecio", 0, 120);
+  checkStr("productoUrl", 0, 1000);
+  checkStr("notas", 0, 1000);
+  checkStr("scannedImageDataUrl", 0, 180_000);
+  checkStr("storeImageDataUrl", 0, 180_000);
+  checkStr("storeImageUrl", 0, 1000);
+  if (fields.activeImage !== "scanned" && fields.activeImage !== "store") {
+    violations.push("activeImage");
+  }
+  checkStr("scannedAt", 1, 64);
+  if (typeof fields.enriched !== "boolean") violations.push("enriched");
+  if ("outOfStock" in fields && typeof fields.outOfStock !== "boolean") {
+    violations.push("outOfStock");
+  }
+  checkOptStr("codigoBarra", 64);
+  checkOptStr("codigoBarraCaja", 64);
+  if ("unidadesPorCaja" in fields) {
+    const u = fields.unidadesPorCaja;
+    if (typeof u !== "number" || !Number.isInteger(u) || u < 1 || u > 10_000) {
+      violations.push(`unidadesPorCaja(${String(u)})`);
+    }
+  }
+  if ("estado" in fields && fields.estado !== "activo" && fields.estado !== "eliminado") {
+    violations.push("estado");
+  }
+  if ("discontinuado" in fields && typeof fields.discontinuado !== "boolean") {
+    violations.push("discontinuado");
+  }
+  if (
+    "fechaEliminacion" in fields &&
+    fields.fechaEliminacion !== null &&
+    (typeof fields.fechaEliminacion !== "string" || utf8ByteLength(fields.fechaEliminacion) > 64)
+  ) {
+    violations.push("fechaEliminacion");
+  }
+  return violations;
+}
+
+export function normalizeWinePayloadForTest(uid: string, wine: WineItem) {
+  return normalizeWinePayload(uid, wine);
+}
+
 function summarizeExistingWineDiag(
   existingData: Record<string, unknown> | undefined,
   expectedId: string,
@@ -642,6 +865,7 @@ function summarizeExistingWineDiag(
     return existingParts.join(",");
   }
 
+  const violations = findWinePayloadRuleViolations(incomingFields, expectedId);
   const incExtraKeys = Object.keys(incomingFields).filter((k) => !ALLOWED_WINE_DOC_KEYS.has(k));
   const incNombre = String(incomingFields.nombre ?? "");
   const incTipo = String(incomingFields.tipo ?? "");
@@ -650,6 +874,9 @@ function summarizeExistingWineDiag(
   const incUnid = incomingFields.unidadesPorCaja;
   const incSupIds = Array.isArray(incomingFields.supplierIds) ? incomingFields.supplierIds : [];
   const incSupNames = Array.isArray(incomingFields.supplierNames) ? incomingFields.supplierNames : [];
+  const incHistLen = Array.isArray(incomingFields.historialCambios)
+    ? incomingFields.historialCambios.length
+    : 0;
   return [
     ...existingParts,
     `incExtra=${incExtraKeys.length > 0 ? incExtraKeys.slice(0, 5).join("|") : "0"}`,
@@ -660,7 +887,11 @@ function summarizeExistingWineDiag(
     `incUnidInt=${typeof incUnid === "number" && Number.isInteger(incUnid)}`,
     `incImgB=${utf8ByteLength(String(incomingFields.scannedImageDataUrl ?? ""))}/${utf8ByteLength(String(incomingFields.storeImageDataUrl ?? ""))}`,
     `incArr=${Array.isArray(incomingFields.variants) ? incomingFields.variants.length : 0}/${Array.isArray(incomingFields.priceHistory) ? incomingFields.priceHistory.length : 0}`,
+    `incHist=${incHistLen}`,
+    `incEstado=${String(incomingFields.estado ?? "")}`,
+    `incScannedL=${String(incomingFields.scannedAt ?? "").length}`,
     `incSup=${incSupIds.length}/${incSupNames.length}`,
+    ...(violations.length > 0 ? [`violations=${violations.slice(0, 5).join("|")}`] : []),
   ].join(",");
 }
 
@@ -858,7 +1089,7 @@ export async function updateWineInFirestore(uid: string, wine: WineItem): Promis
           throw updateErr;
         }
         // Local cache copy was stale or out of sync with server rules; verify from server once
-        stage = "server_recheck_update";
+        stage = "server_recheck_get";
         const serverSnap = await readWineDocPreferServer(ref);
         if (!serverSnap.exists()) {
           stage = "create_missing_after_cache";
@@ -870,6 +1101,7 @@ export async function updateWineInFirestore(uid: string, wine: WineItem): Promis
           });
           await batch.commit();
         } else {
+          stage = "server_recheck_update";
           const serverData = serverSnap.data() as Record<string, unknown> | undefined;
           existingDiag = summarizeExistingWineDiag(serverData, id, uid, fields);
           await updateDoc(
@@ -902,6 +1134,7 @@ export interface BatchWinePriceUpdate {
   precio: number | null;
   fuentePrecio: string;
   priceHistory?: WinePriceHistoryEntry[];
+  historialCambios?: WineChangeHistoryEntry[];
 }
 
 export async function batchUpdateWinePricesInFirestore(
@@ -921,6 +1154,13 @@ export async function batchUpdateWinePricesInFirestore(
           fuentePrecio: clampString(item.fuentePrecio, 120),
           ...(Array.isArray(item.priceHistory)
             ? { priceHistory: normalizePriceHistoryForFirestore(item.priceHistory) }
+            : {}),
+          ...(Array.isArray(item.historialCambios)
+            ? {
+                historialCambios: normalizeChangeHistoryForFirestore(
+                  item.historialCambios
+                ),
+              }
             : {}),
           updatedAt: serverTimestamp(),
         });
@@ -1347,18 +1587,35 @@ export async function migrateLocalWinesToFirestore(
 // Custom Curated Product Lists (wineLists + entries subcollection)
 // ============================================================
 
+export async function fetchWineListEntries(
+  uid: string,
+  listId: string
+): Promise<string[]> {
+  const safeListId = sanitizeFirestoreId(listId, "lst");
+  const entryPath = `wineLists/${safeListId}/entries`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, entryPath), where("ownerId", "==", uid), limit(2000))
+    );
+    return snap.docs.map((e) => e.id);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, entryPath);
+  }
+}
+
 export function subscribeUserWineLists(
   uid: string,
   onLists: (lists: CustomWineList[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
   const path = "wineLists";
-  const listsQuery = query(collection(db, path), where("ownerId", "==", uid));
-  const entryUnsubs = new Map<string, Unsubscribe>();
+  const listsQuery = query(collection(db, path), where("ownerId", "==", uid), limit(100));
   const listHeaders = new Map<string, Omit<CustomWineList, "wineIds">>();
   const listEntries = new Map<string, string[]>();
+  let disposed = false;
 
   const emit = () => {
+    if (disposed) return;
     const merged: CustomWineList[] = Array.from(listHeaders.values()).map((h) => ({
       ...h,
       wineIds: listEntries.get(h.id) ?? [],
@@ -1371,6 +1628,7 @@ export function subscribeUserWineLists(
     listsQuery,
     (snapshot) => {
       const currentIds = new Set<string>();
+      const idsToRefresh: string[] = [];
 
       for (const docSnap of snapshot.docs) {
         const data = docSnap.data() as Record<string, unknown>;
@@ -1384,42 +1642,42 @@ export function subscribeUserWineLists(
           createdAt: timestampToIso(data.createdAt),
           updatedAt: timestampToIso(data.updatedAt),
         });
-
-        if (!entryUnsubs.has(listId)) {
-          const entryPath = `wineLists/${listId}/entries`;
-          const entryQuery = query(collection(db, entryPath), where("ownerId", "==", uid));
-          const unsubEntry = subscribeResilientQuery(
-            entryQuery,
-            (entrySnap) => {
-              listEntries.set(
-                listId,
-                entrySnap.docs.map((e) => e.id)
-              );
-              emit();
-            },
-            (err) => {
-              try {
-                handleFirestoreError(err, OperationType.LIST, entryPath);
-              } catch (wrapped) {
-                if (onError && wrapped instanceof Error) onError(wrapped);
-              }
-            },
-            entryPath
-          );
-          entryUnsubs.set(listId, unsubEntry);
+        if (!listEntries.has(listId)) {
+          idsToRefresh.push(listId);
         }
       }
 
-      for (const [oldId, unsub] of entryUnsubs.entries()) {
+      for (const oldId of Array.from(listHeaders.keys())) {
         if (!currentIds.has(oldId)) {
-          unsub();
-          entryUnsubs.delete(oldId);
           listHeaders.delete(oldId);
           listEntries.delete(oldId);
         }
       }
 
       emit();
+
+      if (idsToRefresh.length > 0) {
+        void Promise.all(
+          idsToRefresh.map(async (listId) => {
+            try {
+              const entryPath = `wineLists/${listId}/entries`;
+              const entrySnap = await getDocs(
+                query(collection(db, entryPath), where("ownerId", "==", uid), limit(2000))
+              );
+              if (!disposed && listHeaders.has(listId)) {
+                listEntries.set(
+                  listId,
+                  entrySnap.docs.map((e) => e.id)
+                );
+              }
+            } catch {
+              // Keep existing cached entries if a single list fetch fails
+            }
+          })
+        ).then(() => {
+          emit();
+        });
+      }
     },
     (error) => {
       try {
@@ -1432,11 +1690,8 @@ export function subscribeUserWineLists(
   );
 
   return () => {
+    disposed = true;
     unsubRoot();
-    for (const unsub of entryUnsubs.values()) {
-      unsub();
-    }
-    entryUnsubs.clear();
   };
 }
 
@@ -1659,12 +1914,21 @@ function computeBackupChecksum(wines: WineItem[], lists: CustomWineList[]): stri
 export function subscribeUserBackups(
   uid: string,
   onData: (backups: BackupSnapshotSummary[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 30
 ): Unsubscribe {
   const path = "backups";
-  const q = query(collection(db, path), where("ownerId", "==", uid));
-  return subscribeResilientQuery(
-    q,
+  const safeLimit = Math.max(5, Math.min(100, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, path),
+    where("ownerId", "==", uid),
+    orderBy("createdAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const list: BackupSnapshotSummary[] = snapshot.docs.map((d) => {
         const data = d.data() as Record<string, unknown>;
@@ -2081,9 +2345,23 @@ export function downloadLocalJsonBackup(wines: WineItem[], lists: CustomWineList
 // ============================================================
 
 export const DEFAULT_PUBLIC_CATALOG_ID = "hermelinda";
+export const MAX_PUBLIC_CATALOGS_PER_OWNER = 2;
 export const PUBLIC_STORE_NAME = "Hermelinda – Almacén de vinos";
 export const DEFAULT_NTFY_TOPIC = "hermelinda-pedidos";
 export const DEFAULT_WHATSAPP_NUMBER = "+5492235246855";
+
+export function getSecondaryCatalogIdForOwner(uid: string): string {
+  const cleanUid = sanitizeFirestoreId(uid, "owner").slice(0, 16);
+  return `cat_${cleanUid}_2`;
+}
+
+export function getCatalogDisplaySlugSource(
+  catalog?: Pick<Partial<PublicCatalogSummary>, "storeName" | "catalogLabel"> | null
+): string {
+  const baseName = catalog?.storeName?.trim() || PUBLIC_STORE_NAME;
+  const label = catalog?.catalogLabel?.trim() || "";
+  return label ? `${baseName} ${label}` : baseName;
+}
 
 export function slugifyStoreName(storeName?: string): string {
   const normalized = (storeName || PUBLIC_STORE_NAME)
@@ -2237,6 +2515,51 @@ async function sanitizeLogoDataUrlInput(raw?: string): Promise<string> {
   return compressed;
 }
 
+async function sanitizeBannerDataUrlInput(raw?: string): Promise<string> {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  const compressed = await compressDataUrlForFirestore(trimmed, 140_000);
+  if (
+    !compressed ||
+    compressed.length > 180_000 ||
+    !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(compressed)
+  ) {
+    throw new Error(
+      "La imagen de portada es demasiado pesada o no tiene un formato válido (PNG, JPG o WEBP)."
+    );
+  }
+  return compressed;
+}
+
+function sanitizePriceTier(raw: unknown): PublicCatalogPriceTier {
+  return raw === "wholesale" ? "wholesale" : "retail";
+}
+
+function sanitizeAccentTheme(raw: unknown): PublicCatalogAccentTheme {
+  if (
+    raw === "emerald" ||
+    raw === "navy" ||
+    raw === "charcoal" ||
+    raw === "gold"
+  ) {
+    return raw;
+  }
+  return "burgundy";
+}
+
+function sanitizeCardLayout(raw: unknown): PublicCatalogCardLayout {
+  return raw === "compact" ? "compact" : "grid";
+}
+
+function sanitizeMinOrderUnits(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === "") return 0;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error("Ingresá una cantidad mínima válida (0 o mayor).");
+  }
+  return Math.min(10_000, Math.round(num));
+}
+
 function sanitizeNonNegativeShippingAmount(raw: unknown, fieldLabel: string): number {
   if (raw === undefined || raw === null || raw === "") return 0;
   const num = Number(raw);
@@ -2286,11 +2609,33 @@ function docToPublicCatalogSummary(
     Number.isFinite(rawFreeThreshold) && rawFreeThreshold >= 0
       ? Math.min(1_000_000_000, Math.round(rawFreeThreshold * 100) / 100)
       : 0;
+  const rawMinAmount = Number(data.minOrderAmount);
+  const minOrderAmount =
+    Number.isFinite(rawMinAmount) && rawMinAmount >= 0
+      ? Math.min(1_000_000_000, Math.round(rawMinAmount * 100) / 100)
+      : 0;
+  const rawMinUnits = Number(data.minOrderUnits);
+  const minOrderUnits =
+    Number.isFinite(rawMinUnits) && rawMinUnits >= 0
+      ? Math.min(10_000, Math.round(rawMinUnits))
+      : 0;
 
   return {
     catalogId: id,
     ownerId: typeof data.ownerId === "string" ? data.ownerId : undefined,
+    catalogLabel: typeof data.catalogLabel === "string" ? data.catalogLabel : "",
+    priceTier: sanitizePriceTier(data.priceTier),
     storeName: String(data.storeName || PUBLIC_STORE_NAME),
+    heroBadge: typeof data.heroBadge === "string" ? data.heroBadge : "",
+    heroSubtitle: typeof data.heroSubtitle === "string" ? data.heroSubtitle : "",
+    bannerDataUrl: typeof data.bannerDataUrl === "string" ? data.bannerDataUrl : "",
+    accentTheme: sanitizeAccentTheme(data.accentTheme),
+    cardLayout: sanitizeCardLayout(data.cardLayout),
+    showOutOfStock: data.showOutOfStock !== false,
+    showStockQty: data.showStockQty !== false,
+    applyPromotions: data.applyPromotions !== false,
+    minOrderAmount,
+    minOrderUnits,
     ntfyTopic: String(data.ntfyTopic || DEFAULT_NTFY_TOPIC),
     whatsappNumber: String(data.whatsappNumber || DEFAULT_WHATSAPP_NUMBER),
     shortUrl: typeof data.shortUrl === "string" ? data.shortUrl : "",
@@ -2314,9 +2659,27 @@ function docToPublicCatalogSummary(
   };
 }
 
-export function subscribeUserPublicCatalog(
+function sortOwnerPublicCatalogs(docs: PublicCatalogSummary[]): PublicCatalogSummary[] {
+  return [...docs].sort((a, b) => {
+    if (a.catalogId === DEFAULT_PUBLIC_CATALOG_ID && b.catalogId !== DEFAULT_PUBLIC_CATALOG_ID) {
+      return -1;
+    }
+    if (b.catalogId === DEFAULT_PUBLIC_CATALOG_ID && a.catalogId !== DEFAULT_PUBLIC_CATALOG_ID) {
+      return 1;
+    }
+    const aSecondary = a.catalogId.endsWith("_2") ? 1 : 0;
+    const bSecondary = b.catalogId.endsWith("_2") ? 1 : 0;
+    if (aSecondary !== bSecondary) return aSecondary - bSecondary;
+    const aMs = Date.parse(a.publishedAt || "") || 0;
+    const bMs = Date.parse(b.publishedAt || "") || 0;
+    if (aMs !== bMs) return aMs - bMs;
+    return a.catalogId.localeCompare(b.catalogId);
+  });
+}
+
+export function subscribeUserPublicCatalogs(
   uid: string,
-  onData: (catalog: PublicCatalogSummary | null) => void,
+  onData: (catalogs: PublicCatalogSummary[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe {
   const path = "publicCatalogs";
@@ -2326,19 +2689,19 @@ export function subscribeUserPublicCatalog(
     (snapshot) => {
       if (snapshot.empty) {
         notePublishedCatalogIdsForOwner(uid, []);
-        onData(null);
+        onData([]);
         return;
       }
-      const docs = snapshot.docs.map((d) =>
-        docToPublicCatalogSummary(d.id, d.data() as Record<string, unknown>)
+      const docs = sortOwnerPublicCatalogs(
+        snapshot.docs.map((d) =>
+          docToPublicCatalogSummary(d.id, d.data() as Record<string, unknown>)
+        )
       );
       notePublishedCatalogIdsForOwner(
         uid,
         docs.map((d) => d.catalogId)
       );
-      const preferred =
-        docs.find((d) => d.catalogId === DEFAULT_PUBLIC_CATALOG_ID) ?? docs[0];
-      onData(preferred);
+      onData(docs);
     },
     (error) => {
       try {
@@ -2351,33 +2714,102 @@ export function subscribeUserPublicCatalog(
   );
 }
 
-async function resolveOwnerCatalogId(uid: string): Promise<{
+export function subscribeUserPublicCatalog(
+  uid: string,
+  onData: (catalog: PublicCatalogSummary | null) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  return subscribeUserPublicCatalogs(
+    uid,
+    (catalogs) => onData(catalogs[0] ?? null),
+    onError
+  );
+}
+
+type ResolvedCatalogSettings = {
+  catalogLabel: string;
+  priceTier: PublicCatalogPriceTier;
+  storeName: string;
+  heroBadge: string;
+  heroSubtitle: string;
+  bannerDataUrl: string;
+  accentTheme: PublicCatalogAccentTheme;
+  cardLayout: PublicCatalogCardLayout;
+  showOutOfStock: boolean;
+  showStockQty: boolean;
+  applyPromotions: boolean;
+  minOrderAmount: number;
+  minOrderUnits: number;
+  ntfyTopic: string;
+  whatsappNumber: string;
+  shortUrl: string;
+  shortUrlAlias: string;
+  logoDataUrl: string;
+  logoUrl: string;
+  storeAddress: string;
+  googleMapsUrl: string;
+  instagramUrl: string;
+  storeInfoText: string;
+  defaultShippingCost: number;
+  freeShippingEnabled: boolean;
+  freeShippingThreshold: number;
+  shippingZones: ShippingZone[];
+};
+
+async function resolveOwnerCatalogId(
+  uid: string,
+  requestedCatalogId?: string
+): Promise<{
   catalogId: string;
   headerExists: boolean;
   existingPublishedAt?: string;
-  existingSettings?: {
-    storeName: string;
-    ntfyTopic: string;
-    whatsappNumber: string;
-    shortUrl: string;
-    shortUrlAlias: string;
-    logoDataUrl: string;
-    logoUrl: string;
-    storeAddress: string;
-    googleMapsUrl: string;
-    instagramUrl: string;
-    storeInfoText: string;
-    defaultShippingCost: number;
-    freeShippingEnabled: boolean;
-    freeShippingThreshold: number;
-    shippingZones: ShippingZone[];
+  existingSummaryMeta?: {
+    sourceListId: string;
+    sourceListName: string;
+    itemCount: number;
+    published: boolean;
   };
+  existingSettings?: ResolvedCatalogSettings;
+  templateSettings?: ResolvedCatalogSettings;
 }> {
-  const extractSettings = (d: Record<string, unknown>) => {
+  const extractMeta = (d: Record<string, unknown>) => ({
+    sourceListId: typeof d.sourceListId === "string" && d.sourceListId ? d.sourceListId : "all",
+    sourceListName:
+      typeof d.sourceListName === "string" && d.sourceListName
+        ? d.sourceListName
+        : "Listado publicado",
+    itemCount:
+      typeof d.itemCount === "number" && Number.isFinite(d.itemCount)
+        ? Math.max(0, Math.round(d.itemCount))
+        : 0,
+    published: Boolean(d.published),
+  });
+
+  const extractSettings = (d: Record<string, unknown>): ResolvedCatalogSettings => {
     const rawDefaultShipping = Number(d.defaultShippingCost);
     const rawFreeThreshold = Number(d.freeShippingThreshold);
+    const rawMinAmount = Number(d.minOrderAmount);
+    const rawMinUnits = Number(d.minOrderUnits);
     return {
+      catalogLabel: typeof d.catalogLabel === "string" ? d.catalogLabel.trim().slice(0, 60) : "",
+      priceTier: sanitizePriceTier(d.priceTier),
       storeName: clampString(d.storeName, 120) || PUBLIC_STORE_NAME,
+      heroBadge: typeof d.heroBadge === "string" ? d.heroBadge.trim().slice(0, 60) : "",
+      heroSubtitle: typeof d.heroSubtitle === "string" ? d.heroSubtitle.trim().slice(0, 200) : "",
+      bannerDataUrl: typeof d.bannerDataUrl === "string" ? d.bannerDataUrl : "",
+      accentTheme: sanitizeAccentTheme(d.accentTheme),
+      cardLayout: sanitizeCardLayout(d.cardLayout),
+      showOutOfStock: d.showOutOfStock !== false,
+      showStockQty: d.showStockQty !== false,
+      applyPromotions: d.applyPromotions !== false,
+      minOrderAmount:
+        Number.isFinite(rawMinAmount) && rawMinAmount >= 0
+          ? Math.min(1_000_000_000, Math.round(rawMinAmount * 100) / 100)
+          : 0,
+      minOrderUnits:
+        Number.isFinite(rawMinUnits) && rawMinUnits >= 0
+          ? Math.min(10_000, Math.round(rawMinUnits))
+          : 0,
       ntfyTopic: sanitizeNtfyTopicInput(String(d.ntfyTopic || "")) || DEFAULT_NTFY_TOPIC,
       whatsappNumber:
         sanitizeWhatsAppInput(String(d.whatsappNumber || "")) || DEFAULT_WHATSAPP_NUMBER,
@@ -2406,42 +2838,108 @@ async function resolveOwnerCatalogId(uid: string): Promise<{
     };
   };
 
-  const defaultSnap = await getDoc(doc(db, "publicCatalogs", DEFAULT_PUBLIC_CATALOG_ID));
-  if (!defaultSnap.exists() || defaultSnap.data()?.ownerId === uid) {
-    const d = (defaultSnap.data() as Record<string, unknown> | undefined) ?? {};
-    if (defaultSnap.exists()) {
+  const userListSnap = await getDocs(
+    query(collection(db, "publicCatalogs"), where("ownerId", "==", uid), limit(5))
+  );
+  const ownedMap = new Map<string, Record<string, unknown>>();
+  for (const docSnap of userListSnap.docs) {
+    ownedMap.set(docSnap.id, docSnap.data() as Record<string, unknown>);
+  }
+  const ownedPrimaryId =
+    Array.from(ownedMap.keys()).find((id) => id === DEFAULT_PUBLIC_CATALOG_ID) ??
+    Array.from(ownedMap.keys()).find((id) => !id.endsWith("_2")) ??
+    Array.from(ownedMap.keys())[0];
+  const primaryTemplate = ownedPrimaryId
+    ? extractSettings(ownedMap.get(ownedPrimaryId)!)
+    : undefined;
+
+  const cleanRequestedId = requestedCatalogId?.trim()
+    ? sanitizeFirestoreId(requestedCatalogId, "")
+    : "";
+
+  if (cleanRequestedId) {
+    const ownedData = ownedMap.get(cleanRequestedId);
+    if (ownedData) {
       return {
-        catalogId: DEFAULT_PUBLIC_CATALOG_ID,
+        catalogId: cleanRequestedId,
+        headerExists: true,
+        existingPublishedAt: timestampToIso(ownedData.publishedAt),
+        existingSummaryMeta: extractMeta(ownedData),
+        existingSettings: extractSettings(ownedData),
+      };
+    }
+
+    if (ownedMap.size >= MAX_PUBLIC_CATALOGS_PER_OWNER) {
+      throw new Error("Ya alcanzaste el máximo de 2 catálogos públicos por comercio.");
+    }
+
+    const reqSnap = await getDoc(doc(db, "publicCatalogs", cleanRequestedId));
+    if (!reqSnap.exists()) {
+      return {
+        catalogId: cleanRequestedId,
+        headerExists: false,
+        templateSettings: primaryTemplate,
+      };
+    }
+    if (reqSnap.data()?.ownerId === uid) {
+      const d = reqSnap.data() as Record<string, unknown>;
+      return {
+        catalogId: cleanRequestedId,
         headerExists: true,
         existingPublishedAt: timestampToIso(d.publishedAt),
+        existingSummaryMeta: extractMeta(d),
         existingSettings: extractSettings(d),
       };
     }
+
+    const secondaryId = getSecondaryCatalogIdForOwner(uid);
+    const secSnap = await getDoc(doc(db, "publicCatalogs", secondaryId));
+    if (!secSnap.exists()) {
+      return {
+        catalogId: secondaryId,
+        headerExists: false,
+        templateSettings: primaryTemplate,
+      };
+    }
+    if (secSnap.data()?.ownerId === uid) {
+      const sd = secSnap.data() as Record<string, unknown>;
+      return {
+        catalogId: secondaryId,
+        headerExists: true,
+        existingPublishedAt: timestampToIso(sd.publishedAt),
+        existingSummaryMeta: extractMeta(sd),
+        existingSettings: extractSettings(sd),
+      };
+    }
+    throw new Error("El identificador de catálogo solicitado ya pertenece a otro comercio.");
   }
 
-  const userListSnap = await getDocs(
-    query(collection(db, "publicCatalogs"), where("ownerId", "==", uid))
-  );
-  if (!userListSnap.empty) {
-    const existingHermelinda = userListSnap.docs.find(
-      (d) => d.id === DEFAULT_PUBLIC_CATALOG_ID
-    );
-    const chosen = existingHermelinda ?? userListSnap.docs[0];
-    const d = chosen.data() as Record<string, unknown>;
+  if (ownedPrimaryId) {
+    const d = ownedMap.get(ownedPrimaryId)!;
     return {
-      catalogId: chosen.id,
+      catalogId: ownedPrimaryId,
       headerExists: true,
       existingPublishedAt: timestampToIso(d.publishedAt),
+      existingSummaryMeta: extractMeta(d),
       existingSettings: extractSettings(d),
     };
   }
 
+  const defaultSnap = await getDoc(doc(db, "publicCatalogs", DEFAULT_PUBLIC_CATALOG_ID));
   if (!defaultSnap.exists()) {
     return {
       catalogId: DEFAULT_PUBLIC_CATALOG_ID,
       headerExists: false,
-      existingPublishedAt: undefined,
-      existingSettings: undefined,
+    };
+  }
+  if (defaultSnap.data()?.ownerId === uid) {
+    const d = defaultSnap.data() as Record<string, unknown>;
+    return {
+      catalogId: DEFAULT_PUBLIC_CATALOG_ID,
+      headerExists: true,
+      existingPublishedAt: timestampToIso(d.publishedAt),
+      existingSummaryMeta: extractMeta(d),
+      existingSettings: extractSettings(d),
     };
   }
 
@@ -2454,6 +2952,7 @@ async function resolveOwnerCatalogId(uid: string): Promise<{
     existingPublishedAt: fallbackSnap.exists()
       ? timestampToIso(fd.publishedAt)
       : undefined,
+    existingSummaryMeta: fallbackSnap.exists() ? extractMeta(fd) : undefined,
     existingSettings: fallbackSnap.exists() ? extractSettings(fd) : undefined,
   };
 }
@@ -2461,7 +2960,20 @@ async function resolveOwnerCatalogId(uid: string): Promise<{
 export async function savePublicStorefrontSettings(
   uid: string,
   input: {
+    catalogId?: string;
+    catalogLabel?: string;
+    priceTier?: PublicCatalogPriceTier;
     storeName: string;
+    heroBadge?: string;
+    heroSubtitle?: string;
+    bannerDataUrl?: string;
+    accentTheme?: PublicCatalogAccentTheme;
+    cardLayout?: PublicCatalogCardLayout;
+    showOutOfStock?: boolean;
+    showStockQty?: boolean;
+    applyPromotions?: boolean;
+    minOrderAmount?: number;
+    minOrderUnits?: number;
     ntfyTopic: string;
     whatsappNumber: string;
     shortUrl?: string;
@@ -2499,6 +3011,35 @@ export async function savePublicStorefrontSettings(
     input.shortUrlAlias !== undefined
       ? sanitizeShortUrlAlias(input.shortUrlAlias)
       : undefined;
+
+  const cleanCatalogLabel =
+    input.catalogLabel !== undefined ? clampString(input.catalogLabel, 60) : undefined;
+  const cleanPriceTier =
+    input.priceTier !== undefined ? sanitizePriceTier(input.priceTier) : undefined;
+  const cleanHeroBadge =
+    input.heroBadge !== undefined ? clampString(input.heroBadge, 60) : undefined;
+  const cleanHeroSubtitle =
+    input.heroSubtitle !== undefined ? clampString(input.heroSubtitle, 200) : undefined;
+  const cleanBannerDataUrl =
+    input.bannerDataUrl !== undefined
+      ? await sanitizeBannerDataUrlInput(input.bannerDataUrl)
+      : undefined;
+  const cleanAccentTheme =
+    input.accentTheme !== undefined ? sanitizeAccentTheme(input.accentTheme) : undefined;
+  const cleanCardLayout =
+    input.cardLayout !== undefined ? sanitizeCardLayout(input.cardLayout) : undefined;
+  const cleanShowOutOfStock =
+    input.showOutOfStock !== undefined ? Boolean(input.showOutOfStock) : undefined;
+  const cleanShowStockQty =
+    input.showStockQty !== undefined ? Boolean(input.showStockQty) : undefined;
+  const cleanApplyPromotions =
+    input.applyPromotions !== undefined ? Boolean(input.applyPromotions) : undefined;
+  const cleanMinOrderAmount =
+    input.minOrderAmount !== undefined
+      ? sanitizeNonNegativeShippingAmount(input.minOrderAmount, "el monto mínimo de compra")
+      : undefined;
+  const cleanMinOrderUnits =
+    input.minOrderUnits !== undefined ? sanitizeMinOrderUnits(input.minOrderUnits) : undefined;
 
   const cleanLogoUrl =
     input.logoUrl !== undefined
@@ -2543,9 +3084,59 @@ export async function savePublicStorefrontSettings(
       : undefined;
 
   try {
-    const { catalogId, headerExists, existingPublishedAt, existingSettings } =
-      await resolveOwnerCatalogId(uid);
+    const {
+      catalogId,
+      headerExists,
+      existingPublishedAt,
+      existingSummaryMeta,
+      existingSettings,
+      templateSettings,
+    } = await resolveOwnerCatalogId(uid, input.catalogId);
     const headerRef = doc(db, "publicCatalogs", catalogId);
+    const baseSettings = existingSettings ?? templateSettings;
+
+    const nextCatalogLabel =
+      cleanCatalogLabel !== undefined
+        ? cleanCatalogLabel
+        : existingSettings?.catalogLabel || "";
+    const nextPriceTier =
+      cleanPriceTier !== undefined
+        ? cleanPriceTier
+        : existingSettings?.priceTier || "retail";
+    const nextHeroBadge =
+      cleanHeroBadge !== undefined ? cleanHeroBadge : existingSettings?.heroBadge || "";
+    const nextHeroSubtitle =
+      cleanHeroSubtitle !== undefined ? cleanHeroSubtitle : existingSettings?.heroSubtitle || "";
+    const nextBannerDataUrl =
+      cleanBannerDataUrl !== undefined
+        ? cleanBannerDataUrl
+        : existingSettings?.bannerDataUrl || "";
+    const nextAccentTheme =
+      cleanAccentTheme !== undefined
+        ? cleanAccentTheme
+        : existingSettings?.accentTheme || "burgundy";
+    const nextCardLayout =
+      cleanCardLayout !== undefined ? cleanCardLayout : existingSettings?.cardLayout || "grid";
+    const nextShowOutOfStock =
+      cleanShowOutOfStock !== undefined
+        ? cleanShowOutOfStock
+        : existingSettings?.showOutOfStock ?? true;
+    const nextShowStockQty =
+      cleanShowStockQty !== undefined
+        ? cleanShowStockQty
+        : existingSettings?.showStockQty ?? true;
+    const nextApplyPromotions =
+      cleanApplyPromotions !== undefined
+        ? cleanApplyPromotions
+        : existingSettings?.applyPromotions ?? true;
+    const nextMinOrderAmount =
+      cleanMinOrderAmount !== undefined
+        ? cleanMinOrderAmount
+        : existingSettings?.minOrderAmount ?? 0;
+    const nextMinOrderUnits =
+      cleanMinOrderUnits !== undefined
+        ? cleanMinOrderUnits
+        : existingSettings?.minOrderUnits ?? 0;
 
     const nextShortUrl =
       cleanShortUrl !== undefined ? cleanShortUrl : existingSettings?.shortUrl || "";
@@ -2554,39 +3145,51 @@ export async function savePublicStorefrontSettings(
         ? cleanShortUrlAlias
         : existingSettings?.shortUrlAlias || "";
     const nextLogoDataUrl =
-      cleanLogoDataUrl !== undefined ? cleanLogoDataUrl : existingSettings?.logoDataUrl || "";
+      cleanLogoDataUrl !== undefined ? cleanLogoDataUrl : baseSettings?.logoDataUrl || "";
     const nextLogoUrl =
-      cleanLogoUrl !== undefined ? cleanLogoUrl : existingSettings?.logoUrl || "";
+      cleanLogoUrl !== undefined ? cleanLogoUrl : baseSettings?.logoUrl || "";
     const nextStoreAddress =
-      cleanStoreAddress !== undefined ? cleanStoreAddress : existingSettings?.storeAddress || "";
+      cleanStoreAddress !== undefined ? cleanStoreAddress : baseSettings?.storeAddress || "";
     const nextGoogleMapsUrl =
       cleanGoogleMapsUrl !== undefined
         ? cleanGoogleMapsUrl
-        : existingSettings?.googleMapsUrl || "";
+        : baseSettings?.googleMapsUrl || "";
     const nextInstagramUrl =
       cleanInstagramUrl !== undefined
         ? cleanInstagramUrl
-        : existingSettings?.instagramUrl || "";
+        : baseSettings?.instagramUrl || "";
     const nextStoreInfoText =
       cleanStoreInfoText !== undefined
         ? cleanStoreInfoText
-        : existingSettings?.storeInfoText || "";
+        : baseSettings?.storeInfoText || "";
     const nextDefaultShippingCost =
       cleanDefaultShippingCost !== undefined
         ? cleanDefaultShippingCost
-        : existingSettings?.defaultShippingCost ?? 0;
+        : baseSettings?.defaultShippingCost ?? 0;
     const nextFreeShippingEnabled =
       cleanFreeShippingEnabled !== undefined
         ? cleanFreeShippingEnabled
-        : existingSettings?.freeShippingEnabled ?? false;
+        : baseSettings?.freeShippingEnabled ?? false;
     const nextFreeShippingThreshold =
       cleanFreeShippingThreshold !== undefined
         ? cleanFreeShippingThreshold
-        : existingSettings?.freeShippingThreshold ?? 0;
+        : baseSettings?.freeShippingThreshold ?? 0;
 
     if (headerExists) {
       const updatePayload: Record<string, unknown> = {
         storeName,
+        catalogLabel: nextCatalogLabel,
+        priceTier: nextPriceTier,
+        heroBadge: nextHeroBadge,
+        heroSubtitle: nextHeroSubtitle,
+        bannerDataUrl: nextBannerDataUrl,
+        accentTheme: nextAccentTheme,
+        cardLayout: nextCardLayout,
+        showOutOfStock: nextShowOutOfStock,
+        showStockQty: nextShowStockQty,
+        applyPromotions: nextApplyPromotions,
+        minOrderAmount: nextMinOrderAmount,
+        minOrderUnits: nextMinOrderUnits,
         ntfyTopic,
         whatsappNumber,
         logoDataUrl: nextLogoDataUrl,
@@ -2607,19 +3210,24 @@ export async function savePublicStorefrontSettings(
         updatePayload.shortUrlAlias = cleanShortUrlAlias;
       }
       await updateDoc(headerRef, updatePayload);
-      const updatedSnap = await getDoc(headerRef);
-      if (updatedSnap.exists()) {
-        return docToPublicCatalogSummary(
-          catalogId,
-          updatedSnap.data() as Record<string, unknown>
-        );
-      }
     } else {
       const batch = writeBatch(db);
       batch.set(headerRef, {
         id: catalogId,
         ownerId: uid,
         storeName,
+        catalogLabel: nextCatalogLabel,
+        priceTier: nextPriceTier,
+        heroBadge: nextHeroBadge,
+        heroSubtitle: nextHeroSubtitle,
+        bannerDataUrl: nextBannerDataUrl,
+        accentTheme: nextAccentTheme,
+        cardLayout: nextCardLayout,
+        showOutOfStock: nextShowOutOfStock,
+        showStockQty: nextShowStockQty,
+        applyPromotions: nextApplyPromotions,
+        minOrderAmount: nextMinOrderAmount,
+        minOrderUnits: nextMinOrderUnits,
         ntfyTopic,
         whatsappNumber,
         shortUrl: nextShortUrl,
@@ -2633,7 +3241,7 @@ export async function savePublicStorefrontSettings(
         defaultShippingCost: nextDefaultShippingCost,
         freeShippingEnabled: nextFreeShippingEnabled,
         freeShippingThreshold: nextFreeShippingThreshold,
-        shippingZones: [],
+        shippingZones: baseSettings?.shippingZones ?? [],
         sourceListId: "all",
         sourceListName: "Sin publicar",
         itemCount: 0,
@@ -2648,7 +3256,19 @@ export async function savePublicStorefrontSettings(
     return {
       catalogId,
       ownerId: uid,
+      catalogLabel: nextCatalogLabel,
+      priceTier: nextPriceTier,
       storeName,
+      heroBadge: nextHeroBadge,
+      heroSubtitle: nextHeroSubtitle,
+      bannerDataUrl: nextBannerDataUrl,
+      accentTheme: nextAccentTheme,
+      cardLayout: nextCardLayout,
+      showOutOfStock: nextShowOutOfStock,
+      showStockQty: nextShowStockQty,
+      applyPromotions: nextApplyPromotions,
+      minOrderAmount: nextMinOrderAmount,
+      minOrderUnits: nextMinOrderUnits,
       ntfyTopic,
       whatsappNumber,
       shortUrl: nextShortUrl,
@@ -2662,11 +3282,13 @@ export async function savePublicStorefrontSettings(
       defaultShippingCost: nextDefaultShippingCost,
       freeShippingEnabled: nextFreeShippingEnabled,
       freeShippingThreshold: nextFreeShippingThreshold,
-      shippingZones: existingSettings?.shippingZones ?? [],
-      sourceListId: "all",
-      sourceListName: headerExists ? "Listado publicado" : "Sin publicar",
-      itemCount: 0,
-      published: false,
+      shippingZones: baseSettings?.shippingZones ?? [],
+      sourceListId: existingSummaryMeta?.sourceListId ?? "all",
+      sourceListName:
+        existingSummaryMeta?.sourceListName ??
+        (headerExists ? "Listado publicado" : "Sin publicar"),
+      itemCount: existingSummaryMeta?.itemCount ?? 0,
+      published: existingSummaryMeta?.published ?? false,
       publishedAt: existingPublishedAt || nowIso,
       updatedAt: nowIso,
     };
@@ -2679,9 +3301,12 @@ export async function savePublicStorefrontSettings(
         error.message.includes("enlace corto") ||
         error.message.includes("URL del logo") ||
         error.message.includes("archivo del logo") ||
+        error.message.includes("imagen de portada") ||
         error.message.includes("Google Maps") ||
         error.message.includes("Instagram") ||
-        error.message.includes("Ingresá un valor válido"))
+        error.message.includes("Ingresá un valor válido") ||
+        error.message.includes("Ingresá una cantidad mínima") ||
+        error.message.includes("máximo de 2 catálogos"))
     ) {
       throw error;
     }
@@ -2691,49 +3316,62 @@ export async function savePublicStorefrontSettings(
 
 export async function savePublicCatalogShippingZones(
   uid: string,
-  zones: ShippingZone[]
+  zones: ShippingZone[],
+  requestedCatalogId?: string
 ): Promise<PublicCatalogSummary> {
   const cleanZones = parseShippingZonesFromDoc(zones);
   try {
-    const { catalogId, headerExists, existingPublishedAt, existingSettings } =
-      await resolveOwnerCatalogId(uid);
+    const {
+      catalogId,
+      headerExists,
+      existingPublishedAt,
+      existingSummaryMeta,
+      existingSettings,
+      templateSettings,
+    } = await resolveOwnerCatalogId(uid, requestedCatalogId);
     const headerRef = doc(db, "publicCatalogs", catalogId);
+    const baseSettings = existingSettings ?? templateSettings;
 
     if (headerExists) {
       await updateDoc(headerRef, {
         shippingZones: cleanZones,
         updatedAt: serverTimestamp(),
       });
-      const updatedSnap = await getDoc(headerRef);
-      if (updatedSnap.exists()) {
-        return docToPublicCatalogSummary(
-          catalogId,
-          updatedSnap.data() as Record<string, unknown>
-        );
-      }
     } else {
-      const storeName = existingSettings?.storeName || PUBLIC_STORE_NAME;
-      const ntfyTopic = existingSettings?.ntfyTopic || DEFAULT_NTFY_TOPIC;
+      const storeName = baseSettings?.storeName || PUBLIC_STORE_NAME;
+      const ntfyTopic = baseSettings?.ntfyTopic || DEFAULT_NTFY_TOPIC;
       const whatsappNumber =
-        existingSettings?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER;
+        baseSettings?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER;
       const batch = writeBatch(db);
       batch.set(headerRef, {
         id: catalogId,
         ownerId: uid,
         storeName,
+        catalogLabel: existingSettings?.catalogLabel || "",
+        priceTier: existingSettings?.priceTier || "retail",
+        heroBadge: existingSettings?.heroBadge || "",
+        heroSubtitle: existingSettings?.heroSubtitle || "",
+        bannerDataUrl: existingSettings?.bannerDataUrl || "",
+        accentTheme: existingSettings?.accentTheme || "burgundy",
+        cardLayout: existingSettings?.cardLayout || "grid",
+        showOutOfStock: existingSettings?.showOutOfStock ?? true,
+        showStockQty: existingSettings?.showStockQty ?? true,
+        applyPromotions: existingSettings?.applyPromotions ?? true,
+        minOrderAmount: existingSettings?.minOrderAmount ?? 0,
+        minOrderUnits: existingSettings?.minOrderUnits ?? 0,
         ntfyTopic,
         whatsappNumber,
         shortUrl: existingSettings?.shortUrl || "",
         shortUrlAlias: existingSettings?.shortUrlAlias || "",
-        logoDataUrl: existingSettings?.logoDataUrl || "",
-        logoUrl: existingSettings?.logoUrl || "",
-        storeAddress: existingSettings?.storeAddress || "",
-        googleMapsUrl: existingSettings?.googleMapsUrl || "",
-        instagramUrl: existingSettings?.instagramUrl || "",
-        storeInfoText: existingSettings?.storeInfoText || "",
-        defaultShippingCost: existingSettings?.defaultShippingCost ?? 0,
-        freeShippingEnabled: existingSettings?.freeShippingEnabled ?? false,
-        freeShippingThreshold: existingSettings?.freeShippingThreshold ?? 0,
+        logoDataUrl: baseSettings?.logoDataUrl || "",
+        logoUrl: baseSettings?.logoUrl || "",
+        storeAddress: baseSettings?.storeAddress || "",
+        googleMapsUrl: baseSettings?.googleMapsUrl || "",
+        instagramUrl: baseSettings?.instagramUrl || "",
+        storeInfoText: baseSettings?.storeInfoText || "",
+        defaultShippingCost: baseSettings?.defaultShippingCost ?? 0,
+        freeShippingEnabled: baseSettings?.freeShippingEnabled ?? false,
+        freeShippingThreshold: baseSettings?.freeShippingThreshold ?? 0,
         shippingZones: cleanZones,
         sourceListId: "all",
         sourceListName: "Sin publicar",
@@ -2743,60 +3381,196 @@ export async function savePublicCatalogShippingZones(
         updatedAt: serverTimestamp(),
       });
       await batch.commit();
-      const nowIso = new Date().toISOString();
-      return {
-        catalogId,
-        ownerId: uid,
-        storeName,
-        ntfyTopic,
-        whatsappNumber,
-        shortUrl: existingSettings?.shortUrl || "",
-        shortUrlAlias: existingSettings?.shortUrlAlias || "",
-        logoDataUrl: existingSettings?.logoDataUrl || "",
-        logoUrl: existingSettings?.logoUrl || "",
-        storeAddress: existingSettings?.storeAddress || "",
-        googleMapsUrl: existingSettings?.googleMapsUrl || "",
-        instagramUrl: existingSettings?.instagramUrl || "",
-        storeInfoText: existingSettings?.storeInfoText || "",
-        defaultShippingCost: existingSettings?.defaultShippingCost ?? 0,
-        freeShippingEnabled: existingSettings?.freeShippingEnabled ?? false,
-        freeShippingThreshold: existingSettings?.freeShippingThreshold ?? 0,
-        shippingZones: cleanZones,
-        sourceListId: "all",
-        sourceListName: "Sin publicar",
-        itemCount: 0,
-        published: false,
-        publishedAt: existingPublishedAt || nowIso,
-        updatedAt: nowIso,
-      };
     }
 
     const nowIso = new Date().toISOString();
     return {
       catalogId,
       ownerId: uid,
-      storeName: existingSettings?.storeName || PUBLIC_STORE_NAME,
-      ntfyTopic: existingSettings?.ntfyTopic || DEFAULT_NTFY_TOPIC,
-      whatsappNumber: existingSettings?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER,
-      logoDataUrl: existingSettings?.logoDataUrl || "",
-      logoUrl: existingSettings?.logoUrl || "",
-      storeAddress: existingSettings?.storeAddress || "",
-      googleMapsUrl: existingSettings?.googleMapsUrl || "",
-      instagramUrl: existingSettings?.instagramUrl || "",
-      storeInfoText: existingSettings?.storeInfoText || "",
-      defaultShippingCost: existingSettings?.defaultShippingCost ?? 0,
-      freeShippingEnabled: existingSettings?.freeShippingEnabled ?? false,
-      freeShippingThreshold: existingSettings?.freeShippingThreshold ?? 0,
+      catalogLabel: existingSettings?.catalogLabel || "",
+      priceTier: existingSettings?.priceTier || "retail",
+      storeName: baseSettings?.storeName || PUBLIC_STORE_NAME,
+      heroBadge: existingSettings?.heroBadge || "",
+      heroSubtitle: existingSettings?.heroSubtitle || "",
+      bannerDataUrl: existingSettings?.bannerDataUrl || "",
+      accentTheme: existingSettings?.accentTheme || "burgundy",
+      cardLayout: existingSettings?.cardLayout || "grid",
+      showOutOfStock: existingSettings?.showOutOfStock ?? true,
+      showStockQty: existingSettings?.showStockQty ?? true,
+      applyPromotions: existingSettings?.applyPromotions ?? true,
+      minOrderAmount: existingSettings?.minOrderAmount ?? 0,
+      minOrderUnits: existingSettings?.minOrderUnits ?? 0,
+      ntfyTopic: baseSettings?.ntfyTopic || DEFAULT_NTFY_TOPIC,
+      whatsappNumber: baseSettings?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER,
+      shortUrl: existingSettings?.shortUrl || "",
+      shortUrlAlias: existingSettings?.shortUrlAlias || "",
+      logoDataUrl: baseSettings?.logoDataUrl || "",
+      logoUrl: baseSettings?.logoUrl || "",
+      storeAddress: baseSettings?.storeAddress || "",
+      googleMapsUrl: baseSettings?.googleMapsUrl || "",
+      instagramUrl: baseSettings?.instagramUrl || "",
+      storeInfoText: baseSettings?.storeInfoText || "",
+      defaultShippingCost: baseSettings?.defaultShippingCost ?? 0,
+      freeShippingEnabled: baseSettings?.freeShippingEnabled ?? false,
+      freeShippingThreshold: baseSettings?.freeShippingThreshold ?? 0,
       shippingZones: cleanZones,
-      sourceListId: "all",
-      sourceListName: "Listado publicado",
-      itemCount: 0,
-      published: false,
+      sourceListId: existingSummaryMeta?.sourceListId ?? "all",
+      sourceListName:
+        existingSummaryMeta?.sourceListName ??
+        (headerExists ? "Listado publicado" : "Sin publicar"),
+      itemCount: existingSummaryMeta?.itemCount ?? 0,
+      published: existingSummaryMeta?.published ?? false,
       publishedAt: existingPublishedAt || nowIso,
       updatedAt: nowIso,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, "publicCatalogs");
+  }
+}
+
+export async function createSecondaryPublicCatalog(
+  uid: string
+): Promise<PublicCatalogSummary> {
+  const secondaryId = getSecondaryCatalogIdForOwner(uid);
+  const {
+    catalogId,
+    headerExists,
+    existingPublishedAt,
+    existingSummaryMeta,
+    existingSettings,
+    templateSettings,
+  } = await resolveOwnerCatalogId(uid, secondaryId);
+
+  if (headerExists && existingSettings) {
+    return {
+      catalogId,
+      ownerId: uid,
+      ...existingSettings,
+      sourceListId: existingSummaryMeta?.sourceListId ?? "all",
+      sourceListName: existingSummaryMeta?.sourceListName ?? "Sin publicar",
+      itemCount: existingSummaryMeta?.itemCount ?? 0,
+      published: existingSummaryMeta?.published ?? false,
+      publishedAt: existingPublishedAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  return savePublicStorefrontSettings(uid, {
+    catalogId,
+    catalogLabel: "Mayorista",
+    priceTier: "wholesale",
+    storeName: templateSettings?.storeName || PUBLIC_STORE_NAME,
+    heroBadge: "Catálogo Mayorista",
+    heroSubtitle: "Lista de precios mayorista y compras por volumen.",
+    accentTheme: "navy",
+    cardLayout: "grid",
+    showOutOfStock: false,
+    showStockQty: true,
+    applyPromotions: true,
+    minOrderAmount: 0,
+    minOrderUnits: 0,
+    ntfyTopic: templateSettings?.ntfyTopic || DEFAULT_NTFY_TOPIC,
+    whatsappNumber: templateSettings?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER,
+    logoDataUrl: templateSettings?.logoDataUrl || "",
+    logoUrl: templateSettings?.logoUrl || "",
+    storeAddress: templateSettings?.storeAddress || "",
+    googleMapsUrl: templateSettings?.googleMapsUrl || "",
+    instagramUrl: templateSettings?.instagramUrl || "",
+    storeInfoText: templateSettings?.storeInfoText || "",
+    defaultShippingCost: templateSettings?.defaultShippingCost ?? 0,
+    freeShippingEnabled: templateSettings?.freeShippingEnabled ?? false,
+    freeShippingThreshold: templateSettings?.freeShippingThreshold ?? 0,
+  });
+}
+
+export async function setPublicCatalogPublishedState(
+  uid: string,
+  catalogId: string,
+  published: boolean
+): Promise<PublicCatalogSummary> {
+  const safeId = sanitizeFirestoreId(catalogId, DEFAULT_PUBLIC_CATALOG_ID);
+  const resolved = await resolveOwnerCatalogId(uid, safeId);
+  if (!resolved.headerExists || !resolved.existingSettings) {
+    throw new Error("Todavía no publicaste productos en este catálogo.");
+  }
+  if (published && (resolved.existingSummaryMeta?.itemCount ?? 0) === 0) {
+    throw new Error("Publicá al menos un listado de productos antes de poner en línea este catálogo.");
+  }
+  try {
+    await updateDoc(doc(db, "publicCatalogs", resolved.catalogId), {
+      published: Boolean(published),
+      updatedAt: serverTimestamp(),
+    });
+    const nowIso = new Date().toISOString();
+    return {
+      catalogId: resolved.catalogId,
+      ownerId: uid,
+      ...resolved.existingSettings,
+      sourceListId: resolved.existingSummaryMeta?.sourceListId ?? "all",
+      sourceListName: resolved.existingSummaryMeta?.sourceListName ?? "Listado publicado",
+      itemCount: resolved.existingSummaryMeta?.itemCount ?? 0,
+      published: Boolean(published),
+      publishedAt: resolved.existingPublishedAt || nowIso,
+      updatedAt: nowIso,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, "publicCatalogs");
+  }
+}
+
+export async function deleteSecondaryPublicCatalog(
+  uid: string,
+  catalogId: string
+): Promise<void> {
+  const safeId = sanitizeFirestoreId(catalogId, "");
+  if (!safeId || safeId === DEFAULT_PUBLIC_CATALOG_ID) {
+    throw new Error("No se puede eliminar el catálogo principal.");
+  }
+  try {
+    const ownedSnap = await getDocs(
+      query(collection(db, "publicCatalogs"), where("ownerId", "==", uid), limit(5))
+    );
+    const ownedIds = ownedSnap.docs.map((d) => d.id);
+    if (!ownedIds.includes(safeId)) {
+      return;
+    }
+    if (ownedIds.length <= 1) {
+      throw new Error("No podés eliminar el único catálogo configurado.");
+    }
+
+    // Delete items & promotions subcollections BEFORE header so subcollection delete rule's get() succeeds
+    const [itemsSnap, promosSnap] = await Promise.all([
+      getDocs(collection(db, "publicCatalogs", safeId, "items")),
+      getDocs(collection(db, "publicCatalogs", safeId, "promotions")),
+    ]);
+    const subRefs = [
+      ...itemsSnap.docs.map((d) => d.ref),
+      ...promosSnap.docs.map((d) => d.ref),
+    ];
+    for (let i = 0; i < subRefs.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const ref of subRefs.slice(i, i + 400)) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+    }
+
+    const headerBatch = writeBatch(db);
+    headerBatch.delete(doc(db, "publicCatalogs", safeId));
+    await headerBatch.commit();
+
+    const remainingIds = ownedIds.filter((id) => id !== safeId);
+    notePublishedCatalogIdsForOwner(uid, remainingIds);
+    const cache = publishedCatalogSyncCache.get(uid);
+    if (cache) {
+      cache.presentItemIdsByCatalog.delete(safeId);
+      cache.missingItemIdsByCatalog.delete(safeId);
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("catálogo")) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.DELETE, "publicCatalogs");
   }
 }
 
@@ -3047,30 +3821,82 @@ export function subscribePublicCatalogItems(
   );
 }
 
+export function resolveWinePriceForTier(
+  wine: WineItem,
+  tier: PublicCatalogPriceTier,
+  fallbackToRetail = true
+): number {
+  const retail =
+    typeof wine.precio === "number" && Number.isFinite(wine.precio) && wine.precio > 0
+      ? wine.precio
+      : 0;
+  if (tier === "wholesale") {
+    const wholesale =
+      typeof wine.precioMayorista === "number" &&
+      Number.isFinite(wine.precioMayorista) &&
+      wine.precioMayorista > 0
+        ? wine.precioMayorista
+        : 0;
+    if (wholesale > 0) return wholesale;
+    return fallbackToRetail ? retail : 0;
+  }
+  return retail;
+}
+
 export async function publishListToPublicCatalog(
   uid: string,
   input: {
+    catalogId?: string;
+    catalogLabel?: string;
+    priceTier?: PublicCatalogPriceTier;
+    fallbackToRetail?: boolean;
     listId: string;
     listName: string;
     wines: WineItem[];
   }
 ): Promise<PublicCatalogSummary> {
-  const pricedWines = input.wines.filter(
-    (w) => typeof w.precio === "number" && Number.isFinite(w.precio) && w.precio > 0
-  );
-  if (pricedWines.length === 0) {
-    throw new Error(
-      "El listado elegido no tiene productos con precio mayor a $0 para publicar."
-    );
-  }
-
   try {
-    const { catalogId, headerExists, existingPublishedAt, existingSettings } =
-      await resolveOwnerCatalogId(uid);
-    const activeStoreName = existingSettings?.storeName || PUBLIC_STORE_NAME;
-    const activeNtfyTopic = existingSettings?.ntfyTopic || DEFAULT_NTFY_TOPIC;
+    const {
+      catalogId,
+      headerExists,
+      existingPublishedAt,
+      existingSettings,
+      templateSettings,
+    } = await resolveOwnerCatalogId(uid, input.catalogId);
+    const baseSettings = existingSettings ?? templateSettings;
+    const effectivePriceTier: PublicCatalogPriceTier =
+      input.priceTier !== undefined
+        ? sanitizePriceTier(input.priceTier)
+        : existingSettings?.priceTier || "retail";
+    const fallbackToRetail = input.fallbackToRetail !== false;
+
+    const pricedEntries = input.wines
+      .map((w) => ({
+        wine: w,
+        resolvedPrice: resolveWinePriceForTier(w, effectivePriceTier, fallbackToRetail),
+        hasWholesale:
+          typeof w.precioMayorista === "number" &&
+          Number.isFinite(w.precioMayorista) &&
+          w.precioMayorista > 0,
+      }))
+      .filter((entry) => entry.resolvedPrice > 0);
+
+    if (pricedEntries.length === 0) {
+      throw new Error(
+        effectivePriceTier === "wholesale" && !fallbackToRetail
+          ? "El listado elegido no tiene productos con precio mayorista cargado para publicar."
+          : "El listado elegido no tiene productos con precio mayor a $0 para publicar."
+      );
+    }
+
+    const activeStoreName = baseSettings?.storeName || PUBLIC_STORE_NAME;
+    const activeCatalogLabel =
+      input.catalogLabel !== undefined
+        ? clampString(input.catalogLabel, 60)
+        : existingSettings?.catalogLabel || "";
+    const activeNtfyTopic = baseSettings?.ntfyTopic || DEFAULT_NTFY_TOPIC;
     const activeWhatsAppNumber =
-      existingSettings?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER;
+      baseSettings?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER;
     const activeShortUrl = existingSettings?.shortUrl || "";
     const activeShortUrlAlias = existingSettings?.shortUrlAlias || "";
     const safeSourceListId = clampString(input.listId || "all", 128) || "all";
@@ -3094,8 +3920,8 @@ export async function publishListToPublicCatalog(
       variants: WineVariant[];
     }> = [];
 
-    for (let i = 0; i < pricedWines.length; i++) {
-      const w = pricedWines[i];
+    for (let i = 0; i < pricedEntries.length; i++) {
+      const { wine: w, resolvedPrice, hasWholesale } = pricedEntries[i];
       const itemId = sanitizeFirestoreId(w.id, "item");
       const safeTipo: WineCategory = sanitizeArticleCategory(w.tipo, "Tinto");
       const displayImg = getDisplayImage(w);
@@ -3108,14 +3934,18 @@ export async function publishListToPublicCatalog(
           : "";
       const safePrice = Math.min(
         1_000_000_000,
-        Math.max(1, Math.round((w.precio ?? 0) * 100) / 100)
+        Math.max(1, Math.round(resolvedPrice * 100) / 100)
       );
       const safeStock = Math.min(
         100_000,
         Math.max(0, Math.round(Number(w.cantidad) || 0))
       );
+      const rawVariants =
+        effectivePriceTier === "wholesale" && hasWholesale && Array.isArray(w.variants)
+          ? w.variants.map((v) => ({ ...v, precio: undefined }))
+          : w.variants;
       const normalizedVariants = await normalizeVariantsForFirestore(
-        w.variants,
+        rawVariants,
         displayImg || imageDataUrl
       );
 
@@ -3198,6 +4028,8 @@ export async function publishListToPublicCatalog(
     if (headerExists) {
       firstBatch.update(headerRef, {
         storeName: activeStoreName,
+        catalogLabel: activeCatalogLabel,
+        priceTier: effectivePriceTier,
         ntfyTopic: activeNtfyTopic,
         whatsappNumber: activeWhatsAppNumber,
         shortUrl: activeShortUrl,
@@ -3213,20 +4045,32 @@ export async function publishListToPublicCatalog(
         id: catalogId,
         ownerId: uid,
         storeName: activeStoreName,
+        catalogLabel: activeCatalogLabel,
+        priceTier: effectivePriceTier,
+        heroBadge: existingSettings?.heroBadge || "",
+        heroSubtitle: existingSettings?.heroSubtitle || "",
+        bannerDataUrl: existingSettings?.bannerDataUrl || "",
+        accentTheme: existingSettings?.accentTheme || "burgundy",
+        cardLayout: existingSettings?.cardLayout || "grid",
+        showOutOfStock: existingSettings?.showOutOfStock ?? true,
+        showStockQty: existingSettings?.showStockQty ?? true,
+        applyPromotions: existingSettings?.applyPromotions ?? true,
+        minOrderAmount: existingSettings?.minOrderAmount ?? 0,
+        minOrderUnits: existingSettings?.minOrderUnits ?? 0,
         ntfyTopic: activeNtfyTopic,
         whatsappNumber: activeWhatsAppNumber,
         shortUrl: activeShortUrl,
         shortUrlAlias: activeShortUrlAlias,
-        logoDataUrl: existingSettings?.logoDataUrl || "",
-        logoUrl: existingSettings?.logoUrl || "",
-        storeAddress: existingSettings?.storeAddress || "",
-        googleMapsUrl: existingSettings?.googleMapsUrl || "",
-        instagramUrl: existingSettings?.instagramUrl || "",
-        storeInfoText: existingSettings?.storeInfoText || "",
-        defaultShippingCost: existingSettings?.defaultShippingCost ?? 0,
-        freeShippingEnabled: existingSettings?.freeShippingEnabled ?? false,
-        freeShippingThreshold: existingSettings?.freeShippingThreshold ?? 0,
-        shippingZones: existingSettings?.shippingZones ?? [],
+        logoDataUrl: baseSettings?.logoDataUrl || "",
+        logoUrl: baseSettings?.logoUrl || "",
+        storeAddress: baseSettings?.storeAddress || "",
+        googleMapsUrl: baseSettings?.googleMapsUrl || "",
+        instagramUrl: baseSettings?.instagramUrl || "",
+        storeInfoText: baseSettings?.storeInfoText || "",
+        defaultShippingCost: baseSettings?.defaultShippingCost ?? 0,
+        freeShippingEnabled: baseSettings?.freeShippingEnabled ?? false,
+        freeShippingThreshold: baseSettings?.freeShippingThreshold ?? 0,
+        shippingZones: baseSettings?.shippingZones ?? [],
         sourceListId: safeSourceListId,
         sourceListName: safeSourceListName,
         itemCount: preparedItems.length,
@@ -3343,21 +4187,33 @@ export async function publishListToPublicCatalog(
     const publishedSummary: PublicCatalogSummary = {
       catalogId,
       ownerId: uid,
+      catalogLabel: activeCatalogLabel,
+      priceTier: effectivePriceTier,
       storeName: activeStoreName,
+      heroBadge: existingSettings?.heroBadge || "",
+      heroSubtitle: existingSettings?.heroSubtitle || "",
+      bannerDataUrl: existingSettings?.bannerDataUrl || "",
+      accentTheme: existingSettings?.accentTheme || "burgundy",
+      cardLayout: existingSettings?.cardLayout || "grid",
+      showOutOfStock: existingSettings?.showOutOfStock ?? true,
+      showStockQty: existingSettings?.showStockQty ?? true,
+      applyPromotions: existingSettings?.applyPromotions ?? true,
+      minOrderAmount: existingSettings?.minOrderAmount ?? 0,
+      minOrderUnits: existingSettings?.minOrderUnits ?? 0,
       ntfyTopic: activeNtfyTopic,
       whatsappNumber: activeWhatsAppNumber,
       shortUrl: activeShortUrl,
       shortUrlAlias: activeShortUrlAlias,
-      logoDataUrl: existingSettings?.logoDataUrl || "",
-      logoUrl: existingSettings?.logoUrl || "",
-      storeAddress: existingSettings?.storeAddress || "",
-      googleMapsUrl: existingSettings?.googleMapsUrl || "",
-      instagramUrl: existingSettings?.instagramUrl || "",
-      storeInfoText: existingSettings?.storeInfoText || "",
-      defaultShippingCost: existingSettings?.defaultShippingCost ?? 0,
-      freeShippingEnabled: existingSettings?.freeShippingEnabled ?? false,
-      freeShippingThreshold: existingSettings?.freeShippingThreshold ?? 0,
-      shippingZones: existingSettings?.shippingZones ?? [],
+      logoDataUrl: baseSettings?.logoDataUrl || "",
+      logoUrl: baseSettings?.logoUrl || "",
+      storeAddress: baseSettings?.storeAddress || "",
+      googleMapsUrl: baseSettings?.googleMapsUrl || "",
+      instagramUrl: baseSettings?.instagramUrl || "",
+      storeInfoText: baseSettings?.storeInfoText || "",
+      defaultShippingCost: baseSettings?.defaultShippingCost ?? 0,
+      freeShippingEnabled: baseSettings?.freeShippingEnabled ?? false,
+      freeShippingThreshold: baseSettings?.freeShippingThreshold ?? 0,
+      shippingZones: baseSettings?.shippingZones ?? [],
       sourceListId: safeSourceListId,
       sourceListName: safeSourceListName,
       itemCount: preparedItems.length,
@@ -3368,7 +4224,11 @@ export async function publishListToPublicCatalog(
     void writePublicCatalogLocalSnapshot(catalogId, publishedSummary, preparedItems);
     return publishedSummary;
   } catch (error) {
-    if (error instanceof Error && error.message.includes("no tiene productos con precio")) {
+    if (
+      error instanceof Error &&
+      (error.message.includes("no tiene productos con precio") ||
+        error.message.includes("máximo de 2 catálogos"))
+    ) {
       throw error;
     }
     handleFirestoreError(error, OperationType.WRITE, "publicCatalogs");
@@ -3601,7 +4461,7 @@ export function parsePromoComboComponents(raw: unknown): OrderComboComponent[] {
       wineId: sanitizeFirestoreId(wineId, "item"),
       variantId: clampString(c.variantId, 128),
       nombre: clampString(c.nombre, 200) || "Producto",
-      variantLabel: clampString(c.variantLabel, 120),
+      variantLabel: cleanOrderVariantLabel(c.variantLabel),
       qty: Math.min(1000, Math.max(1, Math.round(Number(c.qty) || 1))),
     });
   }
@@ -3724,12 +4584,21 @@ function docToPosSale(docId: string, data: Record<string, unknown>): PosSale {
 export function subscribeUserPosSales(
   uid: string,
   onData: (sales: PosSale[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 250
 ): Unsubscribe {
   const path = "posSales";
-  const q = query(collection(db, path), where("ownerId", "==", uid));
-  return subscribeResilientQuery(
-    q,
+  const safeLimit = Math.max(20, Math.min(1000, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, path),
+    where("ownerId", "==", uid),
+    orderBy("createdAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const items = snapshot.docs.map((d) =>
         docToPosSale(d.id, d.data() as Record<string, unknown>)
@@ -3748,6 +4617,44 @@ export function subscribeUserPosSales(
     },
     path
   );
+}
+
+export async function fetchPosSalesPage(
+  uid: string,
+  pageSize = 200,
+  cursorDoc?: QueryDocumentSnapshot | null
+): Promise<{
+  items: PosSale[];
+  lastDoc: QueryDocumentSnapshot | null;
+  hasMore: boolean;
+}> {
+  const safeLimit = Math.max(10, Math.min(500, Math.round(pageSize)));
+  const constraints = [
+    where("ownerId", "==", uid),
+    orderBy("createdAt", "desc"),
+    ...(cursorDoc ? [startAfter(cursorDoc)] : []),
+    limit(safeLimit),
+  ];
+  try {
+    const snap = await getDocs(query(collection(db, "posSales"), ...constraints));
+    const items = snap.docs.map((d) =>
+      docToPosSale(d.id, d.data() as Record<string, unknown>)
+    );
+    return {
+      items,
+      lastDoc: snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null,
+      hasMore: snap.docs.length === safeLimit,
+    };
+  } catch (err) {
+    if (isFirestoreIndexError(err) && !cursorDoc) {
+      const snap = await getDocs(query(collection(db, "posSales"), where("ownerId", "==", uid)));
+      const items = snap.docs
+        .map((d) => docToPosSale(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      return { items, lastDoc: null, hasMore: false };
+    }
+    throw err;
+  }
 }
 
 export interface PosStockDecrementUpdate {
@@ -4805,12 +5712,22 @@ function docToPurchase(docId: string, data: Record<string, unknown>): PurchaseRe
 export function subscribeUserPurchases(
   uid: string,
   onData: (purchases: PurchaseRecord[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 200
 ): Unsubscribe {
   const path = "purchases";
-  const q = query(collection(db, path), where("ownerId", "==", uid));
-  return subscribeResilientQuery(
-    q,
+  const safeLimit = Math.max(20, Math.min(1000, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, path),
+    where("ownerId", "==", uid),
+    orderBy("purchaseDate", "desc"),
+    orderBy("createdAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const items = snapshot.docs.map((d) =>
         docToPurchase(d.id, d.data() as Record<string, unknown>)
@@ -4831,6 +5748,48 @@ export function subscribeUserPurchases(
     },
     path
   );
+}
+
+export async function fetchPurchasesPage(
+  uid: string,
+  pageSize = 200,
+  cursorDoc?: QueryDocumentSnapshot | null
+): Promise<{
+  items: PurchaseRecord[];
+  lastDoc: QueryDocumentSnapshot | null;
+  hasMore: boolean;
+}> {
+  const safeLimit = Math.max(10, Math.min(500, Math.round(pageSize)));
+  const constraints = [
+    where("ownerId", "==", uid),
+    orderBy("purchaseDate", "desc"),
+    orderBy("createdAt", "desc"),
+    ...(cursorDoc ? [startAfter(cursorDoc)] : []),
+    limit(safeLimit),
+  ];
+  try {
+    const snap = await getDocs(query(collection(db, "purchases"), ...constraints));
+    const items = snap.docs.map((d) =>
+      docToPurchase(d.id, d.data() as Record<string, unknown>)
+    );
+    return {
+      items,
+      lastDoc: snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null,
+      hasMore: snap.docs.length === safeLimit,
+    };
+  } catch (err) {
+    if (isFirestoreIndexError(err) && !cursorDoc) {
+      const snap = await getDocs(query(collection(db, "purchases"), where("ownerId", "==", uid)));
+      const items = snap.docs
+        .map((d) => docToPurchase(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => {
+          const cmp = b.purchaseDate.localeCompare(a.purchaseDate);
+          return cmp !== 0 ? cmp : new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        });
+      return { items, lastDoc: null, hasMore: false };
+    }
+    throw err;
+  }
 }
 
 export function buildNormalizedPurchaseRecord(
@@ -5324,6 +6283,7 @@ export async function savePurchaseWithStockInFirestore(
       "total", "paidAmount", "paymentStatus", "stockApplied", "notes",
       "createdAt", "updatedAt",
     ] as const;
+    const PURCHASE_ALLOWED_KEYS_SET = new Set<string>(PURCHASE_ALLOWED_KEYS);
 
     const WINE_REQUIRED_KEYS = [
       "id", "ownerId", "nombre", "bodega", "varietal", "tipo",
@@ -5346,9 +6306,8 @@ export async function savePurchaseWithStockInFirestore(
       if (!validIdRe.test(expectedUid)) fails.push("badUid");
 
       const keys = Object.keys(purchaseDoc);
-      const allowedSet = new Set<string>(PURCHASE_ALLOWED_KEYS);
       const missingKeys = PURCHASE_ALLOWED_KEYS.filter((k) => !(k in purchaseDoc));
-      const extraKeys = keys.filter((k) => !allowedSet.has(k));
+      const extraKeys = keys.filter((k) => !PURCHASE_ALLOWED_KEYS_SET.has(k));
       if (missingKeys.length > 0) fails.push(`missingKeys:${missingKeys.join("|")}`);
       if (extraKeys.length > 0) fails.push(`extraKeys:${extraKeys.join("|")}`);
       if (purchaseDoc.id !== expectedId) fails.push("idMismatch");
@@ -5356,6 +6315,10 @@ export async function savePurchaseWithStockInFirestore(
       if (existingPurchaseData) {
         if (existingPurchaseData.id !== purchaseDoc.id) fails.push("exIdMismatch");
         if (existingPurchaseData.ownerId !== purchaseDoc.ownerId) fails.push("exOwnerMismatch");
+        const exExtra = Object.keys(existingPurchaseData).filter(
+          (k) => !PURCHASE_ALLOWED_KEYS_SET.has(k)
+        );
+        if (exExtra.length > 0) fails.push(`exExtra:${exExtra.slice(0, 4).join("|")}`);
       }
       const supId = purchaseDoc.supplierId;
       if (typeof supId !== "string" || supId.length < 1 || supId.length > 128) fails.push("badSupId");
@@ -5567,7 +6530,16 @@ export async function savePurchaseWithStockInFirestore(
             : "batch_update_purchase";
         const needsPurchaseCreatedAtHeal =
           !existingPurchaseData || !isFirestoreTimestampValue(existingPurchaseData.createdAt);
+        const legacyCleanup: Record<string, unknown> = {};
+        if (existingPurchaseData) {
+          for (const key of Object.keys(existingPurchaseData)) {
+            if (!PURCHASE_ALLOWED_KEYS_SET.has(key)) {
+              legacyCleanup[key] = deleteField();
+            }
+          }
+        }
         batch.update(ref, {
+          ...legacyCleanup,
           ...mutable,
           ...(needsPurchaseCreatedAtHeal ? { createdAt: serverTimestamp() } : {}),
         });
@@ -5946,12 +6918,22 @@ function docToSupplierPayment(docId: string, data: Record<string, unknown>): Sup
 export function subscribeUserSupplierPayments(
   uid: string,
   onData: (payments: SupplierPayment[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 200
 ): Unsubscribe {
   const path = "supplierPayments";
-  const q = query(collection(db, path), where("ownerId", "==", uid));
-  return subscribeResilientQuery(
-    q,
+  const safeLimit = Math.max(20, Math.min(1000, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, path),
+    where("ownerId", "==", uid),
+    orderBy("paymentDate", "desc"),
+    orderBy("createdAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const items = snapshot.docs.map((d) =>
         docToSupplierPayment(d.id, d.data() as Record<string, unknown>)
@@ -6445,12 +7427,22 @@ function docToCustomerDebtMovement(
 export function subscribeUserCustomerDebtMovements(
   uid: string,
   onData: (movements: CustomerDebtMovement[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 250
 ): Unsubscribe {
   const path = "customerDebtMovements";
-  const q = query(collection(db, path), where("ownerId", "==", uid));
-  return subscribeResilientQuery(
-    q,
+  const safeLimit = Math.max(20, Math.min(1000, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, path),
+    where("ownerId", "==", uid),
+    orderBy("movementDate", "desc"),
+    orderBy("createdAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const items = snapshot.docs.map((d) =>
         docToCustomerDebtMovement(d.id, d.data() as Record<string, unknown>)
@@ -6652,12 +7644,21 @@ function docToCreditNote(docId: string, data: Record<string, unknown>): CreditNo
 export function subscribeUserCreditNotes(
   uid: string,
   onData: (notes: CreditNote[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 200
 ): Unsubscribe {
   const path = "creditNotes";
-  const q = query(collection(db, path), where("ownerId", "==", uid));
-  return subscribeResilientQuery(
-    q,
+  const safeLimit = Math.max(20, Math.min(1000, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, path),
+    where("ownerId", "==", uid),
+    orderBy("createdAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const items = snapshot.docs.map((d) =>
         docToCreditNote(d.id, d.data() as Record<string, unknown>)
@@ -6873,6 +7874,8 @@ const VALID_WEB_ORDER_STATUSES: readonly WebOrderStatus[] = [
   "finalizado",
   "Pendiente",
   "Confirmado",
+  "Preparado",
+  "En camino / Listo",
   "Completado",
   "Cancelado",
 ];
@@ -6883,18 +7886,144 @@ function sanitizeWebOrderStatus(val: unknown): WebOrderStatus {
     : "recibido";
 }
 
+function cleanOrderVariantLabel(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  const trimmed = String(val).trim();
+  if (!trimmed) return "";
+  const lower = trimmed.toLowerCase();
+  if (lower === "null" || lower === "undefined") return "";
+  return clampString(trimmed, 120);
+}
+
+export interface WebOrderHistoryActor {
+  actorUid?: string;
+  actorName: string;
+  actorRole?: WebOrderStatusHistoryActorRole;
+  note?: string;
+}
+
+const VALID_HISTORY_ACTOR_ROLES: readonly WebOrderStatusHistoryActorRole[] = [
+  "owner",
+  "employee",
+  "superadmin",
+  "customer",
+  "system",
+];
+
+function sanitizeHistoryActorRole(
+  val: unknown
+): WebOrderStatusHistoryActorRole | undefined {
+  return VALID_HISTORY_ACTOR_ROLES.includes(val as WebOrderStatusHistoryActorRole)
+    ? (val as WebOrderStatusHistoryActorRole)
+    : undefined;
+}
+
+function buildWebOrderHistoryEntry(params: {
+  fromStatus: WebOrderStatus | null;
+  toStatus: WebOrderStatus;
+  timestamp?: string;
+  actor?: Partial<WebOrderHistoryActor>;
+  defaultActorName?: string;
+  defaultActorRole?: WebOrderStatusHistoryActorRole;
+  note?: string;
+}): WebOrderStatusHistoryEntry {
+  const actorName =
+    clampString(params.actor?.actorName, 120) ||
+    params.defaultActorName ||
+    "Sistema";
+  const actorUid = clampString(params.actor?.actorUid, 128);
+  const actorRole =
+    sanitizeHistoryActorRole(params.actor?.actorRole) ?? params.defaultActorRole;
+  const rawNote = params.note ?? params.actor?.note;
+  const note = clampString(rawNote, 250);
+  const timestamp = clampString(params.timestamp, 40) || new Date().toISOString();
+  return {
+    fromStatus: params.fromStatus,
+    toStatus: params.toStatus,
+    timestamp,
+    actorName,
+    ...(actorUid ? { actorUid } : {}),
+    ...(actorRole ? { actorRole } : {}),
+    ...(note ? { note } : {}),
+  };
+}
+
+function parseWebOrderStatusHistory(
+  raw: unknown
+): WebOrderStatusHistoryEntry[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const entries: WebOrderStatusHistoryEntry[] = [];
+  for (let i = 0; i < raw.length && entries.length < 50; i++) {
+    const row = (raw[i] ?? {}) as Record<string, unknown>;
+    const fromStatus =
+      row.fromStatus === null || row.fromStatus === undefined || row.fromStatus === ""
+        ? null
+        : sanitizeWebOrderStatus(row.fromStatus);
+    const toStatus = sanitizeWebOrderStatus(row.toStatus);
+    const timestamp = timestampToIso(row.timestamp);
+    const actorName = clampString(row.actorName, 120) || "Sistema";
+    const actorUid = clampString(row.actorUid, 128);
+    const actorRole = sanitizeHistoryActorRole(row.actorRole);
+    const note = clampString(row.note, 250);
+    entries.push({
+      fromStatus,
+      toStatus,
+      timestamp,
+      actorName,
+      ...(actorUid ? { actorUid } : {}),
+      ...(actorRole ? { actorRole } : {}),
+      ...(note ? { note } : {}),
+    });
+  }
+  entries.sort(
+    (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+  );
+  return entries;
+}
+
 export async function updateWebOrderStatusInFirestore(
   orderId: string,
-  nextStatus: WebOrderStatus
+  nextStatus: WebOrderStatus,
+  actor?: Partial<WebOrderHistoryActor>
 ): Promise<void> {
   const safeId = sanitizeFirestoreId(orderId, "ord");
   const path = `pedidos_web/${safeId}`;
+  const orderRef = doc(db, "pedidos_web", safeId);
   try {
-    await updateDoc(doc(db, "pedidos_web", safeId), {
+    const orderSnap = await readWineDocPreferServer(orderRef);
+    if (!orderSnap.exists()) {
+      throw new Error("El pedido web ya no existe.");
+    }
+    const serverStatus = sanitizeWebOrderStatus(
+      (orderSnap.data() as Record<string, unknown>).status
+    );
+    if (serverStatus === "Completado" || serverStatus === "Cancelado") {
+      throw new Error(
+        `El pedido ya se encuentra cerrado en estado ${serverStatus}.`
+      );
+    }
+    if (serverStatus === nextStatus && !actor?.note) {
+      return;
+    }
+    const historyEntry = buildWebOrderHistoryEntry({
+      fromStatus: serverStatus,
+      toStatus: nextStatus,
+      actor,
+      defaultActorName: "Operador del comercio",
+      defaultActorRole: "owner",
+    });
+    await updateDoc(orderRef, {
       status: nextStatus,
       updatedAt: serverTimestamp(),
+      statusHistory: arrayUnion(historyEntry),
     });
   } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.includes("ya no existe") || err.message.includes("cerrado"))
+    ) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
@@ -6914,7 +8043,7 @@ function docToWebOrder(docId: string, data: Record<string, unknown>): WebOrder {
       wineId: clampString(row.wineId, 128),
       variantId: clampString(row.variantId, 128),
       nombre: clampString(row.nombre, 200) || "Producto",
-      variantLabel: clampString(row.variantLabel, 120),
+      variantLabel: cleanOrderVariantLabel(row.variantLabel),
       qty,
       unitPrice,
       lineTotal: clampAmount(row.lineTotal) || qty * unitPrice,
@@ -6927,6 +8056,7 @@ function docToWebOrder(docId: string, data: Record<string, unknown>): WebOrder {
 
   const deliveryMode: WebOrderDeliveryMode =
     data.deliveryMode === "delivery" ? "delivery" : "pickup";
+  const statusHistory = parseWebOrderStatusHistory(data.statusHistory);
 
   return {
     id: String(data.id || docId),
@@ -6951,6 +8081,7 @@ function docToWebOrder(docId: string, data: Record<string, unknown>): WebOrder {
     ),
     paymentMethod: clampString(data.paymentMethod, 50) || "Efectivo",
     status: sanitizeWebOrderStatus(data.status),
+    ...(statusHistory.length > 0 ? { statusHistory } : {}),
     stockDeducted: Boolean(data.stockDeducted),
     posSaleId: clampString(data.posSaleId, 128),
     createdAt,
@@ -7001,7 +8132,7 @@ export async function createPublicWebOrderInFirestore(input: {
       wineId: sanitizeFirestoreId(it.wineId, "item"),
       variantId: it.variantId ? sanitizeFirestoreId(it.variantId, "var") : "",
       nombre: clampString(it.nombre, 200) || "Producto",
-      variantLabel: clampString(it.variantLabel, 120),
+      variantLabel: cleanOrderVariantLabel(it.variantLabel),
       qty,
       unitPrice,
       lineTotal:
@@ -7030,13 +8161,25 @@ export async function createPublicWebOrderInFirestore(input: {
       Math.round(Number(input.totalUnits) || safeItems.reduce((a, i) => a + i.qty, 0))
     )
   );
+  const safeCustomerName = clampString(input.customerName, 120) || "Cliente";
+  const createdIso = new Date().toISOString();
+  const initialHistory = [
+    buildWebOrderHistoryEntry({
+      fromStatus: null,
+      toStatus: "Pendiente",
+      timestamp: createdIso,
+      defaultActorName: `Cliente · ${clampString(safeCustomerName, 90) || "Catálogo público"}`,
+      defaultActorRole: "customer",
+      note: "Pedido ingresado desde Catálogo Público",
+    }),
+  ];
 
   const payload = {
     id: safeId,
     ownerId: safeOwnerId,
     catalogId: safeCatalogId,
     storeName: clampString(input.storeName, 120) || PUBLIC_STORE_NAME,
-    customerName: clampString(input.customerName, 120) || "Cliente",
+    customerName: safeCustomerName,
     customerPhone: clampString(input.customerPhone, 30),
     deliveryMode,
     shippingZoneId:
@@ -7056,6 +8199,7 @@ export async function createPublicWebOrderInFirestore(input: {
     total,
     totalUnits,
     status: "Pendiente" as const,
+    statusHistory: initialHistory,
     stockDeducted: false,
     posSaleId: "",
     createdAt: serverTimestamp(),
@@ -7166,12 +8310,21 @@ export async function createPublicWebOrderInFirestore(input: {
 export function subscribeUserWebOrders(
   uid: string,
   onData: (orders: WebOrder[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 150
 ): Unsubscribe {
   const path = "pedidos_web";
-  const q = query(collection(db, path), where("ownerId", "==", uid));
-  return subscribeResilientQuery(
-    q,
+  const safeLimit = Math.max(20, Math.min(500, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, path),
+    where("ownerId", "==", uid),
+    orderBy("createdAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const orders = snapshot.docs.map((d) =>
         docToWebOrder(d.id, d.data() as Record<string, unknown>)
@@ -7204,7 +8357,8 @@ function findMatchingWineForOrderItem(
 
 export async function confirmWebOrderWithStockInFirestore(
   order: WebOrder,
-  wines: WineItem[]
+  wines: WineItem[],
+  actor?: Partial<WebOrderHistoryActor>
 ): Promise<PosStockDecrementUpdate[]> {
   if (order.status !== "Pendiente") {
     throw new Error("Solo se pueden confirmar pedidos en estado Pendiente.");
@@ -7299,11 +8453,23 @@ export async function confirmWebOrderWithStockInFirestore(
       })
     );
     const resolvedUpdates: PosStockDecrementUpdate[] = [];
+    const confirmHistoryEntry = buildWebOrderHistoryEntry({
+      fromStatus: serverStatus,
+      toStatus: "Confirmado",
+      actor,
+      defaultActorName: "Operador del comercio",
+      defaultActorRole: "owner",
+      note:
+        stockUpdates.length > 0
+          ? "Pedido confirmado y stock descontado"
+          : "Pedido confirmado",
+    });
     const batch = writeBatch(db);
     batch.update(orderRef, {
       status: "Confirmado",
       stockDeducted: true,
       updatedAt: serverTimestamp(),
+      statusHistory: arrayUnion(confirmHistoryEntry),
     });
     for (const { st, wineRef, snap } of wineReads) {
       let nextCant = st.nextCantidad;
@@ -7346,7 +8512,8 @@ export async function confirmWebOrderWithStockInFirestore(
 
 export async function cancelWebOrderWithStockInFirestore(
   order: WebOrder,
-  wines: WineItem[]
+  wines: WineItem[],
+  actor?: Partial<WebOrderHistoryActor>
 ): Promise<PosStockDecrementUpdate[]> {
   if (order.status === "Completado" || order.status === "Cancelado") {
     throw new Error("No se puede cancelar un pedido ya completado o cancelado.");
@@ -7416,11 +8583,24 @@ export async function cancelWebOrderWithStockInFirestore(
       })
     );
     const resolvedRestorations: PosStockDecrementUpdate[] = [];
+    const cancelHistoryEntry = buildWebOrderHistoryEntry({
+      fromStatus: serverStatus,
+      toStatus: "Cancelado",
+      actor,
+      defaultActorName: "Operador del comercio",
+      defaultActorRole: "owner",
+      note:
+        clampString(actor?.note, 250) ||
+        (shouldRestoreStock
+          ? "Pedido cancelado y stock restaurado"
+          : "Pedido cancelado"),
+    });
     const batch = writeBatch(db);
     batch.update(orderRef, {
       status: "Cancelado",
       stockDeducted: false,
       updatedAt: serverTimestamp(),
+      statusHistory: arrayUnion(cancelHistoryEntry),
     });
     for (const { st, wineRef, snap } of wineReads) {
       if (!snap.exists()) continue;
@@ -7463,16 +8643,39 @@ export async function cancelWebOrderWithStockInFirestore(
 export async function completeWebOrderInFirestore(
   orderId: string,
   posSaleId: string,
-  stockDeducted: boolean
+  stockDeducted: boolean,
+  actor?: Partial<WebOrderHistoryActor>
 ): Promise<void> {
   const safeOrderId = sanitizeFirestoreId(orderId, "ped");
   const path = `pedidos_web/${safeOrderId}`;
+  const orderRef = doc(db, "pedidos_web", safeOrderId);
   try {
-    await updateDoc(doc(db, "pedidos_web", safeOrderId), {
+    const orderSnap = await readWineDocPreferServer(orderRef);
+    if (!orderSnap.exists()) return;
+    const serverStatus = sanitizeWebOrderStatus(
+      (orderSnap.data() as Record<string, unknown>).status
+    );
+    if (serverStatus === "Completado" || serverStatus === "Cancelado") {
+      return;
+    }
+    const completeHistoryEntry = buildWebOrderHistoryEntry({
+      fromStatus: serverStatus,
+      toStatus: "Completado",
+      actor,
+      defaultActorName: "Caja POS",
+      defaultActorRole: "system",
+      note:
+        clampString(actor?.note, 250) ||
+        (posSaleId === "arca_billed"
+          ? "Facturado con AFIP / ARCA desde Caja POS"
+          : "Facturado y cobrado en Caja POS"),
+    });
+    await updateDoc(orderRef, {
       status: "Completado",
       posSaleId: clampString(posSaleId, 128),
       stockDeducted: Boolean(stockDeducted),
       updatedAt: serverTimestamp(),
+      statusHistory: arrayUnion(completeHistoryEntry),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -7806,16 +9009,37 @@ export function subscribePublicCatalogPromotions(
 
 export async function publishPromotionsToPublicCatalog(
   uid: string,
-  promotions: PromotionRule[]
+  promotions: PromotionRule[],
+  targetCatalogId?: string
 ): Promise<{ synced: number }> {
   try {
-    const { catalogId, headerExists } = await resolveOwnerCatalogId(uid);
-    if (!headerExists) {
+    let targetCatalogs: Array<{ catalogId: string; applyPromotions: boolean }> = [];
+    if (targetCatalogId) {
+      const resolved = await resolveOwnerCatalogId(uid, targetCatalogId);
+      if (resolved.headerExists) {
+        targetCatalogs = [
+          {
+            catalogId: resolved.catalogId,
+            applyPromotions: resolved.existingSettings?.applyPromotions !== false,
+          },
+        ];
+      }
+    } else {
+      const ownedSnap = await getDocs(
+        query(collection(db, "publicCatalogs"), where("ownerId", "==", uid), limit(5))
+      );
+      targetCatalogs = ownedSnap.docs.map((d) => ({
+        catalogId: d.id,
+        applyPromotions: d.data()?.applyPromotions !== false,
+      }));
+    }
+
+    if (targetCatalogs.length === 0) {
       return { synced: 0 };
     }
 
     const eligible = promotions.filter((p) => p.active && p.applyInCatalog);
-    const prepared = await Promise.all(
+    const preparedBase = await Promise.all(
       eligible.map(async (rawPromo) => {
         const norm = buildNormalizedPromotionRecord(rawPromo);
         const imageDataUrl = norm.imageDataUrl
@@ -7823,13 +9047,12 @@ export async function publishPromotionsToPublicCatalog(
           : "";
         return {
           id: norm.id,
-          catalogId,
           ownerId: uid,
           name: norm.name,
           description: norm.description,
           type: norm.type,
-          active: true,
-          published: true,
+          active: true as const,
+          published: true as const,
           startsAt: norm.startsAt,
           endsAt: norm.endsAt,
           comboPrice: norm.comboPrice,
@@ -7844,58 +9067,67 @@ export async function publishPromotionsToPublicCatalog(
       })
     );
 
-    const existingSnap = await getDocs(
-      query(
-        collection(db, "publicCatalogs", catalogId, "promotions"),
-        where("ownerId", "==", uid)
-      )
-    );
-    const existingIds = new Set(existingSnap.docs.map((d) => d.id));
-    const nextIds = new Set(prepared.map((p) => p.id));
-    const toDelete = Array.from(existingIds).filter((id) => !nextIds.has(id));
+    let maxSynced = 0;
+    for (const target of targetCatalogs) {
+      const catalogId = target.catalogId;
+      const prepared = target.applyPromotions
+        ? preparedBase.map((p) => ({ ...p, catalogId }))
+        : [];
+      maxSynced = Math.max(maxSynced, prepared.length);
 
-    type PromoOp =
-      | { kind: "delete"; promoId: string }
-      | { kind: "upsert"; promo: (typeof prepared)[number]; isUpdate: boolean };
+      const existingSnap = await getDocs(
+        query(
+          collection(db, "publicCatalogs", catalogId, "promotions"),
+          where("ownerId", "==", uid)
+        )
+      );
+      const existingIds = new Set(existingSnap.docs.map((d) => d.id));
+      const nextIds = new Set(prepared.map((p) => p.id));
+      const toDelete = Array.from(existingIds).filter((id) => !nextIds.has(id));
 
-    const ops: PromoOp[] = [
-      ...toDelete.map((promoId) => ({ kind: "delete" as const, promoId })),
-      ...prepared.map((promo) => ({
-        kind: "upsert" as const,
-        promo,
-        isUpdate: existingIds.has(promo.id),
-      })),
-    ];
+      type PromoOp =
+        | { kind: "delete"; promoId: string }
+        | { kind: "upsert"; promo: (typeof prepared)[number]; isUpdate: boolean };
 
-    for (let i = 0; i < ops.length; i += 60) {
-      const chunk = ops.slice(i, i + 60);
-      const batch = writeBatch(db);
-      for (const op of chunk) {
-        const ref = doc(
-          db,
-          "publicCatalogs",
-          catalogId,
-          "promotions",
-          op.kind === "delete" ? op.promoId : op.promo.id
-        );
-        if (op.kind === "delete") {
-          batch.delete(ref);
-        } else if (op.isUpdate) {
-          batch.update(ref, {
-            ...op.promo,
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          batch.set(ref, {
-            ...op.promo,
-            updatedAt: serverTimestamp(),
-          });
+      const ops: PromoOp[] = [
+        ...toDelete.map((promoId) => ({ kind: "delete" as const, promoId })),
+        ...prepared.map((promo) => ({
+          kind: "upsert" as const,
+          promo,
+          isUpdate: existingIds.has(promo.id),
+        })),
+      ];
+
+      for (let i = 0; i < ops.length; i += 60) {
+        const chunk = ops.slice(i, i + 60);
+        const batch = writeBatch(db);
+        for (const op of chunk) {
+          const ref = doc(
+            db,
+            "publicCatalogs",
+            catalogId,
+            "promotions",
+            op.kind === "delete" ? op.promoId : op.promo.id
+          );
+          if (op.kind === "delete") {
+            batch.delete(ref);
+          } else if (op.isUpdate) {
+            batch.update(ref, {
+              ...op.promo,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(ref, {
+              ...op.promo,
+              updatedAt: serverTimestamp(),
+            });
+          }
         }
+        await batch.commit();
       }
-      await batch.commit();
     }
 
-    return { synced: prepared.length };
+    return { synced: maxSynced };
   } catch (error) {
     if (isFirestoreQuotaError(error)) {
       return { synced: 0 };
@@ -8095,12 +9327,22 @@ function docToQuoteRecord(docId: string, data: Record<string, unknown>): QuoteRe
 export function subscribeUserQuotes(
   uid: string,
   onData: (quotes: QuoteRecord[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 200
 ): Unsubscribe {
   const path = "quotes";
-  const q = query(collection(db, path), where("ownerId", "==", uid));
-  return subscribeResilientQuery(
-    q,
+  const safeLimit = Math.max(20, Math.min(1000, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, path),
+    where("ownerId", "==", uid),
+    orderBy("quoteNumber", "desc"),
+    orderBy("createdAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const items = snapshot.docs.map((d) =>
         docToQuoteRecord(d.id, d.data() as Record<string, unknown>)
@@ -8389,12 +9631,21 @@ export function docToCashShift(docId: string, data: Record<string, unknown>): Ca
 export function subscribeUserCashShifts(
   uid: string,
   onData: (shifts: CashShift[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 100
 ): Unsubscribe {
   const path = "cashShifts";
-  const q = query(collection(db, path), where("ownerId", "==", uid));
-  return subscribeResilientQuery(
-    q,
+  const safeLimit = Math.max(10, Math.min(500, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, path),
+    where("ownerId", "==", uid),
+    orderBy("openedAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const items = snapshot.docs.map((d) =>
         docToCashShift(d.id, d.data() as Record<string, unknown>)

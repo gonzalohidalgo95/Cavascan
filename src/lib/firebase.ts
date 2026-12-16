@@ -183,6 +183,18 @@ export function isVerifiedNonAnonymousUser(user: User | null): boolean {
   return Boolean(user && !user.isAnonymous && user.emailVerified);
 }
 
+const BOOTSTRAPPED_SUPERADMIN_EMAIL = "gonzalohidalgo1995@gmail.com";
+
+export function isVerifiedSuperAdminUser(
+  user: User | null,
+  claims?: Record<string, unknown> | null
+): boolean {
+  if (!user || user.isAnonymous || !user.emailVerified) return false;
+  if (claims?.role === "superadmin") return true;
+  const email = (user.email || "").trim().toLowerCase();
+  return email === BOOTSTRAPPED_SUPERADMIN_EMAIL;
+}
+
 export async function fetchIsSuperAdminClaim(
   user: User | null,
   forceRefresh = false
@@ -190,9 +202,12 @@ export async function fetchIsSuperAdminClaim(
   if (!user || user.isAnonymous || !user.emailVerified) return false;
   try {
     const tokenResult = await user.getIdTokenResult(forceRefresh);
-    return tokenResult.claims?.role === "superadmin";
+    return isVerifiedSuperAdminUser(
+      user,
+      tokenResult.claims as Record<string, unknown>
+    );
   } catch {
-    return false;
+    return isVerifiedSuperAdminUser(user, null);
   }
 }
 
@@ -262,6 +277,20 @@ export function isFirestoreOfflineError(error: unknown): boolean {
 export function isFirestoreTargetConflictError(error: unknown): boolean {
   const msg = extractFirestoreErrorMessage(error).toLowerCase();
   return msg.includes("target id already exists");
+}
+
+export function isFirestoreIndexError(error: unknown): boolean {
+  const msg = extractFirestoreErrorMessage(error).toLowerCase();
+  const code =
+    error && typeof error === "object" && "code" in error
+      ? String((error as { code?: unknown }).code || "").toLowerCase()
+      : "";
+  return (
+    code === "failed-precondition" ||
+    msg.includes("requires an index") ||
+    msg.includes("failed-precondition") ||
+    msg.includes("no matching index")
+  );
 }
 
 const IDB_RECOVERY_COOLDOWN_KEY = "cavascan_idb_reset_ts_v1";
@@ -400,6 +429,68 @@ export function subscribeResilientQuery<T = DocumentData>(
     onError,
     pathLabel
   );
+}
+
+export function subscribeIndexedQueryWithFallback<T = DocumentData>(
+  indexedQuery: Query<T>,
+  fallbackQuery: Query<T>,
+  onNext: (snapshot: QuerySnapshot<T>) => void,
+  onError: (error: unknown) => void,
+  pathLabel: string
+): Unsubscribe {
+  let disposed = false;
+  let activeUnsub: Unsubscribe | null = null;
+  let fellBack = false;
+
+  const attachFallback = () => {
+    if (disposed || fellBack) return;
+    fellBack = true;
+    activeUnsub = subscribeResilientQuery(
+      fallbackQuery,
+      onNext,
+      onError,
+      `${pathLabel}:fallback`
+    );
+  };
+
+  activeUnsub = subscribeResilientQuery(
+    indexedQuery,
+    onNext,
+    (err) => {
+      if (disposed) return;
+      if (!fellBack && isFirestoreIndexError(err)) {
+        if (activeUnsub) {
+          const prev = activeUnsub;
+          activeUnsub = null;
+          try {
+            prev();
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+        console.info(
+          `Firestore index pending for ${pathLabel}; using fallback query until indexes are deployed.`
+        );
+        attachFallback();
+        return;
+      }
+      onError(err);
+    },
+    pathLabel
+  );
+
+  return () => {
+    disposed = true;
+    if (activeUnsub) {
+      const toUnsub = activeUnsub;
+      activeUnsub = null;
+      try {
+        toUnsub();
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  };
 }
 
 export function subscribeResilientDoc<T = DocumentData>(

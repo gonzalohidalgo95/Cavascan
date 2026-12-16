@@ -21,6 +21,9 @@ interface ArticlePricingEditorProps {
   value: ArticlePricingValues;
   onChange: (next: ArticlePricingValues) => void;
   title?: string;
+  compactLayout?: boolean;
+  layout?: "default" | "compact" | "modal";
+  fourthColumn?: React.ReactNode;
 }
 
 const RETAIL_PERCENT_PRESETS = [30, 40, 50, 80] as const;
@@ -55,7 +58,11 @@ export default function ArticlePricingEditor({
   value,
   onChange,
   title = "Costo, margen de ganancia y precios (Minorista / Mayorista)",
+  compactLayout = false,
+  layout,
+  fourthColumn,
 }: ArticlePricingEditorProps) {
+  const resolvedLayout = layout ?? (compactLayout ? "compact" : "default");
   const handleCostChange = (raw: string) => {
     const nextCost = parseNumericInput(raw, true);
     const nextPrecio =
@@ -182,6 +189,656 @@ export default function ArticlePricingEditor({
     value.costo,
     value.precioMayorista
   );
+
+  if (resolvedLayout === "compact") {
+    return (
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5 items-stretch">
+        {/* Columna 1: Costos apilados */}
+        <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-2.5 flex flex-col justify-between gap-2">
+          <label className="flex flex-col gap-1">
+            <span className="text-[11px] font-semibold text-[#171412]">
+              Precio de costo ($)
+            </span>
+            <div className="relative">
+              <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-mono font-semibold text-[#6E655F]">
+                $
+              </span>
+              <input
+                id="article-cost-input"
+                type="number"
+                min={0}
+                step="any"
+                value={value.costo ?? ""}
+                onChange={(e) => handleCostChange(e.target.value)}
+                placeholder="Ej. 10000"
+                className="w-full h-[34px] pl-6 pr-2.5 rounded-lg border border-[#E6DFD5] bg-white text-right font-mono tabular-nums text-sm font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+              />
+            </div>
+          </label>
+
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between gap-1">
+              <label
+                htmlFor="article-suggested-price-input"
+                className="text-[11px] font-medium text-[#6E655F] truncate"
+              >
+                Sugerido bodega
+              </label>
+              {value.precioSugeridoBodega !== null &&
+                value.precioSugeridoBodega !== undefined && (
+                  <button
+                    type="button"
+                    onClick={applySuggestedToRetail}
+                    className="text-[10px] font-semibold text-[#7A1C2E] hover:underline whitespace-nowrap shrink-0"
+                  >
+                    Usar en Min.
+                  </button>
+                )}
+            </div>
+            <div className="relative">
+              <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-mono font-semibold text-[#6E655F]">
+                $
+              </span>
+              <input
+                id="article-suggested-price-input"
+                type="number"
+                min={0}
+                step={1}
+                value={value.precioSugeridoBodega ?? ""}
+                onChange={(e) => handleSuggestedPriceChange(e.target.value)}
+                placeholder="Referencia lista"
+                className="w-full h-[34px] pl-6 pr-2.5 rounded-lg border border-[#E6DFD5] bg-white text-right font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Columna 2: Precio Minorista */}
+        <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-2.5 flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[#171412] truncate">
+              Precio Minorista
+            </span>
+            <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#ECE6DD] rounded-md shrink-0">
+              <button
+                type="button"
+                onClick={() => updateRetailRule("percent", value.markupValue)}
+                className={`h-[22px] px-2 rounded text-[11px] font-mono font-semibold transition-colors ${
+                  value.markupMode === "percent"
+                    ? "bg-white text-[#7A1C2E] shadow-2xs"
+                    : "text-[#6E655F] hover:text-[#171412]"
+                }`}
+              >
+                %
+              </button>
+              <button
+                type="button"
+                onClick={() => updateRetailRule("fixed", value.markupValue)}
+                className={`h-[22px] px-2 rounded text-[11px] font-mono font-semibold transition-colors ${
+                  value.markupMode === "fixed"
+                    ? "bg-white text-[#7A1C2E] shadow-2xs"
+                    : "text-[#6E655F] hover:text-[#171412]"
+                }`}
+              >
+                $
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-4 gap-1">
+            {(value.markupMode === "percent"
+              ? RETAIL_PERCENT_PRESETS
+              : RETAIL_FIXED_PRESETS
+            ).map((preset) => {
+              const active = value.markupValue === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => updateRetailRule(value.markupMode, preset)}
+                  className={`h-[26px] px-1 rounded-md border text-[11px] font-mono font-semibold transition-colors truncate ${
+                    active
+                      ? "border-[#7A1C2E] bg-[#7A1C2E] text-white"
+                      : "border-[#E6DFD5] bg-white text-[#171412] hover:border-[#7A1C2E]/60"
+                  }`}
+                >
+                  {value.markupMode === "percent"
+                    ? `+${preset}%`
+                    : `+$${preset >= 1000 ? `${preset / 1000}k` : preset}`}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <label className="flex flex-col gap-0.5">
+              <span className="text-[11px] font-medium text-[#6E655F]">
+                Margen
+              </span>
+              <div className="relative">
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={value.markupValue ?? ""}
+                  onChange={(e) =>
+                    updateRetailRule(
+                      value.markupMode,
+                      parseNumericInput(e.target.value, true)
+                    )
+                  }
+                  placeholder={value.markupMode === "percent" ? "50" : "1500"}
+                  className="w-full h-[34px] pl-2.5 pr-6 rounded-lg border border-[#E6DFD5] bg-white font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                />
+                <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-mono font-semibold text-[#6E655F] pointer-events-none">
+                  {value.markupMode === "percent" ? "%" : "$"}
+                </span>
+              </div>
+            </label>
+
+            <label className="flex flex-col gap-0.5">
+              <span className="text-[11px] font-semibold text-[#7A1C2E] truncate">
+                Venta Minorista ($)
+              </span>
+              <input
+                type="number"
+                min={0}
+                step={1}
+                value={value.precio ?? ""}
+                onChange={(e) => handleDirectRetailPriceChange(e.target.value)}
+                placeholder="Ej. 18500"
+                className="w-full h-[34px] px-2 rounded-lg border border-[#7A1C2E]/40 bg-white text-right font-mono tabular-nums text-sm font-bold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+              />
+            </label>
+          </div>
+
+          <p className="text-[11px] font-mono tabular-nums truncate text-[#6E655F] leading-none pt-0.5">
+            {retailMargin ? (
+              <span
+                className={
+                  retailMargin.profit >= 0 ? "text-[#1E6B43]" : "text-[#B91C1C]"
+                }
+              >
+                Ganancia: {retailMargin.profit >= 0 ? "+" : ""}
+                {formatARS(retailMargin.profit)}
+                {value.costo && value.costo > 0
+                  ? ` (${retailMargin.pct >= 0 ? "+" : ""}${retailMargin.pct}%)`
+                  : ""}
+              </span>
+            ) : (
+              "Precio público en POS"
+            )}
+          </p>
+        </div>
+
+        {/* Columna 3: Precio Mayorista */}
+        <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-2.5 flex flex-col justify-between gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[#171412] truncate">
+              Precio Mayorista
+            </span>
+            <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#ECE6DD] rounded-md shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  updateWholesaleRule("percent", value.wholesaleMarkupValue)
+                }
+                className={`h-[22px] px-2 rounded text-[11px] font-mono font-semibold transition-colors ${
+                  value.wholesaleMarkupMode === "percent"
+                    ? "bg-white text-[#1E6B43] shadow-2xs"
+                    : "text-[#6E655F] hover:text-[#171412]"
+                }`}
+              >
+                %
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  updateWholesaleRule("fixed", value.wholesaleMarkupValue)
+                }
+                className={`h-[22px] px-2 rounded text-[11px] font-mono font-semibold transition-colors ${
+                  value.wholesaleMarkupMode === "fixed"
+                    ? "bg-white text-[#1E6B43] shadow-2xs"
+                    : "text-[#6E655F] hover:text-[#171412]"
+                }`}
+              >
+                $
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-4 gap-1">
+            {(value.wholesaleMarkupMode === "percent"
+              ? WHOLESALE_PERCENT_PRESETS
+              : WHOLESALE_FIXED_PRESETS
+            ).map((preset) => {
+              const active = value.wholesaleMarkupValue === preset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() =>
+                    updateWholesaleRule(value.wholesaleMarkupMode, preset)
+                  }
+                  className={`h-[26px] px-1 rounded-md border text-[11px] font-mono font-semibold transition-colors truncate ${
+                    active
+                      ? "border-[#1E6B43] bg-[#1E6B43] text-white"
+                      : "border-[#E6DFD5] bg-white text-[#171412] hover:border-[#1E6B43]/60"
+                  }`}
+                >
+                  {value.wholesaleMarkupMode === "percent"
+                    ? `+${preset}%`
+                    : `+$${preset >= 1000 ? `${preset / 1000}k` : preset}`}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <label className="flex flex-col gap-0.5">
+              <span className="text-[11px] font-medium text-[#6E655F]">
+                {value.wholesaleMarkupMode === "percent"
+                  ? "Margen (%)"
+                  : "Margen ($)"}
+              </span>
+              <div className="relative">
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={value.wholesaleMarkupValue ?? ""}
+                  onChange={(e) =>
+                    updateWholesaleRule(
+                      value.wholesaleMarkupMode,
+                      parseNumericInput(e.target.value, true)
+                    )
+                  }
+                  placeholder={
+                    value.wholesaleMarkupMode === "percent" ? "30" : "1000"
+                  }
+                  className="w-full h-[34px] pl-2.5 pr-6 rounded-lg border border-[#E6DFD5] bg-white font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#1E6B43]"
+                />
+                <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-mono font-semibold text-[#6E655F] pointer-events-none">
+                  {value.wholesaleMarkupMode === "percent" ? "%" : "$"}
+                </span>
+              </div>
+            </label>
+
+            <label className="flex flex-col gap-0.5">
+              <span className="text-[11px] font-semibold text-[#1E6B43] truncate">
+                Venta Mayorista ($)
+              </span>
+              <input
+                type="number"
+                min={0}
+                step={1}
+                value={value.precioMayorista ?? ""}
+                onChange={(e) => handleDirectWholesalePriceChange(e.target.value)}
+                placeholder="Opcional"
+                className="w-full h-[34px] px-2 rounded-lg border border-[#1E6B43]/40 bg-white text-right font-mono tabular-nums text-sm font-bold text-[#171412] focus:outline-none focus:border-[#1E6B43]"
+              />
+            </label>
+          </div>
+
+          <p className="text-[11px] font-mono tabular-nums truncate text-[#6E655F] leading-none pt-0.5">
+            {wholesaleMargin ? (
+              <span
+                className={
+                  wholesaleMargin.profit >= 0
+                    ? "text-[#1E6B43]"
+                    : "text-[#B91C1C]"
+                }
+              >
+                Ganancia: {wholesaleMargin.profit >= 0 ? "+" : ""}
+                {formatARS(wholesaleMargin.profit)}
+                {value.costo && value.costo > 0
+                  ? ` (${wholesaleMargin.pct >= 0 ? "+" : ""}${wholesaleMargin.pct}%)`
+                  : ""}
+              </span>
+            ) : (
+              "Modo Mayorista en POS"
+            )}
+          </p>
+        </div>
+
+        {/* Columna 4: Stock y Etiqueta */}
+        {fourthColumn && (
+          <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-2.5 flex flex-col justify-between gap-2">
+            {fourthColumn}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (resolvedLayout === "modal") {
+    return (
+      <div className="bg-white border border-[#E6DFD5] rounded-xl p-3 flex flex-col justify-between gap-2 h-full">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5">
+            <Calculator className="w-3.5 h-3.5 text-[#7A1C2E]" />
+            <span>Costos, Márgenes y Precios</span>
+          </span>
+          <span className="text-[11px] text-[#6E655F] hidden sm:inline">
+            Cálculo bidireccional automático
+          </span>
+        </div>
+
+        {/* Fila superior: Costo ($ ARS) + Sugerido bodega */}
+        <div className="grid grid-cols-2 gap-2">
+          <label className="flex flex-col gap-0.5">
+            <span className="text-[11px] font-medium text-[#6E655F]">
+              Costo ($ ARS)
+            </span>
+            <div className="relative">
+              <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-mono font-semibold text-[#6E655F]">
+                $
+              </span>
+              <input
+                id="article-cost-input"
+                type="number"
+                min={0}
+                step="any"
+                value={value.costo ?? ""}
+                onChange={(e) => handleCostChange(e.target.value)}
+                placeholder="Ej. 10000"
+                className="w-full h-[34px] pl-6 pr-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-right font-mono tabular-nums text-sm font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+              />
+            </div>
+          </label>
+
+          <div className="flex flex-col gap-0.5">
+            <div className="flex items-center justify-between gap-1">
+              <label
+                htmlFor="article-suggested-price-input"
+                className="text-[11px] font-medium text-[#6E655F] truncate"
+              >
+                Sugerido bodega
+              </label>
+              {value.precioSugeridoBodega !== null &&
+                value.precioSugeridoBodega !== undefined && (
+                  <button
+                    type="button"
+                    onClick={applySuggestedToRetail}
+                    className="text-[10px] font-semibold text-[#7A1C2E] hover:underline whitespace-nowrap shrink-0"
+                  >
+                    Usar en Min.
+                  </button>
+                )}
+            </div>
+            <div className="relative">
+              <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-mono font-semibold text-[#6E655F]">
+                $
+              </span>
+              <input
+                id="article-suggested-price-input"
+                type="number"
+                min={0}
+                step={1}
+                value={value.precioSugeridoBodega ?? ""}
+                onChange={(e) => handleSuggestedPriceChange(e.target.value)}
+                placeholder="Referencia"
+                className="w-full h-[34px] pl-6 pr-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-right font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Sub-tarjetas lado a lado: Precio Minorista & Precio Mayorista */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 flex-1">
+          {/* Precio Minorista */}
+          <div className="rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] p-2.5 flex flex-col justify-between gap-1.5">
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-xs font-semibold text-[#171412] truncate">
+                Precio Minorista
+              </span>
+              <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#ECE6DD] rounded-md shrink-0">
+                <button
+                  type="button"
+                  onClick={() => updateRetailRule("percent", value.markupValue)}
+                  className={`h-[22px] px-2 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    value.markupMode === "percent"
+                      ? "bg-white text-[#7A1C2E] shadow-2xs"
+                      : "text-[#6E655F] hover:text-[#171412]"
+                  }`}
+                >
+                  %
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateRetailRule("fixed", value.markupValue)}
+                  className={`h-[22px] px-2 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    value.markupMode === "fixed"
+                      ? "bg-white text-[#7A1C2E] shadow-2xs"
+                      : "text-[#6E655F] hover:text-[#171412]"
+                  }`}
+                >
+                  $ fijo
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-4 gap-1">
+              {(value.markupMode === "percent"
+                ? RETAIL_PERCENT_PRESETS
+                : RETAIL_FIXED_PRESETS
+              ).map((preset) => {
+                const active = value.markupValue === preset;
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => updateRetailRule(value.markupMode, preset)}
+                    className={`h-[26px] px-1 rounded-md border text-[11px] font-mono font-semibold transition-colors truncate ${
+                      active
+                        ? "border-[#7A1C2E] bg-[#7A1C2E] text-white"
+                        : "border-[#E6DFD5] bg-white text-[#171412] hover:border-[#7A1C2E]/60"
+                    }`}
+                  >
+                    {value.markupMode === "percent"
+                      ? `+${preset}%`
+                      : `+$${preset >= 1000 ? `${preset / 1000}k` : preset}`}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="flex flex-col gap-0.5">
+                <span className="text-[11px] font-medium text-[#6E655F] truncate">
+                  {value.markupMode === "percent" ? "Margen (%)" : "Suma ($)"}
+                </span>
+                <div className="relative">
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={value.markupValue ?? ""}
+                    onChange={(e) =>
+                      updateRetailRule(
+                        value.markupMode,
+                        parseNumericInput(e.target.value, true)
+                      )
+                    }
+                    placeholder={value.markupMode === "percent" ? "50" : "1500"}
+                    className="w-full h-[34px] pl-2 pr-5 rounded-lg border border-[#E6DFD5] bg-white font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                  />
+                  <span className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[10px] font-mono font-semibold text-[#6E655F] pointer-events-none">
+                    {value.markupMode === "percent" ? "%" : "$"}
+                  </span>
+                </div>
+              </label>
+
+              <label className="flex flex-col gap-0.5">
+                <span className="text-[11px] font-semibold text-[#7A1C2E] truncate">
+                  Venta Minorista ($)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={value.precio ?? ""}
+                  onChange={(e) => handleDirectRetailPriceChange(e.target.value)}
+                  placeholder="Ej. 18500"
+                  className="w-full h-[34px] px-2 rounded-lg border border-[#7A1C2E]/40 bg-white text-right font-mono tabular-nums text-sm font-bold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                />
+              </label>
+            </div>
+
+            <p className="text-[11px] font-mono tabular-nums truncate text-[#6E655F] leading-tight">
+              {retailMargin ? (
+                <span
+                  className={
+                    retailMargin.profit >= 0 ? "text-[#1E6B43]" : "text-[#B91C1C]"
+                  }
+                >
+                  Ganancia: {retailMargin.profit >= 0 ? "+" : ""}
+                  {formatARS(retailMargin.profit)}
+                  {value.costo && value.costo > 0
+                    ? ` (${retailMargin.pct >= 0 ? "+" : ""}${retailMargin.pct}%)`
+                    : ""}
+                </span>
+              ) : (
+                "Precio al público por defecto en POS"
+              )}
+            </p>
+          </div>
+
+          {/* Precio Mayorista */}
+          <div className="rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] p-2.5 flex flex-col justify-between gap-1.5">
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-xs font-semibold text-[#171412] truncate">
+                Precio Mayorista
+              </span>
+              <div className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#ECE6DD] rounded-md shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateWholesaleRule("percent", value.wholesaleMarkupValue)
+                  }
+                  className={`h-[22px] px-2 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    value.wholesaleMarkupMode === "percent"
+                      ? "bg-white text-[#1E6B43] shadow-2xs"
+                      : "text-[#6E655F] hover:text-[#171412]"
+                  }`}
+                >
+                  %
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateWholesaleRule("fixed", value.wholesaleMarkupValue)
+                  }
+                  className={`h-[22px] px-2 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    value.wholesaleMarkupMode === "fixed"
+                      ? "bg-white text-[#1E6B43] shadow-2xs"
+                      : "text-[#6E655F] hover:text-[#171412]"
+                  }`}
+                >
+                  $ fijo
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-4 gap-1">
+              {(value.wholesaleMarkupMode === "percent"
+                ? WHOLESALE_PERCENT_PRESETS
+                : WHOLESALE_FIXED_PRESETS
+              ).map((preset) => {
+                const active = value.wholesaleMarkupValue === preset;
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() =>
+                      updateWholesaleRule(value.wholesaleMarkupMode, preset)
+                    }
+                    className={`h-[26px] px-1 rounded-md border text-[11px] font-mono font-semibold transition-colors truncate ${
+                      active
+                        ? "border-[#1E6B43] bg-[#1E6B43] text-white"
+                        : "border-[#E6DFD5] bg-white text-[#171412] hover:border-[#1E6B43]/60"
+                    }`}
+                  >
+                    {value.wholesaleMarkupMode === "percent"
+                      ? `+${preset}%`
+                      : `+$${preset >= 1000 ? `${preset / 1000}k` : preset}`}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="flex flex-col gap-0.5">
+                <span className="text-[11px] font-medium text-[#6E655F] truncate">
+                  {value.wholesaleMarkupMode === "percent"
+                    ? "Margen (%)"
+                    : "Suma ($)"}
+                </span>
+                <div className="relative">
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={value.wholesaleMarkupValue ?? ""}
+                    onChange={(e) =>
+                      updateWholesaleRule(
+                        value.wholesaleMarkupMode,
+                        parseNumericInput(e.target.value, true)
+                      )
+                    }
+                    placeholder={
+                      value.wholesaleMarkupMode === "percent" ? "30" : "1000"
+                    }
+                    className="w-full h-[34px] pl-2 pr-5 rounded-lg border border-[#E6DFD5] bg-white font-mono tabular-nums text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#1E6B43]"
+                  />
+                  <span className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[10px] font-mono font-semibold text-[#6E655F] pointer-events-none">
+                    {value.wholesaleMarkupMode === "percent" ? "%" : "$"}
+                  </span>
+                </div>
+              </label>
+
+              <label className="flex flex-col gap-0.5">
+                <span className="text-[11px] font-semibold text-[#1E6B43] truncate">
+                  Venta Mayorista ($)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={value.precioMayorista ?? ""}
+                  onChange={(e) =>
+                    handleDirectWholesalePriceChange(e.target.value)
+                  }
+                  placeholder="Opcional"
+                  className="w-full h-[34px] px-2 rounded-lg border border-[#1E6B43]/40 bg-white text-right font-mono tabular-nums text-sm font-bold text-[#171412] focus:outline-none focus:border-[#1E6B43]"
+                />
+              </label>
+            </div>
+
+            <p className="text-[11px] font-mono tabular-nums truncate text-[#6E655F] leading-tight">
+              {wholesaleMargin ? (
+                <span
+                  className={
+                    wholesaleMargin.profit >= 0
+                      ? "text-[#1E6B43]"
+                      : "text-[#B91C1C]"
+                  }
+                >
+                  Ganancia: {wholesaleMargin.profit >= 0 ? "+" : ""}
+                  {formatARS(wholesaleMargin.profit)}
+                  {value.costo && value.costo > 0
+                    ? ` (${wholesaleMargin.pct >= 0 ? "+" : ""}${wholesaleMargin.pct}%)`
+                    : ""}
+                </span>
+              ) : (
+                "Disponible al elegir Mayorista en POS"
+              )}
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-3">

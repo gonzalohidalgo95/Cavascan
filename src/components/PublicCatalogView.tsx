@@ -28,6 +28,8 @@ import {
 import {
   getAvailableArticleCategories,
   getWineVariantImage,
+  type PublicCatalogAccentTheme,
+  type PublicCatalogCardLayout,
   type PublicCatalogItem,
   type PublicCatalogSummary,
   type WebOrderDeliveryMode,
@@ -69,6 +71,94 @@ import { usePWAInstall } from "../hooks/usePWAInstall";
 const NTFY_TOPIC = "hermelinda-pedidos";
 const OWNER_WHATSAPP_NUMBER = "+5492235246855";
 const DEFAULT_STORE_NAME = "Hermelinda – Almacén de vinos";
+
+type CatalogThemeTokens = {
+  text: string;
+  btn: string;
+  btnSoft: string;
+  badgeSoft: string;
+  borderActive: string;
+  ringActive: string;
+  tabActive: string;
+  focusBorder: string;
+  iconTintBg: string;
+  hoverSoft: string;
+  pillSolid: string;
+  cardHighlightBorder: string;
+};
+
+const CATALOG_THEME_STYLES: Record<PublicCatalogAccentTheme, CatalogThemeTokens> = {
+  burgundy: {
+    text: "text-[#7A1C2E]",
+    btn: "bg-[#7A1C2E] hover:bg-[#9E2A3F]",
+    btnSoft: "bg-[#7A1C2E]/[0.06] border-[#7A1C2E] text-[#7A1C2E]",
+    badgeSoft: "bg-[#7A1C2E]/10 text-[#7A1C2E] border-[#7A1C2E]/25",
+    borderActive: "border-[#7A1C2E]",
+    ringActive: "border-[#7A1C2E] bg-[#7A1C2E]/[0.06] ring-1 ring-[#7A1C2E]/30",
+    tabActive: "bg-[#7A1C2E] text-white",
+    focusBorder: "focus:border-[#7A1C2E]",
+    iconTintBg: "bg-[#7A1C2E]/10 text-[#7A1C2E]",
+    hoverSoft: "hover:bg-[#7A1C2E]/10",
+    pillSolid: "bg-[#7A1C2E] text-white",
+    cardHighlightBorder: "border-[#7A1C2E]/25",
+  },
+  emerald: {
+    text: "text-[#1E6B43]",
+    btn: "bg-[#1E6B43] hover:bg-[#165434]",
+    btnSoft: "bg-[#1E6B43]/[0.06] border-[#1E6B43] text-[#1E6B43]",
+    badgeSoft: "bg-[#1E6B43]/10 text-[#1E6B43] border-[#1E6B43]/25",
+    borderActive: "border-[#1E6B43]",
+    ringActive: "border-[#1E6B43] bg-[#1E6B43]/[0.06] ring-1 ring-[#1E6B43]/30",
+    tabActive: "bg-[#1E6B43] text-white",
+    focusBorder: "focus:border-[#1E6B43]",
+    iconTintBg: "bg-[#1E6B43]/10 text-[#1E6B43]",
+    hoverSoft: "hover:bg-[#1E6B43]/10",
+    pillSolid: "bg-[#1E6B43] text-white",
+    cardHighlightBorder: "border-[#1E6B43]/25",
+  },
+  navy: {
+    text: "text-[#1E3A5F]",
+    btn: "bg-[#1E3A5F] hover:bg-[#152B47]",
+    btnSoft: "bg-[#1E3A5F]/[0.06] border-[#1E3A5F] text-[#1E3A5F]",
+    badgeSoft: "bg-[#1E3A5F]/10 text-[#1E3A5F] border-[#1E3A5F]/25",
+    borderActive: "border-[#1E3A5F]",
+    ringActive: "border-[#1E3A5F] bg-[#1E3A5F]/[0.06] ring-1 ring-[#1E3A5F]/30",
+    tabActive: "bg-[#1E3A5F] text-white",
+    focusBorder: "focus:border-[#1E3A5F]",
+    iconTintBg: "bg-[#1E3A5F]/10 text-[#1E3A5F]",
+    hoverSoft: "hover:bg-[#1E3A5F]/10",
+    pillSolid: "bg-[#1E3A5F] text-white",
+    cardHighlightBorder: "border-[#1E3A5F]/25",
+  },
+  charcoal: {
+    text: "text-[#1F2937]",
+    btn: "bg-[#1F2937] hover:bg-[#111827]",
+    btnSoft: "bg-[#1F2937]/[0.06] border-[#1F2937] text-[#1F2937]",
+    badgeSoft: "bg-[#1F2937]/10 text-[#1F2937] border-[#1F2937]/25",
+    borderActive: "border-[#1F2937]",
+    ringActive: "border-[#1F2937] bg-[#1F2937]/[0.06] ring-1 ring-[#1F2937]/30",
+    tabActive: "bg-[#1F2937] text-white",
+    focusBorder: "focus:border-[#1F2937]",
+    iconTintBg: "bg-[#1F2937]/10 text-[#1F2937]",
+    hoverSoft: "hover:bg-[#1F2937]/10",
+    pillSolid: "bg-[#1F2937] text-white",
+    cardHighlightBorder: "border-[#1F2937]/25",
+  },
+  gold: {
+    text: "text-[#9A6700]",
+    btn: "bg-[#9A6700] hover:bg-[#7D5300]",
+    btnSoft: "bg-[#9A6700]/[0.08] border-[#9A6700] text-[#9A6700]",
+    badgeSoft: "bg-[#9A6700]/10 text-[#9A6700] border-[#9A6700]/25",
+    borderActive: "border-[#9A6700]",
+    ringActive: "border-[#9A6700] bg-[#9A6700]/[0.08] ring-1 ring-[#9A6700]/30",
+    tabActive: "bg-[#9A6700] text-white",
+    focusBorder: "focus:border-[#9A6700]",
+    iconTintBg: "bg-[#9A6700]/10 text-[#9A6700]",
+    hoverSoft: "hover:bg-[#9A6700]/10",
+    pillSolid: "bg-[#9A6700] text-white",
+    cardHighlightBorder: "border-[#9A6700]/25",
+  },
+};
 
 export interface CartLineItem {
   key: string;
@@ -353,6 +443,9 @@ function PublicWineCard({
   activeTypeFilter,
   activeVarietalFilter,
   searchQuery,
+  themeStyles,
+  cardLayout,
+  showStockQty,
 }: {
   item: PublicCatalogItem;
   cart: Record<string, number>;
@@ -362,6 +455,9 @@ function PublicWineCard({
   activeTypeFilter: "Todos" | WineCategory;
   activeVarietalFilter: string;
   searchQuery: string;
+  themeStyles: CatalogThemeTokens;
+  cardLayout: PublicCatalogCardLayout;
+  showStockQty: boolean;
 }) {
   const variants = useMemo(() => item.variants ?? [], [item.variants]);
   const hasVariants = variants.length > 0;
@@ -448,9 +544,13 @@ function PublicWineCard({
       .filter((entry) => entry.qty > 0);
   }, [cart, hasVariants, isParentOutOfStock, item.id, variants]);
 
+  const isCompact = cardLayout === "compact";
+
   return (
     <article
-      className={`rounded-2xl p-3.5 sm:p-4 flex gap-3.5 items-stretch shadow-[0_1px_2px_rgba(23,20,18,0.03)] border ${
+      className={`rounded-2xl flex items-stretch shadow-[0_1px_2px_rgba(23,20,18,0.03)] border ${
+        isCompact ? "p-2.5 sm:p-3 gap-2.5" : "p-3.5 sm:p-4 gap-3.5"
+      } ${
         isOutOfStock
           ? "bg-[#FAF8F5]/80 border-[#E6DFD5]"
           : "bg-white border-[#E6DFD5]"
@@ -458,7 +558,9 @@ function PublicWineCard({
     >
       {showImage && (
         <div
-          className={`w-20 sm:w-24 aspect-[3/4] rounded-xl bg-[#FAF8F5] border border-[#E6DFD5]/80 overflow-hidden shrink-0 flex items-center justify-center self-center ${
+          className={`${
+            isCompact ? "w-14 sm:w-16" : "w-20 sm:w-24"
+          } aspect-[3/4] rounded-xl bg-[#FAF8F5] border border-[#E6DFD5]/80 overflow-hidden shrink-0 flex items-center justify-center self-center ${
             isOutOfStock ? "opacity-55 grayscale-[25%]" : ""
           }`}
         >
@@ -473,13 +575,13 @@ function PublicWineCard({
         </div>
       )}
 
-      <div className="flex-1 min-w-0 flex flex-col justify-between gap-2.5">
+      <div className={`flex-1 min-w-0 flex flex-col justify-between ${isCompact ? "gap-1.5" : "gap-2.5"}`}>
         <div className="flex flex-col gap-1">
           <div className="flex items-start justify-between gap-2">
             <h2
-              className={`font-editorial text-lg sm:text-xl font-semibold leading-snug break-words ${
-                isOutOfStock ? "text-[#6E655F]" : "text-[#171412]"
-              }`}
+              className={`font-editorial font-semibold leading-snug break-words ${
+                isCompact ? "text-base sm:text-lg" : "text-lg sm:text-xl"
+              } ${isOutOfStock ? "text-[#6E655F]" : "text-[#171412]"}`}
             >
               {item.nombre}
             </h2>
@@ -517,7 +619,7 @@ function PublicWineCard({
 
           {/* Selectable subproducts / variants */}
           {hasVariants && (
-            <div className="pt-1.5 flex flex-col gap-1">
+            <div className="pt-1 flex flex-col gap-1">
               <span className="text-[11px] font-medium text-[#6E655F]">
                 Elegí variante / opción:
               </span>
@@ -538,10 +640,10 @@ function PublicWineCard({
                             ? "border-[#D97706] bg-[#FEF3C7] text-[#92400E]"
                             : "border-[#E6DFD5] bg-[#F2EEE8]/70 text-[#8C827A]"
                           : isActive
-                            ? "border-[#7A1C2E] bg-[#7A1C2E] text-white"
+                            ? `${themeStyles.borderActive} ${themeStyles.tabActive}`
                             : vQty > 0
-                              ? "border-[#7A1C2E]/45 bg-[#7A1C2E]/[0.06] text-[#7A1C2E]"
-                              : "border-[#E6DFD5] bg-[#FAF8F5] text-[#171412] hover:border-[#7A1C2E]/55"
+                              ? `${themeStyles.btnSoft}`
+                              : "border-[#E6DFD5] bg-[#FAF8F5] text-[#171412] hover:border-[#6E655F]"
                       }`}
                     >
                       <span className={vOut ? "line-through" : ""}>{v.label}</span>
@@ -555,7 +657,7 @@ function PublicWineCard({
                           className={`text-[10px] font-mono font-bold tabular-nums px-1 rounded ${
                             isActive
                               ? "bg-white/20 text-white"
-                              : "bg-[#7A1C2E] text-white"
+                              : themeStyles.pillSolid
                           }`}
                         >
                           {vQty}
@@ -572,22 +674,22 @@ function PublicWineCard({
         <div className="pt-1 flex flex-col gap-1.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <span
-              className={`font-mono text-base sm:text-lg font-bold tabular-nums ${
-                isOutOfStock ? "text-[#6E655F] line-through decoration-1" : "text-[#7A1C2E]"
-              }`}
+              className={`font-mono font-bold tabular-nums ${
+                isCompact ? "text-sm sm:text-base" : "text-base sm:text-lg"
+              } ${isOutOfStock ? "text-[#6E655F] line-through decoration-1" : themeStyles.text}`}
             >
               {formatARS(effectivePrice)}
             </span>
 
             {isOutOfStock ? (
-              <span className="min-h-[36px] px-3 rounded-xl border border-[#E6DFD5] bg-[#F2EEE8] text-xs font-semibold text-[#6E655F] inline-flex items-center">
+              <span className="min-h-[34px] px-3 rounded-xl border border-[#E6DFD5] bg-[#F2EEE8] text-xs font-semibold text-[#6E655F] inline-flex items-center">
                 Sin stock
               </span>
             ) : (
               <div
                 className={`inline-flex items-center rounded-xl border ${
                   quantity > 0
-                    ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.04]"
+                    ? themeStyles.btnSoft
                     : "border-[#E6DFD5] bg-[#FAF8F5]"
                 }`}
               >
@@ -598,7 +700,9 @@ function PublicWineCard({
                   aria-label={`Quitar una unidad de ${item.nombre}${
                     activeVariant ? ` ${activeVariant.label}` : ""
                   }`}
-                  className="min-h-[40px] min-w-[40px] flex items-center justify-center text-[#171412] disabled:opacity-35 hover:bg-black/5 rounded-l-xl transition-colors"
+                  className={`${
+                    isCompact ? "min-h-[34px] min-w-[34px]" : "min-h-[40px] min-w-[40px]"
+                  } flex items-center justify-center text-[#171412] disabled:opacity-35 hover:bg-black/5 rounded-l-xl transition-colors`}
                 >
                   <Minus className="w-4 h-4" />
                 </button>
@@ -607,7 +711,7 @@ function PublicWineCard({
                     activeVariant ? ` ${activeVariant.label}` : ""
                   }`}
                   className={`min-w-[28px] text-center font-mono text-sm font-semibold tabular-nums ${
-                    quantity > 0 ? "text-[#7A1C2E]" : "text-[#6E655F]"
+                    quantity > 0 ? themeStyles.text : "text-[#6E655F]"
                   }`}
                 >
                   {quantity}
@@ -624,7 +728,9 @@ function PublicWineCard({
                   aria-label={`Agregar una unidad de ${item.nombre}${
                     activeVariant ? ` ${activeVariant.label}` : ""
                   }`}
-                  className="min-h-[40px] min-w-[40px] flex items-center justify-center text-[#7A1C2E] disabled:opacity-35 disabled:cursor-not-allowed hover:bg-[#7A1C2E]/10 rounded-r-xl transition-colors"
+                  className={`${
+                    isCompact ? "min-h-[34px] min-w-[34px]" : "min-h-[40px] min-w-[40px]"
+                  } flex items-center justify-center ${themeStyles.text} disabled:opacity-35 disabled:cursor-not-allowed ${themeStyles.hoverSoft} rounded-r-xl transition-colors`}
                 >
                   <Plus className="w-4 h-4" />
                 </button>
@@ -632,20 +738,24 @@ function PublicWineCard({
             )}
           </div>
 
-          {!isOutOfStock && effectiveStock !== null && (isAtStockLimit || effectiveStock <= 6) && (
-            <p
-              className={`text-[11px] font-medium tabular-nums ${
-                isAtStockLimit ? "text-[#92400E]" : "text-[#6E655F]"
-              }`}
-            >
-              {isAtStockLimit
-                ? `Stock máximo alcanzado (${effectiveStock} disp.)`
-                : `Disponibles: ${remainingParentStock} de ${effectiveStock}`}
-            </p>
-          )}
+          {!isOutOfStock &&
+            effectiveStock !== null &&
+            (isAtStockLimit || (showStockQty && effectiveStock <= 6)) && (
+              <p
+                className={`text-[11px] font-medium tabular-nums ${
+                  isAtStockLimit ? "text-[#92400E]" : "text-[#6E655F]"
+                }`}
+              >
+                {isAtStockLimit
+                  ? showStockQty
+                    ? `Stock máximo alcanzado (${effectiveStock} disp.)`
+                    : "Stock máximo alcanzado"
+                  : `Disponibles: ${remainingParentStock} de ${effectiveStock}`}
+              </p>
+            )}
 
           {variantsInCartSummary.length > 0 && (
-            <p className="text-[11px] font-medium text-[#7A1C2E] tabular-nums">
+            <p className={`text-[11px] font-medium ${themeStyles.text} tabular-nums`}>
               En tu pedido:{" "}
               {variantsInCartSummary
                 .map((e) => `${e.variant.label} (${e.qty})`)
@@ -722,6 +832,25 @@ export default function PublicCatalogView() {
   } | null>(null);
 
   const activeStoreName = catalog?.storeName?.trim() || DEFAULT_STORE_NAME;
+  const catalogLabel = (catalog?.catalogLabel || "").trim();
+  const isWholesaleCatalog = catalog?.priceTier === "wholesale";
+  const accentTheme: PublicCatalogAccentTheme = catalog?.accentTheme ?? "burgundy";
+  const themeStyles =
+    CATALOG_THEME_STYLES[accentTheme] ?? CATALOG_THEME_STYLES.burgundy;
+  const cardLayout: PublicCatalogCardLayout =
+    catalog?.cardLayout === "compact" ? "compact" : "grid";
+  const showOutOfStock = catalog?.showOutOfStock !== false;
+  const showStockQty = catalog?.showStockQty !== false;
+  const applyPromotions = catalog?.applyPromotions !== false;
+  const minOrderAmount = Math.max(0, Math.round(Number(catalog?.minOrderAmount ?? 0)));
+  const minOrderUnits = Math.max(0, Math.round(Number(catalog?.minOrderUnits ?? 0)));
+  const heroBadge = (catalog?.heroBadge || "").trim();
+  const heroSubtitle = (catalog?.heroSubtitle || "").trim();
+  const bannerDataUrl = (catalog?.bannerDataUrl || "").trim();
+  const displayStoreTitle = catalogLabel
+    ? `${activeStoreName} (${catalogLabel})`
+    : activeStoreName;
+
   const activeNtfyTopic = catalog?.ntfyTopic?.trim() || NTFY_TOPIC;
   const activeWhatsAppNumber = catalog?.whatsappNumber?.trim() || OWNER_WHATSAPP_NUMBER;
   const activeLogoSrc = (catalog?.logoDataUrl || catalog?.logoUrl || "").trim();
@@ -761,10 +890,10 @@ export default function PublicCatalogView() {
   const storeWaHref = useMemo(
     () =>
       getWhatsAppHref(
-        `Hola ${activeStoreName}, tengo una consulta sobre el catálogo.`,
+        `Hola ${displayStoreTitle}, tengo una consulta sobre el catálogo.`,
         activeWhatsAppNumber
       ),
-    [activeStoreName, activeWhatsAppNumber]
+    [activeWhatsAppNumber, displayStoreTitle]
   );
   const defaultShippingCost = Math.max(0, Number(catalog?.defaultShippingCost ?? 0));
   const freeShippingEnabled = Boolean(catalog?.freeShippingEnabled);
@@ -779,8 +908,10 @@ export default function PublicCatalogView() {
   }, [activeLogoSrc]);
 
   useEffect(() => {
-    document.title = `${activeStoreName} | Catálogo`;
-  }, [activeStoreName]);
+    document.title = catalogLabel
+      ? `${activeStoreName} · ${catalogLabel} | Catálogo`
+      : `${activeStoreName} | Catálogo`;
+  }, [activeStoreName, catalogLabel]);
 
   const loadCatalog = () => {
     setReloadSeq((n) => n + 1);
@@ -881,17 +1012,30 @@ export default function PublicCatalogView() {
     return () => window.removeEventListener("scroll", onScroll);
   }, []);
 
+  const visibleItems = useMemo(() => {
+    if (showOutOfStock) return items;
+    return items.filter((it) => {
+      const stock = getEffectiveCatalogStock(it);
+      const parentOut = Boolean(it.outOfStock) || stock === 0;
+      if (parentOut) return false;
+      if (Array.isArray(it.variants) && it.variants.length > 0) {
+        return it.variants.some((v) => !v.outOfStock);
+      }
+      return true;
+    });
+  }, [items, showOutOfStock]);
+
   const catalogTypeTabs = useMemo<Array<"Todos" | WineCategory>>(
-    () => ["Todos", ...getAvailableArticleCategories(items)],
-    [items]
+    () => ["Todos", ...getAvailableArticleCategories(visibleItems)],
+    [visibleItems]
   );
 
   const categoryCounts = useMemo(() => {
-    const counts: Record<string, number> = { Todos: items.length };
+    const counts: Record<string, number> = { Todos: visibleItems.length };
     for (const tab of catalogTypeTabs) {
       if (tab !== "Todos") counts[tab] = 0;
     }
-    for (const it of items) {
+    for (const it of visibleItems) {
       const cats = new Set<WineCategory>([it.tipo]);
       if (Array.isArray(it.variants)) {
         for (const v of it.variants) cats.add(v.tipo);
@@ -901,14 +1045,14 @@ export default function PublicCatalogView() {
       }
     }
     return counts;
-  }, [catalogTypeTabs, items]);
+  }, [catalogTypeTabs, visibleItems]);
 
   const filterOptions = useMemo(() => {
     const wineries = Array.from(
-      new Set(items.map((w) => w.bodega.trim()).filter(Boolean))
+      new Set(visibleItems.map((w) => w.bodega.trim()).filter(Boolean))
     ).sort((a, b) => a.localeCompare(b, "es"));
     const varietalSet = new Set<string>();
-    for (const w of items) {
+    for (const w of visibleItems) {
       if (w.varietal.trim()) varietalSet.add(w.varietal.trim());
       if (Array.isArray(w.variants)) {
         for (const v of w.variants) {
@@ -919,9 +1063,9 @@ export default function PublicCatalogView() {
     const varietals = Array.from(varietalSet).sort((a, b) =>
       a.localeCompare(b, "es")
     );
-    const regionCatalog = buildRegionFilterOptions(items);
+    const regionCatalog = buildRegionFilterOptions(visibleItems);
     return { wineries, varietals, regionCatalog };
-  }, [items]);
+  }, [visibleItems]);
 
   const availableZoneOptions = useMemo(
     () =>
@@ -935,7 +1079,7 @@ export default function PublicCatalogView() {
     const normQuery = normalizeSearchText(search);
     const tokens = normQuery ? normQuery.split(" ").filter(Boolean) : [];
 
-    const matched = items.filter((item) => {
+    const matched = visibleItems.filter((item) => {
       if (
         typeFilter !== "Todos" &&
         item.tipo !== typeFilter &&
@@ -987,12 +1131,12 @@ export default function PublicCatalogView() {
     }
     return matched;
   }, [
-    items,
     regionFilter,
     search,
     sortBy,
     typeFilter,
     varietalFilter,
+    visibleItems,
     wineryFilter,
     zoneFilter,
   ]);
@@ -1000,8 +1144,11 @@ export default function PublicCatalogView() {
   const itemMap = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
 
   const activeCatalogPromos = useMemo(
-    () => promotions.filter((p) => isPromotionActiveNow(p, "catalog")),
-    [promotions]
+    () =>
+      applyPromotions
+        ? promotions.filter((p) => isPromotionActiveNow(p, "catalog"))
+        : [],
+    [applyPromotions, promotions]
   );
 
   const promoMap = useMemo(
@@ -1259,6 +1406,11 @@ export default function PublicCatalogView() {
 
   const totalAmount = Math.round(evalResult.totalNet);
   const promoSavings = Math.round(evalResult.totalPromoSavings);
+  const missingMinAmount =
+    minOrderAmount > 0 ? Math.max(0, minOrderAmount - totalAmount) : 0;
+  const missingMinUnits =
+    minOrderUnits > 0 ? Math.max(0, minOrderUnits - totalBottles) : 0;
+  const meetsMinOrder = missingMinAmount === 0 && missingMinUnits === 0;
 
   const selectedZone = useMemo(
     () =>
@@ -1521,6 +1673,21 @@ export default function PublicCatalogView() {
       return;
     }
 
+    if (minOrderAmount > 0 && totalAmount < minOrderAmount) {
+      setFormError(
+        `La compra mínima para este catálogo es de ${formatARS(minOrderAmount)}. Te faltan ${formatARS(minOrderAmount - totalAmount)}.`
+      );
+      return;
+    }
+
+    if (minOrderUnits > 0 && totalBottles < minOrderUnits) {
+      const remUnits = minOrderUnits - totalBottles;
+      setFormError(
+        `El pedido mínimo para este catálogo es de ${minOrderUnits} ${minOrderUnits === 1 ? "unidad" : "unidades"}. Te ${remUnits === 1 ? "falta 1 unidad" : `faltan ${remUnits} unidades`}.`
+      );
+      return;
+    }
+
     if (!deliveryMode) {
       setFormError("Seleccioná la modalidad de entrega: Retiro en local o Envío a domicilio.");
       return;
@@ -1612,7 +1779,7 @@ export default function PublicCatalogView() {
       totalBottles,
       subtotal: totalAmount,
       totalAmount: grandTotal,
-      storeName: activeStoreName,
+      storeName: displayStoreTitle,
     });
 
     setSendingOrder(true);
@@ -1620,7 +1787,7 @@ export default function PublicCatalogView() {
       await createPublicWebOrderInFirestore({
         ownerId,
         catalogId: catalog?.catalogId || requestedCatalogId,
-        storeName: activeStoreName,
+        storeName: displayStoreTitle,
         customerName: cleanName,
         customerPhone: cleanWa,
         deliveryMode,
@@ -1704,7 +1871,9 @@ export default function PublicCatalogView() {
                 />
               </div>
             )}
-            <h1 className="font-editorial text-2xl sm:text-3xl font-bold tracking-tight text-[#7A1C2E] leading-tight">
+            <h1
+              className={`font-editorial text-2xl sm:text-3xl font-bold tracking-tight ${themeStyles.text} leading-tight`}
+            >
               {activeStoreName}
             </h1>
           </div>
@@ -1778,9 +1947,20 @@ export default function PublicCatalogView() {
                 />
               </div>
             )}
-            <h1 className="font-editorial text-2xl sm:text-3xl font-bold tracking-tight text-[#7A1C2E] leading-tight truncate">
-              {activeStoreName}
-            </h1>
+            <div className="min-w-0 flex items-center gap-2">
+              <h1
+                className={`font-editorial text-2xl sm:text-3xl font-bold tracking-tight ${themeStyles.text} leading-tight truncate`}
+              >
+                {activeStoreName}
+              </h1>
+              {(catalogLabel || isWholesaleCatalog) && (
+                <span
+                  className={`shrink-0 px-2 py-0.5 rounded-md border text-[11px] font-semibold ${themeStyles.badgeSoft}`}
+                >
+                  {catalogLabel || "Mayorista"}
+                </span>
+              )}
+            </div>
           </div>
 
           {totalBottles > 0 && (
@@ -1792,7 +1972,7 @@ export default function PublicCatalogView() {
                 setSendError(null);
                 setShowOrderModal(true);
               }}
-              className="min-h-[40px] px-3 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] transition-colors inline-flex items-center gap-1.5 shrink-0 tabular-nums"
+              className={`min-h-[40px] px-3 rounded-xl ${themeStyles.btn} text-white text-xs font-semibold transition-colors inline-flex items-center gap-1.5 shrink-0 tabular-nums`}
             >
               <ShoppingBag className="w-4 h-4" />
               <span>{totalBottles}</span>
@@ -1814,7 +1994,7 @@ export default function PublicCatalogView() {
               <button
                 type="button"
                 onClick={() => void install()}
-                className="px-3 py-1.5 rounded-lg bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white font-semibold transition-colors"
+                className={`px-3 py-1.5 rounded-lg ${themeStyles.btn} text-white font-semibold transition-colors`}
               >
                 Instalar App
               </button>
@@ -1836,6 +2016,68 @@ export default function PublicCatalogView() {
           totalBottles > 0 ? "pb-28" : "pb-10"
         }`}
       >
+        {/* Custom Hero Banner / Storefront Copy */}
+        {!loading &&
+          !loadError &&
+          catalog &&
+          catalog.published !== false &&
+          (bannerDataUrl ||
+            heroBadge ||
+            heroSubtitle ||
+            minOrderAmount > 0 ||
+            minOrderUnits > 0) && (
+            <section
+              aria-label="Presentación del catálogo"
+              className="bg-white border border-[#E6DFD5] rounded-2xl overflow-hidden shadow-[0_1px_2px_rgba(23,20,18,0.03)]"
+            >
+              {bannerDataUrl && (
+                <div className="w-full max-h-56 sm:max-h-68 overflow-hidden bg-[#FAF8F5] border-b border-[#E6DFD5]">
+                  <img
+                    src={bannerDataUrl}
+                    alt={heroBadge || activeStoreName}
+                    className="w-full h-full max-h-56 sm:max-h-68 object-cover"
+                  />
+                </div>
+              )}
+              {(heroBadge || heroSubtitle || minOrderAmount > 0 || minOrderUnits > 0) && (
+                <div className="px-4 py-3.5 sm:px-5 sm:py-4 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1 flex flex-col gap-1">
+                    {heroBadge && (
+                      <span
+                        className={`text-[11px] font-bold uppercase tracking-wider ${themeStyles.text}`}
+                      >
+                        {heroBadge}
+                      </span>
+                    )}
+                    {heroSubtitle && (
+                      <p className="text-xs sm:text-sm text-[#171412] font-medium leading-relaxed">
+                        {heroSubtitle}
+                      </p>
+                    )}
+                  </div>
+                  {(minOrderAmount > 0 || minOrderUnits > 0) && (
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {minOrderAmount > 0 && (
+                        <span
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold tabular-nums ${themeStyles.badgeSoft}`}
+                        >
+                          Compra mín. {formatARS(minOrderAmount)}
+                        </span>
+                      )}
+                      {minOrderUnits > 0 && (
+                        <span
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold tabular-nums ${themeStyles.badgeSoft}`}
+                        >
+                          Mín. {minOrderUnits} {minOrderUnits === 1 ? "unidad" : "unidades"}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
         {/* Collapsible Store Information Card */}
         {!loading && !loadError && catalog && (
           <section
@@ -1849,7 +2091,9 @@ export default function PublicCatalogView() {
               className="w-full min-h-[48px] px-4 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[#FAF8F5]/70 transition-colors"
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-8 h-8 rounded-lg bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center shrink-0">
+                <div
+                  className={`w-8 h-8 rounded-lg ${themeStyles.iconTintBg} flex items-center justify-center shrink-0`}
+                >
                   <Store className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
@@ -1862,7 +2106,7 @@ export default function PublicCatalogView() {
                 </div>
               </div>
 
-              <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#7A1C2E] shrink-0">
+              <span className={`inline-flex items-center gap-1 text-xs font-semibold ${themeStyles.text} shrink-0`}>
                 <span>{showStoreInfo ? "Ocultar" : "Ver info"}</span>
                 {showStoreInfo ? (
                   <ChevronUp className="w-4 h-4" />
@@ -1877,16 +2121,16 @@ export default function PublicCatalogView() {
                 {(storeAddress || safeMapsHref) && (
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-start gap-2 min-w-0">
-                      <MapPin className="w-4 h-4 text-[#7A1C2E] shrink-0 mt-0.5" />
+                      <MapPin className={`w-4 h-4 ${themeStyles.text} shrink-0 mt-0.5`} />
                       {safeMapsHref ? (
                         <a
                           href={safeMapsHref}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="text-xs sm:text-sm font-medium text-[#171412] hover:text-[#7A1C2E] underline decoration-[#E6DFD5] hover:decoration-[#7A1C2E] inline-flex items-center gap-1.5"
+                          className="text-xs sm:text-sm font-medium text-[#171412] underline decoration-[#E6DFD5] inline-flex items-center gap-1.5"
                         >
                           <span>{storeAddress || "Ver ubicación en Google Maps"}</span>
-                          <ExternalLink className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
+                          <ExternalLink className={`w-3.5 h-3.5 ${themeStyles.text} shrink-0`} />
                         </a>
                       ) : (
                         <span className="text-xs sm:text-sm text-[#171412]">
@@ -1915,7 +2159,7 @@ export default function PublicCatalogView() {
                       rel="noopener noreferrer"
                       className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-2 transition-colors"
                     >
-                      <Instagram className="w-4 h-4 text-[#7A1C2E]" />
+                      <Instagram className={`w-4 h-4 ${themeStyles.text}`} />
                       <span>{instagramLabel || "Instagram"}</span>
                       <ExternalLink className="w-3 h-3 text-[#6E655F]" />
                     </a>
@@ -1926,7 +2170,7 @@ export default function PublicCatalogView() {
                       href={storeTelHref}
                       className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 font-mono tabular-nums"
                     >
-                      <Phone className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                      <Phone className={`w-3.5 h-3.5 ${themeStyles.text}`} />
                       <span>{activeWhatsAppNumber}</span>
                     </a>
                   )}
@@ -1946,7 +2190,7 @@ export default function PublicCatalogView() {
 
         {loading ? (
           <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 flex flex-col items-center justify-center gap-3 text-sm text-[#6E655F]">
-            <RefreshCw className="w-5 h-5 animate-spin text-[#7A1C2E]" />
+            <RefreshCw className={`w-5 h-5 animate-spin ${themeStyles.text}`} />
             <span>Cargando catálogo...</span>
           </div>
         ) : loadError ? (
@@ -1956,21 +2200,25 @@ export default function PublicCatalogView() {
             <button
               type="button"
               onClick={() => void loadCatalog()}
-              className="min-h-[44px] px-4 rounded-xl bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F]"
+              className={`min-h-[44px] px-4 rounded-xl ${themeStyles.btn} text-white text-xs font-semibold`}
             >
               Reintentar
             </button>
           </div>
-        ) : !catalog || items.length === 0 ? (
+        ) : !catalog || catalog.published === false || visibleItems.length === 0 ? (
           <div className="bg-white border border-[#E6DFD5] rounded-2xl p-8 flex flex-col items-center text-center gap-3">
-            <div className="w-12 h-12 rounded-2xl bg-[#7A1C2E]/10 text-[#7A1C2E] flex items-center justify-center">
+            <div className={`w-12 h-12 rounded-2xl ${themeStyles.iconTintBg} flex items-center justify-center`}>
               <Store className="w-6 h-6" />
             </div>
             <h2 className="font-editorial text-2xl font-semibold text-[#171412]">
-              Catálogo en preparación
+              {catalog && catalog.published === false
+                ? "Catálogo pausado temporalmente"
+                : "Catálogo en preparación"}
             </h2>
             <p className="text-sm text-[#6E655F] max-w-md">
-              Todavía no hay productos publicados en este catálogo. Volvé a consultarlo en unos minutos.
+              {catalog && catalog.published === false
+                ? "Este catálogo no está recibiendo pedidos en este momento. Consultanos por WhatsApp si necesitás ayuda."
+                : "Todavía no hay productos publicados en este catálogo. Volvé a consultarlo en unos minutos."}
             </p>
           </div>
         ) : (
@@ -2007,7 +2255,7 @@ export default function PublicCatalogView() {
                   onChange={(e) => setSearch(e.target.value)}
                   aria-label="Buscar producto, marca, región o categoría"
                   placeholder="Buscar producto, marca, región o zona..."
-                  className="w-full min-h-[44px] pl-10 pr-10 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                  className={`w-full min-h-[44px] pl-10 pr-10 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412] focus:outline-none ${themeStyles.focusBorder}`}
                 />
                 {search && (
                   <button
@@ -2040,7 +2288,7 @@ export default function PublicCatalogView() {
                       onClick={() => setTypeFilter(tab)}
                       className={`min-h-[38px] px-3 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors tabular-nums ${
                         active
-                          ? "bg-[#7A1C2E] text-white"
+                          ? themeStyles.tabActive
                           : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#171412] hover:bg-[#F2EEE8]"
                       }`}
                     >
@@ -2061,7 +2309,7 @@ export default function PublicCatalogView() {
                       varietalFilter !== "all" ||
                       regionFilter !== "all" ||
                       zoneFilter !== "all"
-                        ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.06] text-[#7A1C2E]"
+                        ? themeStyles.btnSoft
                         : "border-[#E6DFD5] bg-[#FAF8F5] text-[#171412]"
                     }`}
                   >
@@ -2078,16 +2326,16 @@ export default function PublicCatalogView() {
                   </button>
 
                   <span className="text-xs text-[#6E655F] tabular-nums">
-                    {filteredItems.length === items.length
-                      ? `${items.length} ${items.length === 1 ? "producto" : "productos"}`
-                      : `${filteredItems.length} de ${items.length} productos`}
+                    {filteredItems.length === visibleItems.length
+                      ? `${visibleItems.length} ${visibleItems.length === 1 ? "producto" : "productos"}`
+                      : `${filteredItems.length} de ${visibleItems.length} productos`}
                   </span>
 
                   {hasActiveFilters && (
                     <button
                       type="button"
                       onClick={resetFilters}
-                      className="text-xs font-semibold text-[#7A1C2E] hover:underline"
+                      className={`text-xs font-semibold ${themeStyles.text} hover:underline`}
                     >
                       Limpiar
                     </button>
@@ -2454,14 +2702,20 @@ export default function PublicCatalogView() {
                   <button
                     type="button"
                     onClick={resetFilters}
-                    className="min-h-[42px] px-4 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold text-[#7A1C2E] hover:bg-[#F2EEE8]"
+                    className={`min-h-[42px] px-4 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-semibold ${themeStyles.text} hover:bg-[#F2EEE8]`}
                   >
                     Limpiar filtros
                   </button>
                 )}
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              <div
+                className={
+                  cardLayout === "compact"
+                    ? "grid grid-cols-1 md:grid-cols-2 gap-2.5"
+                    : "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5"
+                }
+              >
                 {filteredItems.map((item) => (
                   <PublicWineCard
                     key={item.id}
@@ -2479,6 +2733,9 @@ export default function PublicCatalogView() {
                     activeTypeFilter={typeFilter}
                     activeVarietalFilter={varietalFilter}
                     searchQuery={search}
+                    themeStyles={themeStyles}
+                    cardLayout={cardLayout}
+                    showStockQty={showStockQty}
                   />
                 ))}
               </div>
@@ -2493,7 +2750,7 @@ export default function PublicCatalogView() {
           type="button"
           onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
           aria-label="Volver arriba"
-          className={`fixed right-4 z-30 min-h-[42px] px-3 rounded-full bg-white/95 border border-[#E6DFD5] shadow-md text-xs font-semibold text-[#7A1C2E] hover:bg-[#FAF8F5] inline-flex items-center gap-1 transition-all ${
+          className={`fixed right-4 z-30 min-h-[42px] px-3 rounded-full bg-white/95 border border-[#E6DFD5] shadow-md text-xs font-semibold ${themeStyles.text} hover:bg-[#FAF8F5] inline-flex items-center gap-1 transition-all ${
             totalBottles > 0 ? "bottom-22" : "bottom-5"
           }`}
         >
@@ -2514,6 +2771,15 @@ export default function PublicCatalogView() {
               <span className="font-mono text-lg font-bold text-[#171412] tabular-nums">
                 {formatARS(totalAmount)}
               </span>
+              {!meetsMinOrder && (
+                <span className="text-[11px] font-semibold text-[#92400E] truncate tabular-nums">
+                  {missingMinAmount > 0 && missingMinUnits > 0
+                    ? `Faltan ${formatARS(missingMinAmount)} y ${missingMinUnits} u. para el mínimo`
+                    : missingMinAmount > 0
+                      ? `Te faltan ${formatARS(missingMinAmount)} para el mínimo`
+                      : `Te faltan ${missingMinUnits} ${missingMinUnits === 1 ? "unidad" : "unidades"} para el mínimo`}
+                </span>
+              )}
             </div>
 
             <button
@@ -2524,7 +2790,7 @@ export default function PublicCatalogView() {
                 setSendError(null);
                 setShowOrderModal(true);
               }}
-              className="min-h-[46px] px-5 rounded-xl bg-[#7A1C2E] text-white text-sm font-semibold hover:bg-[#9E2A3F] transition-colors inline-flex items-center gap-2 shrink-0"
+              className={`min-h-[46px] px-5 rounded-xl ${themeStyles.btn} text-white text-sm font-semibold transition-colors inline-flex items-center gap-2 shrink-0`}
             >
               <ShoppingBag className="w-4 h-4" />
               <span>Ver pedido</span>
@@ -2745,19 +3011,36 @@ export default function PublicCatalogView() {
                       Total ({totalBottles}{" "}
                       {totalBottles === 1 ? "unidad" : "unidades"})
                     </span>
-                    <span className="font-mono text-xl font-bold text-[#7A1C2E] tabular-nums">
+                    <span className={`font-mono text-xl font-bold ${themeStyles.text} tabular-nums`}>
                       {formatARS(totalAmount)}
                     </span>
                   </div>
 
+                  {!meetsMinOrder && (
+                    <div
+                      role="status"
+                      className="rounded-xl border border-[#F59E0B]/45 bg-[#FFFBEB] px-3 py-2 text-xs text-[#92400E] flex items-start gap-2 tabular-nums"
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0 text-[#D97706] mt-0.5" />
+                      <span>
+                        {missingMinAmount > 0 && missingMinUnits > 0
+                          ? `Pedido mínimo: ${formatARS(minOrderAmount)} y ${minOrderUnits} unidades. Te faltan ${formatARS(missingMinAmount)} y ${missingMinUnits} u.`
+                          : missingMinAmount > 0
+                            ? `La compra mínima para este catálogo es de ${formatARS(minOrderAmount)}. Te faltan ${formatARS(missingMinAmount)}.`
+                            : `El pedido mínimo para este catálogo es de ${minOrderUnits} ${minOrderUnits === 1 ? "unidad" : "unidades"}. Te ${missingMinUnits === 1 ? "falta 1 unidad" : `faltan ${missingMinUnits} unidades`}.`}
+                      </span>
+                    </div>
+                  )}
+
                   <button
                     type="button"
+                    disabled={!meetsMinOrder}
                     onClick={() => {
                       setFormError(null);
                       setSendError(null);
                       setShowCheckoutForm(true);
                     }}
-                    className="w-full min-h-[48px] px-5 rounded-xl bg-[#7A1C2E] text-white text-sm font-semibold hover:bg-[#9E2A3F] transition-colors"
+                    className={`w-full min-h-[48px] px-5 rounded-xl ${themeStyles.btn} text-white text-sm font-semibold disabled:opacity-45 disabled:cursor-not-allowed transition-colors`}
                   >
                     Confirmar pedido
                   </button>
@@ -2785,14 +3068,14 @@ export default function PublicCatalogView() {
                         aria-pressed={deliveryMode === "pickup"}
                         className={`p-3 rounded-xl border text-left transition-all flex items-start gap-2.5 ${
                           deliveryMode === "pickup"
-                            ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.06] ring-1 ring-[#7A1C2E]/30"
-                            : "border-[#E6DFD5] bg-[#FAF8F5] hover:border-[#7A1C2E]/50"
+                            ? themeStyles.ringActive
+                            : "border-[#E6DFD5] bg-[#FAF8F5] hover:border-[#6E655F]"
                         }`}
                       >
                         <div
                           className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
                             deliveryMode === "pickup"
-                              ? "bg-[#7A1C2E] text-white"
+                              ? themeStyles.pillSolid
                               : "bg-white border border-[#E6DFD5] text-[#6E655F]"
                           }`}
                         >
@@ -2817,14 +3100,14 @@ export default function PublicCatalogView() {
                         aria-pressed={deliveryMode === "delivery"}
                         className={`p-3 rounded-xl border text-left transition-all flex items-start gap-2.5 ${
                           deliveryMode === "delivery"
-                            ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.06] ring-1 ring-[#7A1C2E]/30"
-                            : "border-[#E6DFD5] bg-[#FAF8F5] hover:border-[#7A1C2E]/50"
+                            ? themeStyles.ringActive
+                            : "border-[#E6DFD5] bg-[#FAF8F5] hover:border-[#6E655F]"
                         }`}
                       >
                         <div
                           className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
                             deliveryMode === "delivery"
-                              ? "bg-[#7A1C2E] text-white"
+                              ? themeStyles.pillSolid
                               : "bg-white border border-[#E6DFD5] text-[#6E655F]"
                           }`}
                         >
@@ -2882,14 +3165,14 @@ export default function PublicCatalogView() {
                             aria-pressed={active}
                             className={`p-2.5 rounded-xl border text-left transition-all flex items-start gap-2 ${
                               active
-                                ? "border-[#7A1C2E] bg-[#7A1C2E]/[0.06] ring-1 ring-[#7A1C2E]/30"
-                                : "border-[#E6DFD5] bg-[#FAF8F5] hover:border-[#7A1C2E]/50"
+                                ? themeStyles.ringActive
+                                : "border-[#E6DFD5] bg-[#FAF8F5] hover:border-[#6E655F]"
                             }`}
                           >
                             <div
                               className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
                                 active
-                                  ? "bg-[#7A1C2E] text-white"
+                                  ? themeStyles.pillSolid
                                   : "bg-white border border-[#E6DFD5] text-[#6E655F]"
                               }`}
                             >
@@ -3168,7 +3451,7 @@ export default function PublicCatalogView() {
                       </div>
                       <div className="pt-1 border-t border-[#E6DFD5] flex items-center justify-between font-bold text-sm text-[#171412]">
                         <span>Total</span>
-                        <span className="font-mono text-[#7A1C2E]">
+                        <span className={`font-mono ${themeStyles.text}`}>
                           {formatARS(grandTotal)}
                         </span>
                       </div>
@@ -3268,7 +3551,7 @@ export default function PublicCatalogView() {
                   <button
                     type="submit"
                     disabled={sendingOrder}
-                    className="flex-1 min-h-[46px] px-5 rounded-xl bg-[#7A1C2E] text-white text-sm font-semibold hover:bg-[#9E2A3F] disabled:opacity-60 inline-flex items-center justify-center gap-2"
+                    className={`flex-1 min-h-[46px] px-5 rounded-xl ${themeStyles.btn} text-white text-sm font-semibold disabled:opacity-60 inline-flex items-center justify-center gap-2`}
                   >
                     {sendingOrder ? (
                       <>

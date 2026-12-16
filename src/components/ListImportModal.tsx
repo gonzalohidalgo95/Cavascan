@@ -582,7 +582,7 @@ export default function ListImportModal({
                     className="w-4 h-4 accent-[#7A1C2E]"
                   />
                   <span>
-                    Consultar precio en vinotecas online para artículos sin precio (cuando importes con precios)
+                    Completar precio de referencia automáticamente si falta (cuando importes con precios)
                   </span>
                 </label>
               </div>

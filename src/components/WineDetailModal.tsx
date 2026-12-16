@@ -1,11 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Building2,
   Camera,
   Check,
-  AlertTriangle,
-  Clock,
-  ExternalLink,
   Flag,
   Globe,
   History,
@@ -28,6 +25,7 @@ import {
 import {
   ARTICLE_CATEGORY_GROUPS,
   WINE_CATEGORIES,
+  appendWineChangeHistory,
   appendWinePriceHistoryIfChanged,
   buildIndependentVariantName,
   getAvailableArticleCategories,
@@ -36,9 +34,8 @@ import {
   saveCustomArticleCategory,
   type ImageSearchApiResponse,
   type ImageSearchOption,
-  type StoreMatch,
-  type UnavailableSource,
   type WineCategory,
+  type WineChangeHistoryTipo,
   type WineItem,
 } from "../types/wine";
 import type { Supplier } from "../types/erp";
@@ -49,7 +46,6 @@ import {
 } from "../lib/promotionsEngine";
 import { generateInternalSku, normalizeBarcode } from "../lib/barcodeUtils";
 import { fetchProxiedImageAsDataUrl, formatARS } from "../lib/storage";
-import { fetchEnrichWithCache } from "../lib/enrichCache";
 import { authFetch } from "../lib/authFetch";
 import { auth, formatFirestoreUserError, isVerifiedNonAnonymousUser } from "../lib/firebase";
 import {
@@ -65,6 +61,12 @@ import ArticlePricingEditor, {
   type ArticlePricingValues,
 } from "./ArticlePricingEditor";
 import BarcodeCameraModal from "./BarcodeCameraModal";
+import {
+  GlobalCatalogOverlay,
+  ImageSearchOverlay,
+  VariantDraftOverlay,
+  type IndependentVariantDraft,
+} from "./WineDetailOverlays";
 
 interface WineDetailModalProps {
   wine: WineItem;
@@ -88,6 +90,18 @@ function formatAuditDateTime(iso: string | undefined): string {
     day: "2-digit",
     month: "2-digit",
     year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatCompactAuditTime(iso: string | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("es-AR", {
+    day: "2-digit",
+    month: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
   });
@@ -139,38 +153,6 @@ function dedupeQueryWords(text: string): string {
     kept.push(raw);
   }
   return kept.join(" ");
-}
-
-const COMMON_CEPA_PRESETS = [
-  "Malbec",
-  "Cabernet Franc",
-  "Pinot Noir",
-  "Merlot",
-  "Cabernet Sauvignon",
-  "Syrah",
-  "Blend",
-  "Blanco",
-  "Chardonnay",
-  "Sauvignon Blanc",
-  "Torrontés",
-  "Rosado",
-] as const;
-
-interface IndependentVariantDraft {
-  label: string;
-  nombre: string;
-  tipo: WineCategory;
-  cosecha: string;
-  volumen: string;
-  precio: number | null;
-  costo: number | null;
-  cantidad: number;
-  codigoBarra: string;
-  codigoBarraCaja: string;
-  unidadesPorCaja: number;
-  imageDataUrl: string;
-  imageUrl: string;
-  useBasePhoto: boolean;
 }
 
 function inferVariantTipo(label: string, fallbackTipo: WineCategory): WineCategory {
@@ -283,11 +265,6 @@ export default function WineDetailModal({
   const [showNewCategoryInput, setShowNewCategoryInput] = useState(false);
   const [newCategoryDraft, setNewCategoryDraft] = useState("");
   const [showExtraSupplierPicker, setShowExtraSupplierPicker] = useState(false);
-  const [searching, setSearching] = useState(false);
-  const [matches, setMatches] = useState<StoreMatch[]>([]);
-  const [searchError, setSearchError] = useState<string | null>(null);
-  const [unavailableSources, setUnavailableSources] = useState<UnavailableSource[]>([]);
-  const [applyingMatchIdx, setApplyingMatchIdx] = useState<number | null>(null);
   const [processingImage, setProcessingImage] = useState(false);
 
   const [imageQuery, setImageQuery] = useState(() =>
@@ -295,6 +272,7 @@ export default function WineDetailModal({
   );
   const [hasEditedImageQuery, setHasEditedImageQuery] = useState(false);
   const [searchingImages, setSearchingImages] = useState(false);
+  const [showImageSearchOverlay, setShowImageSearchOverlay] = useState(false);
   const [imageOptions, setImageOptions] = useState<ImageSearchOption[]>([]);
   const [imageSearchError, setImageSearchError] = useState<string | null>(null);
   const [applyingImageId, setApplyingImageId] = useState<string | null>(null);
@@ -311,9 +289,6 @@ export default function WineDetailModal({
   const [barcodeScannerTarget, setBarcodeScannerTarget] = useState<
     "main" | "box" | "variant_unit" | "variant_box" | null
   >(null);
-  const imagePickerSectionRef = useRef<HTMLDivElement | null>(null);
-  const variantsSectionRef = useRef<HTMLDivElement | null>(null);
-  const autoTriggeredRef = useRef(false);
 
   const codeClassification = useMemo(
     () => classifyEanOrSku(form.codigoBarra ?? form.sku ?? ""),
@@ -397,7 +372,7 @@ export default function WineDetailModal({
     }));
     setGlobalSyncMatch(null);
     setGlobalSyncStatus(
-      "Ficha descriptiva aplicada. Cosecha, precio, costo y stock permanecen privados. Tocá «Guardar cambios» para confirmar."
+      "Ficha descriptiva aplicada. Tocá «Guardar cambios» para confirmar."
     );
   };
 
@@ -560,18 +535,6 @@ export default function WineDetailModal({
     }));
   };
 
-  const removeLegacySupplier = (legacyIdOrName: string, isId: boolean) => {
-    setForm((prev) => ({
-      ...prev,
-      supplierIds: isId
-        ? (prev.supplierIds ?? []).filter((id) => id !== legacyIdOrName)
-        : prev.supplierIds,
-      supplierNames: !isId
-        ? (prev.supplierNames ?? []).filter((n) => n !== legacyIdOrName)
-        : prev.supplierNames,
-    }));
-  };
-
   useEffect(() => {
     if (hasEditedImageQuery) return;
     setImageQuery(
@@ -585,13 +548,21 @@ export default function WineDetailModal({
       : form.scannedImageDataUrl || form.storeImageDataUrl || "";
 
   const handleImageSearch = useCallback(
-    async (overrideQuery?: string, overrideVarietal?: string, overrideTipo?: WineCategory) => {
+    async (
+      overrideQuery?: string,
+      overrideVarietal?: string,
+      overrideTipo?: WineCategory,
+      openModal = true
+    ) => {
       const q = (overrideQuery ?? imageQuery).trim();
       if (!q && !form.nombre.trim() && !form.bodega.trim()) {
         setImageSearchError("Completá el nombre o bodega para buscar imágenes.");
         return;
       }
 
+      if (openModal) {
+        setShowImageSearchOverlay(true);
+      }
       setSearchingImages(true);
       setImageSearchError(null);
       setImageAppliedFeedback(null);
@@ -639,17 +610,12 @@ export default function WineDetailModal({
   );
 
   useEffect(() => {
-    if (autoSearchImages && !autoTriggeredRef.current) {
-      autoTriggeredRef.current = true;
-      void handleImageSearch();
-      setTimeout(() => {
-        imagePickerSectionRef.current?.scrollIntoView({
-          behavior: "smooth",
-          block: "nearest",
-        });
-      }, 150);
+    if (autoSearchImages) {
+      setShowImageSearchOverlay(true);
+      void handleImageSearch(undefined, undefined, undefined, true);
     }
-  }, [autoSearchImages, handleImageSearch]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoSearchImages]);
 
   const handleSelectImageOption = async (option: ImageSearchOption) => {
     setApplyingImageId(option.id);
@@ -709,7 +675,7 @@ export default function WineDetailModal({
     const downloaded = await fetchProxiedImageAsDataUrl(cleanUrl, 8000);
     if (!downloaded) {
       setImageSearchError(
-        "No se pudo descargar la imagen desde ese enlace. Probá abriendo la imagen en una pestaña o eligiendo otra."
+        "No se pudo descargar la imagen desde ese enlace."
       );
       setApplyingPastedUrl(false);
       return;
@@ -775,11 +741,7 @@ export default function WineDetailModal({
     setImageTargetVariantDraft(true);
     setHasEditedImageQuery(true);
     setImageQuery(q);
-    imagePickerSectionRef.current?.scrollIntoView({
-      behavior: "smooth",
-      block: "nearest",
-    });
-    void handleImageSearch(q, variantDraft.label, variantDraft.tipo);
+    void handleImageSearch(q, variantDraft.label, variantDraft.tipo, true);
   };
 
   const handleUploadVariantDraftPhoto = async (file: File | undefined) => {
@@ -825,7 +787,9 @@ export default function WineDetailModal({
         100_000,
         Math.max(0, Math.round(Number(variantDraft.cantidad) || 0))
       );
-      const useOwnImg = !variantDraft.useBasePhoto && Boolean(variantDraft.imageDataUrl || variantDraft.imageUrl);
+      const useOwnImg =
+        !variantDraft.useBasePhoto &&
+        Boolean(variantDraft.imageDataUrl || variantDraft.imageUrl);
 
       const rawArticle: WineItem = {
         id: `wine_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -843,7 +807,10 @@ export default function WineDetailModal({
         wholesaleMarkupMode: form.wholesaleMarkupMode ?? "percent",
         wholesaleMarkupValue: form.wholesaleMarkupValue ?? null,
         precioMayorista:
-          variantDraft.precio !== null && form.precio && form.precio > 0 && form.precioMayorista
+          variantDraft.precio !== null &&
+          form.precio &&
+          form.precio > 0 &&
+          form.precioMayorista
             ? Math.round((variantDraft.precio / form.precio) * form.precioMayorista)
             : form.precioMayorista ?? null,
         precioSugeridoBodega: form.precioSugeridoBodega ?? null,
@@ -886,7 +853,7 @@ export default function WineDetailModal({
       }
 
       setVariantFeedback(
-        `Artículo independiente «${newWine.nombre}» creado con éxito (Bodega: ${newWine.bodega || "—"}).`
+        `Variante «${newWine.nombre}» creada con éxito.`
       );
       setVariantDraft(null);
       setImageTargetVariantDraft(false);
@@ -906,6 +873,7 @@ export default function WineDetailModal({
         activeImage: "store",
         updatedAt: new Date().toISOString(),
       }));
+      setImageAppliedFeedback("Foto cargada correctamente.");
     } catch {
       // Ignore invalid image files
     }
@@ -943,79 +911,6 @@ export default function WineDetailModal({
       };
     });
     setImageAppliedFeedback("Foto eliminada. Presioná Guardar cambios para confirmar.");
-  };
-
-  const handleStoreLookup = async () => {
-    setSearching(true);
-    setSearchError(null);
-    setUnavailableSources([]);
-    try {
-      const query = dedupeQueryWords([form.bodega, form.nombre].filter(Boolean).join(" "));
-      const data = await fetchEnrichWithCache({
-        nombre: form.nombre.trim(),
-        bodega: form.bodega.trim(),
-        varietal: form.varietal.trim(),
-        region: form.region.trim(),
-        query,
-      });
-      const list = data.matches || [];
-      setMatches(list);
-      if (Array.isArray(data.unavailableSources) && data.unavailableSources.length > 0) {
-        setUnavailableSources(data.unavailableSources);
-      }
-      if (list.length === 0) {
-        setSearchError(
-          "No se encontraron coincidencias exactas para este vino. Probá editando el nombre o bodega e intentar de nuevo."
-        );
-      }
-    } catch (err) {
-      setSearchError(
-        err instanceof Error && err.message
-          ? err.message
-          : "No se pudo conectar para consultar vinotecas online."
-      );
-    } finally {
-      setSearching(false);
-    }
-  };
-
-  const applyMatch = async (match: StoreMatch, idx: number) => {
-    setApplyingMatchIdx(idx);
-    let downloadedImage = form.storeImageDataUrl;
-    if (match.imagenUrl) {
-      const proxied = await fetchProxiedImageAsDataUrl(match.imagenUrl);
-      if (proxied) downloadedImage = proxied;
-    }
-
-    const extraNotes = [
-      match.crianza,
-      match.alcohol ? `Alc. ${match.alcohol}` : "",
-      match.descripcion,
-    ]
-      .filter(Boolean)
-      .join(" · ");
-
-    setForm((prev) => ({
-      ...prev,
-      nombre: prev.nombre || match.titulo,
-      bodega: match.bodega || prev.bodega,
-      varietal: match.varietal || prev.varietal,
-      cosecha: match.cosecha || prev.cosecha,
-      region: match.region || prev.region,
-      notas:
-        extraNotes && extraNotes.length > (prev.notas || "").length
-          ? extraNotes
-          : prev.notas || extraNotes,
-      precio: match.precio ?? prev.precio,
-      fuentePrecio: match.precio !== null ? match.fuente : prev.fuentePrecio,
-      productoUrl: match.productoUrl || prev.productoUrl,
-      storeImageUrl: match.imagenUrl || prev.storeImageUrl,
-      storeImageDataUrl: downloadedImage,
-      activeImage: downloadedImage ? "store" : prev.activeImage,
-      enriched: true,
-      updatedAt: new Date().toISOString(),
-    }));
-    setApplyingMatchIdx(null);
   };
 
   const handleRotateImage = async () => {
@@ -1059,9 +954,12 @@ export default function WineDetailModal({
     ).slice(0, 50);
 
     const codeInfo = classifyEanOrSku(form.codigoBarra ?? form.sku ?? "");
-    const cleanCodigoBarra = codeInfo.kind === "ean" ? codeInfo.ean : codeInfo.kind === "sku" ? codeInfo.sku : "";
+    const cleanCodigoBarra =
+      codeInfo.kind === "ean" ? codeInfo.ean : codeInfo.kind === "sku" ? codeInfo.sku : "";
     const cleanSku = codeInfo.kind === "sku" ? codeInfo.sku : "";
-    const cleanCodigoBarraCaja = String(form.codigoBarraCaja ?? "").replace(/\s+/g, "").slice(0, 64);
+    const cleanCodigoBarraCaja = String(form.codigoBarraCaja ?? "")
+      .replace(/\s+/g, "")
+      .slice(0, 64);
     const cleanUnidadesPorCaja = Math.min(
       10_000,
       Math.max(1, Math.round(Number(form.unidadesPorCaja) || 6))
@@ -1071,6 +969,45 @@ export default function WineDetailModal({
       100_000,
       Math.max(0, Math.round(Number(form.cantidad) || 0))
     );
+
+    let nextHistorial = Array.isArray(form.historialCambios)
+      ? form.historialCambios
+      : Array.isArray(wine.historialCambios)
+        ? wine.historialCambios
+        : [];
+    const operatorLabel =
+      auth.currentUser?.displayName?.trim() ||
+      auth.currentUser?.email?.trim() ||
+      "Operador";
+    if (!isNewDraft) {
+      if (wine.cantidad !== cleanCantidad) {
+        nextHistorial = appendWineChangeHistory(nextHistorial, {
+          tipo: cleanCantidad === 0 ? "sin_stock" : "stock",
+          valorAnterior: wine.cantidad,
+          valorNuevo: cleanCantidad,
+          origen: "Ficha de producto",
+          usuario: operatorLabel,
+        });
+      }
+      if ((wine.costo ?? null) !== (form.costo ?? null)) {
+        nextHistorial = appendWineChangeHistory(nextHistorial, {
+          tipo: "costo",
+          valorAnterior: wine.costo ?? null,
+          valorNuevo: form.costo ?? null,
+          origen: "Ficha de producto",
+          usuario: operatorLabel,
+        });
+      }
+      if ((wine.precio ?? null) !== (form.precio ?? null)) {
+        nextHistorial = appendWineChangeHistory(nextHistorial, {
+          tipo: "precio_venta",
+          valorAnterior: wine.precio ?? null,
+          valorNuevo: form.precio ?? null,
+          origen: "Ficha de producto",
+          usuario: operatorLabel,
+        });
+      }
+    }
 
     const candidate: WineItem = {
       ...form,
@@ -1083,6 +1020,7 @@ export default function WineDetailModal({
       unidadesPorCaja: cleanUnidadesPorCaja,
       supplierIds: cleanSupplierIds,
       supplierNames: cleanSupplierNames,
+      historialCambios: nextHistorial,
       updatedAt: new Date().toISOString(),
     };
     const withHistory = appendWinePriceHistoryIfChanged(
@@ -1095,536 +1033,536 @@ export default function WineDetailModal({
     onClose();
   };
 
+  const combinedAuditRows = useMemo(() => {
+    const tipoLabels: Record<WineChangeHistoryTipo, { label: string; isMoney: boolean }> = {
+      stock: { label: "Stock", isMoney: false },
+      costo: { label: "Costo", isMoney: true },
+      precio_venta: { label: "Minorista", isMoney: true },
+      sin_stock: { label: "Sin stock", isMoney: false },
+      eliminado: { label: "Discontinuado", isMoney: false },
+      restaurado: { label: "Restaurado", isMoney: false },
+    };
+
+    const fmtVal = (val: string | number | null, isMoney: boolean) => {
+      if (val === null || val === undefined || val === "") return "—";
+      if (typeof val === "number") {
+        return isMoney ? formatARS(val) : String(val);
+      }
+      return val;
+    };
+
+    const rows: Array<{
+      id: string;
+      at: string;
+      text: string;
+      user?: string;
+      tone: "burgundy" | "emerald" | "amber" | "red";
+    }> = [];
+
+    const auditEvents = form.historialCambios ?? [];
+    for (const ev of auditEvents) {
+      const meta = tipoLabels[ev.tipo] || tipoLabels.stock;
+      const origin = ev.origen || "Edición";
+      const prevStr = fmtVal(ev.valorAnterior, meta.isMoney);
+      const nextStr = fmtVal(ev.valorNuevo, meta.isMoney);
+      const detail =
+        ev.valorAnterior !== null && ev.valorAnterior !== undefined && ev.valorAnterior !== ""
+          ? `${meta.label}: ${prevStr} -> ${nextStr}`
+          : `${meta.label} -> ${nextStr}`;
+      rows.push({
+        id: `hc_${ev.id}`,
+        at: ev.fechaHora,
+        text: `${origin}: ${detail}`,
+        user: ev.usuario,
+        tone:
+          ev.tipo === "precio_venta" || ev.tipo === "restaurado"
+            ? "emerald"
+            : ev.tipo === "costo"
+              ? "amber"
+              : ev.tipo === "sin_stock" || ev.tipo === "eliminado"
+                ? "red"
+                : "burgundy",
+      });
+    }
+
+    const priceEvents = form.priceHistory ?? [];
+    for (const p of priceEvents) {
+      const pMs = new Date(p.changedAt).getTime();
+      const alreadyInAudit = auditEvents.some((ev) => {
+        const evMs = new Date(ev.fechaHora).getTime();
+        return (
+          (ev.tipo === "costo" || ev.tipo === "precio_venta") &&
+          Math.abs(evMs - pMs) <= 2500
+        );
+      });
+      if (alreadyInAudit) continue;
+
+      const parts: string[] = [];
+      if (p.previousRetailPrice !== p.newRetailPrice && p.newRetailPrice !== null) {
+        parts.push(`Minorista -> ${formatARS(p.newRetailPrice)}`);
+      }
+      if (p.previousCost !== p.newCost && p.newCost !== null) {
+        parts.push(`Costo -> ${formatARS(p.newCost)}`);
+      }
+      if (p.previousWholesalePrice !== p.newWholesalePrice && p.newWholesalePrice !== null) {
+        parts.push(`Mayorista -> ${formatARS(p.newWholesalePrice)}`);
+      }
+      if (parts.length === 0 && p.newRetailPrice !== null) {
+        parts.push(`Minorista -> ${formatARS(p.newRetailPrice)}`);
+      }
+      rows.push({
+        id: `ph_${p.id}`,
+        at: p.changedAt,
+        text: `${p.source || "Actualización"}: ${parts.join(" · ") || "Registro"}`,
+        tone: "burgundy",
+      });
+    }
+
+    return rows.sort((a, b) => (b.at || "").localeCompare(a.at || ""));
+  }, [form.historialCambios, form.priceHistory]);
+
+  const activePromosForWine = useMemo(
+    () => getPromotionsAffectingWine(promotions, form, "pos"),
+    [promotions, form]
+  );
+
+  const showWineMetaRow =
+    profile.showVarietal ||
+    profile.showCosecha ||
+    profile.showRegion ||
+    Boolean(form.varietal.trim()) ||
+    Boolean(form.cosecha.trim()) ||
+    Boolean(form.region.trim());
+
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-3"
       role="dialog"
       aria-modal="true"
       aria-label={`Detalle de ${form.nombre}`}
     >
-      <div className="bg-[#FAF8F5] w-full sm:max-w-3xl max-h-[92vh] rounded-t-3xl sm:rounded-2xl border border-[#E6DFD5] flex flex-col overflow-hidden shadow-2xl">
-        {/* Top Sheet Header */}
-        <div className="px-5 py-4 bg-white border-b border-[#E6DFD5] flex items-center justify-between gap-4 shrink-0">
+      <div className="bg-[#FAF8F5] w-[95vw] max-w-[1440px] max-h-[94vh] rounded-t-2xl sm:rounded-2xl border border-[#E6DFD5] flex flex-col overflow-hidden shadow-2xl">
+        {/* Header fijo */}
+        <div className="px-4 sm:px-5 py-2.5 bg-white border-b border-[#E6DFD5] flex items-center justify-between gap-4 shrink-0">
           <div className="min-w-0">
-            <h2 className="text-xl font-semibold text-[#171412] truncate">
+            <h2 className="text-base sm:text-lg font-semibold text-[#171412] truncate">
               {form.nombre || (isNewDraft ? "Cargar producto manualmente" : "Editar etiqueta")}
             </h2>
             <p className="text-xs text-[#6E655F] truncate">
-              {[form.bodega, form.varietal, form.cosecha].filter(Boolean).join(" · ") ||
-                (isNewDraft
-                  ? "Conservando tu foto capturada · completá los datos que quieras"
-                  : "Completá los datos del producto")}
+              {isNewDraft
+                ? "Conservando tu foto capturada · Completá los datos del producto"
+                : "Completá los datos del producto"}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Cerrar"
-            className="min-h-[44px] min-w-[44px] rounded-lg hover:bg-[#F2EEE8] flex items-center justify-center text-[#171412] shrink-0"
+            className="w-9 h-9 rounded-lg hover:bg-[#F2EEE8] flex items-center justify-center text-[#171412] shrink-0 transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Scrollable Body */}
-        <form onSubmit={handleSubmit} className="overflow-y-auto flex-1 p-5 flex flex-col gap-6">
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-start">
-            {/* Image Column */}
-            <div className="md:col-span-5 flex flex-col gap-2.5">
-              <div className="relative aspect-[3/4] w-full rounded-xl overflow-hidden border border-[#E6DFD5] bg-white flex items-center justify-center">
-                {activePreview ? (
-                  <img
-                    src={activePreview}
-                    alt={form.nombre}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-contain"
-                  />
-                ) : (
-                  <span className="text-xs text-[#6E655F]">Sin imagen disponible</span>
-                )}
-              </div>
-
-              {/* Source image switcher */}
-              {form.scannedImageDataUrl && form.storeImageDataUrl && (
-                <div className="grid grid-cols-2 gap-1 p-1 bg-[#F2EEE8] rounded-lg">
-                  <button
-                    type="button"
-                    onClick={() => setForm((p) => ({ ...p, activeImage: "scanned" }))}
-                    className={`min-h-[38px] rounded-md text-xs font-medium transition-colors ${
-                      form.activeImage === "scanned"
-                        ? "bg-white text-[#171412] shadow-sm"
-                        : "text-[#6E655F]"
-                    }`}
-                  >
-                    Foto escaneada
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setForm((p) => ({ ...p, activeImage: "store" }))}
-                    className={`min-h-[38px] rounded-md text-xs font-medium transition-colors ${
-                      form.activeImage === "store"
-                        ? "bg-white text-[#171412] shadow-sm"
-                        : "text-[#6E655F]"
-                    }`}
-                  >
-                    Foto elegida
-                  </button>
-                </div>
-              )}
-
-              <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImageTargetVariantDraft(false);
-                    imagePickerSectionRef.current?.scrollIntoView({
-                      behavior: "smooth",
-                      block: "nearest",
-                    });
-                    if (imageOptions.length === 0 && !searchingImages) {
-                      void handleImageSearch();
-                    }
-                  }}
-                  className="min-h-[42px] px-2 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center justify-center gap-1 transition-colors"
-                >
-                  <ImageIcon className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
-                  <span className="truncate">Buscar web</span>
-                </button>
-
-                <label className="min-h-[42px] px-2 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center justify-center gap-1 transition-colors cursor-pointer" title="Sacar foto directamente con la cámara del celular">
-                  <Camera className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
-                  <span className="truncate">Cámara</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    capture="environment"
-                    className="hidden"
-                    onChange={(e) => {
-                      void handleUploadMainPhoto(e.target.files?.[0]);
-                      e.currentTarget.value = "";
-                    }}
-                  />
-                </label>
-
-                <label className="min-h-[42px] px-2 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center justify-center gap-1 transition-colors cursor-pointer">
-                  <Upload className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
-                  <span className="truncate">Subir foto</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(e) => {
-                      void handleUploadMainPhoto(e.target.files?.[0]);
-                      e.currentTarget.value = "";
-                    }}
-                  />
-                </label>
-
-                {(activePreview ||
-                  form.scannedImageDataUrl ||
-                  form.storeImageDataUrl ||
-                  form.storeImageUrl) && (
-                  <button
-                    type="button"
-                    onClick={handleRemoveMainPhoto}
-                    className="col-span-3 min-h-[40px] px-3 rounded-lg border border-red-200 bg-red-50/70 hover:bg-red-100/80 text-xs font-semibold text-[#B91C1C] inline-flex items-center justify-center gap-1.5 transition-colors"
-                  >
-                    <Trash2 className="w-4 h-4 shrink-0" />
-                    <span>
-                      {form.scannedImageDataUrl && form.storeImageDataUrl
-                        ? form.activeImage === "store"
-                          ? "Eliminar foto elegida"
-                          : "Eliminar foto escaneada"
-                        : "Eliminar foto"}
-                    </span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Editable Fields */}
-            <div className="md:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="sm:col-span-2 flex flex-col gap-1.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-[#6E655F] inline-flex items-center gap-1.5">
-                    <Tag className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                    <span>Categoría del artículo</span>
+        <form
+          onSubmit={handleSubmit}
+          className="flex-1 min-h-0 flex flex-col overflow-hidden"
+        >
+          {/* Cuerpo organizado en 3 franjas horizontales apiladas */}
+          <div className="flex-1 min-h-0 flex flex-col gap-3 p-3 sm:p-4 overflow-y-auto">
+            {/* FRANJA 1 (Superior): Imagen + Búsqueda Web (~36%) e Información Básica (~64%) */}
+            <div className="grid grid-cols-1 lg:grid-cols-[36fr_64fr] gap-2.5 items-stretch shrink-0">
+              {/* Tarjeta Izquierda (~36%): Imagen del producto + Buscar en Google */}
+              <div className="bg-white border border-[#E6DFD5] rounded-xl p-3 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5">
+                    <ImageIcon className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                    <span>Imagen del producto</span>
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setShowNewCategoryInput((v) => !v)}
-                    className="text-[11px] font-semibold text-[#7A1C2E] hover:underline inline-flex items-center gap-1"
+                  <a
+                    href={`https://www.google.com/search?tbm=isch&q=${encodeURIComponent(
+                      (() => {
+                        const base = (
+                          imageQuery ||
+                          [form.bodega, form.nombre, form.varietal].filter(Boolean).join(" ")
+                        ).trim();
+                        if (!base) return profile.isWine ? "vino" : "producto";
+                        if (!profile.isWine) return base;
+                        return /\b(vino|wine|espumante|champagne)\b/i.test(base)
+                          ? base
+                          : `${base} vino`;
+                      })()
+                    )}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[11px] font-medium text-[#7A1C2E] hover:underline whitespace-nowrap shrink-0"
                   >
-                    <Plus className="w-3 h-3" />
-                    <span>
-                      {showNewCategoryInput
-                        ? "Cancelar nueva"
-                        : "+ Nueva categoría"}
-                    </span>
-                  </button>
+                    Ver en Google
+                  </a>
                 </div>
 
-                <select
-                  value={form.tipo}
-                  onChange={(e) => {
-                    const nextTipo = e.target.value as WineCategory;
-                    setForm((prev) => ({
-                      ...prev,
-                      tipo: nextTipo,
-                      volumen:
-                        prev.volumen === "750 ml" &&
-                        !getCategoryFieldProfile(nextTipo).isWine
-                          ? getCategoryFieldProfile(nextTipo).defaultVolume
-                          : prev.volumen,
-                    }));
-                  }}
-                  className="min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                >
-                  {ARTICLE_CATEGORY_GROUPS.map((group) => (
-                    <optgroup key={group.label} label={group.label}>
-                      {group.items.map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-                  {customCategoriesOnly.length > 0 && (
-                    <optgroup label="Categorías personalizadas">
-                      {customCategoriesOnly.map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                </select>
+                <div className="flex gap-3 items-stretch flex-1">
+                  {/* Preview compacto + 3 botones debajo */}
+                  <div className="w-[116px] shrink-0 flex flex-col gap-1.5 justify-between">
+                    <div className="relative aspect-square w-[116px] rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] overflow-hidden flex items-center justify-center">
+                      {activePreview ? (
+                        <img
+                          src={activePreview}
+                          alt={form.nombre}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-contain"
+                        />
+                      ) : (
+                        <Wine className="w-7 h-7 text-[#C8B9AA]" />
+                      )}
 
-                {showNewCategoryInput && (
-                  <div className="flex items-center gap-2">
+                      {activePreview && (
+                        <button
+                          type="button"
+                          onClick={handleRemoveMainPhoto}
+                          title="Eliminar foto"
+                          aria-label="Eliminar foto"
+                          className="absolute top-1 right-1 w-6 h-6 rounded-md bg-white/90 hover:bg-red-50 border border-[#E6DFD5] text-[#B91C1C] flex items-center justify-center shadow-2xs"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+
+                      {form.scannedImageDataUrl && form.storeImageDataUrl && (
+                        <div className="absolute bottom-1 left-1 flex gap-0.5 p-0.5 rounded bg-white/90 border border-[#E6DFD5]">
+                          <button
+                            type="button"
+                            onClick={() => setForm((p) => ({ ...p, activeImage: "scanned" }))}
+                            className={`px-1 py-0.5 rounded text-[9px] font-semibold ${
+                              form.activeImage === "scanned"
+                                ? "bg-[#7A1C2E] text-white"
+                                : "text-[#6E655F]"
+                            }`}
+                          >
+                            Esc.
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setForm((p) => ({ ...p, activeImage: "store" }))}
+                            className={`px-1 py-0.5 rounded text-[9px] font-semibold ${
+                              form.activeImage === "store"
+                                ? "bg-[#7A1C2E] text-white"
+                                : "text-[#6E655F]"
+                            }`}
+                          >
+                            Web
+                          </button>
+                        </div>
+                      )}
+
+                      {form.scannedImageDataUrl && form.activeImage === "scanned" && (
+                        <div className="absolute bottom-1 right-1 flex gap-0.5">
+                          <button
+                            type="button"
+                            disabled={processingImage}
+                            onClick={handleRotateImage}
+                            title="Rotar 90°"
+                            className="w-5 h-5 rounded bg-white/90 border border-[#E6DFD5] flex items-center justify-center text-[#171412]"
+                          >
+                            <RotateCw className="w-2.5 h-2.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={processingImage}
+                            onClick={handleEnhanceImage}
+                            title="Mejorar contraste"
+                            className="w-5 h-5 rounded bg-white/90 border border-[#E6DFD5] flex items-center justify-center text-[#171412]"
+                          >
+                            <Sliders className="w-2.5 h-2.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setImageTargetVariantDraft(false);
+                          setShowImageSearchOverlay(true);
+                          if (imageOptions.length === 0 && !searchingImages) {
+                            void handleImageSearch(undefined, undefined, undefined, true);
+                          }
+                        }}
+                        title="Buscar en galería web"
+                        className="h-[30px] px-1 rounded-md border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-[10px] font-semibold text-[#171412] inline-flex items-center justify-center gap-0.5 truncate"
+                      >
+                        <Search className="w-3 h-3 text-[#7A1C2E] shrink-0" />
+                        <span className="truncate">Buscar</span>
+                      </button>
+
+                      <label
+                        title="Sacar foto con cámara"
+                        className="h-[30px] px-1 rounded-md border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-[10px] font-semibold text-[#171412] inline-flex items-center justify-center gap-0.5 cursor-pointer truncate"
+                      >
+                        <Camera className="w-3 h-3 text-[#7A1C2E] shrink-0" />
+                        <span className="truncate">Cámara</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          className="hidden"
+                          onChange={(e) => {
+                            void handleUploadMainPhoto(e.target.files?.[0]);
+                            e.currentTarget.value = "";
+                          }}
+                        />
+                      </label>
+
+                      <label
+                        title="Subir archivo desde equipo"
+                        className="h-[30px] px-1 rounded-md border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-[10px] font-semibold text-[#171412] inline-flex items-center justify-center gap-0.5 cursor-pointer truncate"
+                      >
+                        <Upload className="w-3 h-3 text-[#7A1C2E] shrink-0" />
+                        <span className="truncate">Subir</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            void handleUploadMainPhoto(e.target.files?.[0]);
+                            e.currentTarget.value = "";
+                          }}
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Derecha: Bloque Buscar en Google + Pegar URL */}
+                  <div className="flex-1 min-w-0 flex flex-col justify-between gap-1.5">
+                    <div className="flex flex-col gap-1.5">
+                      <span className="text-[11px] font-medium text-[#6E655F]">
+                        Buscar en Google
+                      </span>
+                      <input
+                        type="text"
+                        value={imageQuery}
+                        onChange={(e) => {
+                          setHasEditedImageQuery(true);
+                          setImageQuery(e.target.value);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleImageSearch(undefined, undefined, undefined, true);
+                          }
+                        }}
+                        placeholder="Nombre o bodega..."
+                        aria-label="Consulta para buscar imágenes en Google"
+                        className="w-full h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={searchingImages}
+                        onClick={() => {
+                          setImageTargetVariantDraft(false);
+                          void handleImageSearch(undefined, undefined, undefined, true);
+                        }}
+                        className="w-full h-[32px] px-3 rounded-lg bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+                      >
+                        {searchingImages ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Search className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {searchingImages ? "Buscando..." : "Buscar 10 imágenes"}
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col gap-1">
+                      <div className="flex gap-1.5">
+                        <input
+                          type="url"
+                          value={pastedImageUrl}
+                          onChange={(e) => setPastedImageUrl(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void handleApplyPastedImageUrl();
+                            }
+                          }}
+                          aria-label="Pegar URL de la imagen"
+                          placeholder="Pegar URL de la imagen..."
+                          className="flex-1 min-w-0 h-[30px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-[11px] text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                        />
+                        <button
+                          type="button"
+                          disabled={applyingPastedUrl || !pastedImageUrl.trim()}
+                          onClick={() => void handleApplyPastedImageUrl()}
+                          className="h-[30px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-[11px] font-semibold text-[#171412] whitespace-nowrap shrink-0 disabled:opacity-50"
+                        >
+                          {applyingPastedUrl ? "..." : "Usar enlace"}
+                        </button>
+                      </div>
+                      {(imageAppliedFeedback || imageSearchError || imageOptions.length > 0) && (
+                        <div className="flex items-center justify-between gap-2 text-[11px] min-h-[16px]">
+                          <span
+                            className={`truncate ${
+                              imageSearchError
+                                ? "text-[#B91C1C]"
+                                : imageAppliedFeedback
+                                  ? "text-[#1E6B43] font-medium"
+                                  : "text-[#6E655F]"
+                            }`}
+                          >
+                            {imageSearchError ||
+                              imageAppliedFeedback ||
+                              `${imageOptions.length} fotos listas para elegir`}
+                          </span>
+                          {imageOptions.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setShowImageSearchOverlay(true)}
+                              className="text-[11px] font-semibold text-[#7A1C2E] hover:underline whitespace-nowrap shrink-0"
+                            >
+                              Ver galería
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Tarjeta Derecha (~64%): Información Básica */}
+              <div className="bg-white border border-[#E6DFD5] rounded-xl p-3 flex flex-col justify-between gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5">
+                    <Tag className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                    <span>Información Básica</span>
+                  </span>
+                </div>
+
+                {/* Fila 1: Categoría + Nombre del producto * + Proveedor (opcional) */}
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                  <div className="sm:col-span-4 flex flex-col gap-0.5">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[11px] font-medium text-[#6E655F] truncate">
+                        Categoría del artículo
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowNewCategoryInput((v) => !v)}
+                        className="text-[10px] font-semibold text-[#7A1C2E] hover:underline whitespace-nowrap shrink-0"
+                      >
+                        {showNewCategoryInput ? "Cancelar" : "+ Nueva categoría"}
+                      </button>
+                    </div>
+                    {showNewCategoryInput ? (
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          maxLength={40}
+                          value={newCategoryDraft}
+                          onChange={(e) => setNewCategoryDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleCreateCustomCategory();
+                            }
+                          }}
+                          placeholder="Nueva categoría..."
+                          className="flex-1 min-w-0 h-[34px] px-2.5 rounded-lg border border-[#7A1C2E]/50 bg-white text-xs text-[#171412] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={!newCategoryDraft.trim()}
+                          onClick={handleCreateCustomCategory}
+                          className="h-[34px] px-2.5 rounded-lg bg-[#7A1C2E] text-white text-[11px] font-semibold disabled:opacity-45 shrink-0"
+                        >
+                          Crear
+                        </button>
+                      </div>
+                    ) : (
+                      <select
+                        value={form.tipo}
+                        onChange={(e) => {
+                          const nextTipo = e.target.value as WineCategory;
+                          setForm((prev) => ({
+                            ...prev,
+                            tipo: nextTipo,
+                            volumen:
+                              prev.volumen === "750 ml" &&
+                              !getCategoryFieldProfile(nextTipo).isWine
+                                ? getCategoryFieldProfile(nextTipo).defaultVolume
+                                : prev.volumen,
+                          }));
+                        }}
+                        className="w-full h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                      >
+                        {ARTICLE_CATEGORY_GROUPS.map((group) => (
+                          <optgroup key={group.label} label={group.label}>
+                            {group.items.map((c) => (
+                              <option key={c} value={c}>
+                                {c}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                        {customCategoriesOnly.length > 0 && (
+                          <optgroup label="Categorías personalizadas">
+                            {customCategoriesOnly.map((c) => (
+                              <option key={c} value={c}>
+                                {c}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                    )}
+                  </div>
+
+                  <label className="sm:col-span-5 flex flex-col gap-0.5">
+                    <span className="text-[11px] font-medium text-[#6E655F]">
+                      Nombre del producto *
+                    </span>
                     <input
                       type="text"
-                      maxLength={40}
-                      value={newCategoryDraft}
-                      onChange={(e) => setNewCategoryDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          handleCreateCustomCategory();
-                        }
-                      }}
-                      placeholder="Ej. Energizantes, Regalería..."
-                      className="flex-1 min-h-[36px] px-3 rounded-lg border border-[#7A1C2E]/50 bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                      required
+                      autoFocus={isNewDraft}
+                      placeholder={isNewDraft ? profile.namePlaceholder : ""}
+                      value={form.nombre}
+                      onChange={(e) => setForm({ ...form, nombre: e.target.value })}
+                      className="w-full h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs font-semibold text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
                     />
-                    <button
-                      type="button"
-                      disabled={!newCategoryDraft.trim()}
-                      onClick={handleCreateCustomCategory}
-                      className="min-h-[36px] px-3 rounded-lg bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] disabled:opacity-45 whitespace-nowrap"
-                    >
-                      Crear y usar
-                    </button>
-                  </div>
-                )}
-              </div>
+                  </label>
 
-              <label className="sm:col-span-2 flex flex-col gap-1">
-                <span className="text-xs font-medium text-[#6E655F]">Nombre del producto</span>
-                <input
-                  type="text"
-                  required
-                  autoFocus={isNewDraft}
-                  placeholder={isNewDraft ? profile.namePlaceholder : ""}
-                  value={form.nombre}
-                  onChange={(e) => setForm({ ...form, nombre: e.target.value })}
-                  className="min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                />
-              </label>
-
-              <label className="flex flex-col gap-1">
-                <span className="text-xs font-medium text-[#6E655F]">{profile.brandLabel}</span>
-                <input
-                  type="text"
-                  value={form.bodega}
-                  placeholder={profile.brandPlaceholder}
-                  onChange={(e) => setForm({ ...form, bodega: e.target.value })}
-                  className="min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                />
-              </label>
-
-              {(profile.showVarietal || Boolean(form.varietal.trim())) && (
-                <label className="flex flex-col gap-1">
-                  <span className="text-xs font-medium text-[#6E655F]">{profile.varietalLabel}</span>
-                  <input
-                    type="text"
-                    value={form.varietal}
-                    placeholder={profile.varietalPlaceholder}
-                    onChange={(e) => setForm({ ...form, varietal: e.target.value })}
-                    className="min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                  />
-                </label>
-              )}
-
-              {(profile.showCosecha || Boolean(form.cosecha.trim())) && (
-                <label className="flex flex-col gap-1">
-                  <span className="text-xs font-medium text-[#6E655F]">Añada / Cosecha</span>
-                  <input
-                    type="text"
-                    value={form.cosecha}
-                    onChange={(e) => setForm({ ...form, cosecha: e.target.value })}
-                    placeholder="Ej. 2021"
-                    className="min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-sm font-mono tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                  />
-                </label>
-              )}
-
-              {(profile.showRegion || Boolean(form.region.trim())) && (
-                <label className="flex flex-col gap-1">
-                  <span className="text-xs font-medium text-[#6E655F]">Región</span>
-                  <input
-                    type="text"
-                    value={form.region}
-                    onChange={(e) => setForm({ ...form, region: e.target.value })}
-                    placeholder="Valle de Uco, Mendoza"
-                    className="min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                  />
-                </label>
-              )}
-
-              <label className="flex flex-col gap-1">
-                <span className="text-xs font-medium text-[#6E655F]">{profile.volumeLabel}</span>
-                <input
-                  type="text"
-                  value={form.volumen}
-                  onChange={(e) => setForm({ ...form, volumen: e.target.value })}
-                  placeholder={profile.volumePlaceholder}
-                  className="min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                />
-              </label>
-
-              <label className="flex flex-col gap-1">
-                <span className="text-xs font-medium text-[#6E655F]">
-                  {profile.isWine ? "Cantidad de botellas" : "Stock disponible (unidades)"}
-                </span>
-                <input
-                  type="number"
-                  min={0}
-                  step={1}
-                  value={form.cantidad}
-                  onChange={(e) => {
-                    const nextQty = Math.min(
-                      100_000,
-                      Math.max(0, Math.round(Number(e.target.value) || 0))
-                    );
-                    setForm({
-                      ...form,
-                      cantidad: nextQty,
-                      outOfStock:
-                        nextQty === 0
-                          ? true
-                          : form.outOfStock && form.cantidad === 0
-                            ? false
-                            : Boolean(form.outOfStock),
-                    });
-                  }}
-                  className="min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-sm font-mono tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                />
-              </label>
-
-              <div className="sm:col-span-2">
-                <ArticlePricingEditor
-                  value={pricingValue}
-                  onChange={handlePricingChange}
-                />
-              </div>
-
-              <div className="sm:col-span-2 flex flex-col gap-1">
-                <span className="text-xs font-medium text-[#6E655F]">
-                  EAN o SKU (Campo único — conserva ceros a la izquierda)
-                </span>
-                <div className="flex flex-wrap sm:flex-nowrap gap-2">
-                  <input
-                    type="text"
-                    maxLength={64}
-                    value={form.codigoBarra ?? form.sku ?? ""}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        codigoBarra: e.target.value.slice(0, 64),
-                      })
-                    }
-                    placeholder="Escaneá EAN-8 / EAN-13 o ingresá SKU privado..."
-                    aria-label="EAN o SKU del producto"
-                    className="flex-1 min-w-[180px] min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-sm font-mono tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setForm((prev) => ({
-                        ...prev,
-                        codigoBarra: generateInternalSku(prev),
-                      }))
-                    }
-                    className="min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                    <span>Generar SKU</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setBarcodeScannerTarget("main")}
-                    className="min-h-[42px] px-3 rounded-lg bg-[#171412] hover:bg-[#2F2A27] text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                  >
-                    <ScanBarcode className="w-3.5 h-3.5" />
-                    <span>Escanear</span>
-                  </button>
-                </div>
-                {codeClassification.kind === "ean" && (
-                  <span className="text-[11px] font-medium text-[#1E6B43]">
-                    EAN válido ({codeClassification.ean.length} dígitos · clave global).
-                  </span>
-                )}
-                {codeClassification.kind === "sku" && (
-                  <span className={`text-[11px] font-medium ${codeClassification.warning ? "text-[#92400E]" : "text-[#6E655F]"}`}>
-                    {codeClassification.warning || "SKU privado del comercio (no se envía como EAN global)."}
-                  </span>
-                )}
-              </div>
-
-              <div className="sm:col-span-2 flex flex-col gap-1">
-                <span className="text-xs font-medium text-[#6E655F]">
-                  Código de barras de caja / pack y equivalencia (POS y Compras)
-                </span>
-                <div className="flex flex-wrap sm:flex-nowrap gap-2 items-center">
-                  <input
-                    type="text"
-                    maxLength={64}
-                    value={form.codigoBarraCaja ?? ""}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        codigoBarraCaja: e.target.value.slice(0, 64),
-                      })
-                    }
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        setForm((prev) => ({
-                          ...prev,
-                          codigoBarraCaja: normalizeBarcode(prev.codigoBarraCaja ?? ""),
-                        }));
-                      }
-                    }}
-                    placeholder="Escaneá código de caja o pack (ITF-14 / EAN)..."
-                    aria-label="Código de barras de caja o pack del producto"
-                    className="flex-1 min-w-[160px] min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-sm font-mono tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                  />
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <span className="text-xs text-[#6E655F] whitespace-nowrap">Unid/Caja:</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={10000}
-                      value={form.unidadesPorCaja ?? 6}
-                      onChange={(e) =>
-                        setForm({
-                          ...form,
-                          unidadesPorCaja: Math.min(
-                            10_000,
-                            Math.max(1, Math.round(Number(e.target.value) || 1))
-                          ),
-                        })
-                      }
-                      aria-label="Unidades por caja o pack"
-                      className="w-[78px] min-h-[42px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-sm font-mono font-semibold tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setBarcodeScannerTarget("box")}
-                    className="min-h-[42px] px-3 rounded-lg bg-[#171412] hover:bg-[#2F2A27] text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                  >
-                    <ScanBarcode className="w-3.5 h-3.5" />
-                    <span>Escanear caja</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="sm:col-span-2 flex items-center justify-between gap-3 rounded-xl border border-[#E6DFD5] bg-white px-3.5 py-2.5">
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-[#171412]">
-                    Disponibilidad del producto
-                  </p>
-                  <p className="text-[11px] text-[#6E655F]">
-                    {form.outOfStock
-                      ? "Marcado como sin stock (no se podrá pedir en el catálogo público)."
-                      : "Disponible en stock para venta y catálogo."}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setForm((prev) => {
-                      const nextOut = !prev.outOfStock;
-                      return {
-                        ...prev,
-                        outOfStock: nextOut,
-                        cantidad: !nextOut && prev.cantidad === 0 ? 1 : prev.cantidad,
-                      };
-                    })
-                  }
-                  aria-pressed={Boolean(form.outOfStock)}
-                  className={`min-h-[38px] px-3.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-                    form.outOfStock
-                      ? "bg-[#FEF3C7] border-[#F59E0B]/50 text-[#92400E] hover:bg-[#ECFDF5] hover:border-[#A7F3D0] hover:text-[#065F46]"
-                      : "bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46] hover:bg-[#FFFBEB] hover:border-[#F59E0B]/40 hover:text-[#92400E]"
-                  }`}
-                >
-                  {form.outOfStock ? (
-                    <>
-                      <PackageX className="w-4 h-4" />
-                      <span>Sin stock</span>
-                    </>
-                  ) : (
-                    <>
-                      <PackageCheck className="w-4 h-4" />
-                      <span>En stock</span>
-                    </>
-                  )}
-                </button>
-              </div>
-
-              <div className="sm:col-span-2 flex flex-col gap-2 rounded-xl border border-[#E6DFD5] bg-white px-3.5 py-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5">
-                    <Building2 className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                    <span>Proveedor (opcional)</span>
-                  </span>
-                  {sortedSuppliers.length > 0 && (form.supplierIds?.length ?? 0) >= 1 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowExtraSupplierPicker((v) => !v)}
-                      className="text-[11px] font-semibold text-[#7A1C2E] hover:underline"
-                    >
-                      {showExtraSupplierPicker ? "Ocultar adicional" : "+ Agregar otro proveedor"}
-                    </button>
-                  )}
-                </div>
-
-                {sortedSuppliers.length === 0 ? (
-                  <p className="text-[11px] text-[#6E655F]">
-                    Cargá proveedores en la sección Proveedores para asociarlos desde este desplegable.
-                  </p>
-                ) : (
-                  <div className="flex flex-col gap-2">
-                    {(form.supplierIds?.length ?? 0) <= 1 ? (
+                  <div className="sm:col-span-3 flex flex-col gap-0.5 relative">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[11px] font-medium text-[#6E655F] inline-flex items-center gap-1 truncate">
+                        <Building2 className="w-3 h-3 text-[#7A1C2E] shrink-0" />
+                        <span className="truncate">Proveedor (opcional)</span>
+                      </span>
+                      {sortedSuppliers.length > 0 && (form.supplierIds?.length ?? 0) >= 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowExtraSupplierPicker((v) => !v)}
+                          className="text-[10px] font-semibold text-[#7A1C2E] hover:underline whitespace-nowrap shrink-0"
+                        >
+                          {showExtraSupplierPicker ? "Cerrar" : `+ Otro (${form.supplierIds?.length})`}
+                        </button>
+                      )}
+                    </div>
+                    {sortedSuppliers.length === 0 ? (
+                      <div className="h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-[11px] text-[#6E655F] flex items-center truncate">
+                        Sin proveedores cargados
+                      </div>
+                    ) : (form.supplierIds?.length ?? 0) <= 1 ? (
                       <select
                         value={form.supplierIds?.[0] ?? ""}
                         onChange={(e) => handleSetPrimarySupplier(e.target.value)}
                         aria-label="Seleccionar proveedor del producto"
-                        className="w-full min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                        className="w-full h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-medium text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
                       >
-                        <option value="">— Sin proveedor asignado —</option>
+                        <option value="">— Sin proveedor —</option>
                         {sortedSuppliers.map((s) => (
                           <option key={s.id} value={s.id}>
                             {s.name}
@@ -1632,1143 +1570,474 @@ export default function WineDetailModal({
                         ))}
                       </select>
                     ) : (
-                      <div className="flex flex-wrap gap-1.5">
-                        {(form.supplierIds ?? []).map((sid) => {
-                          const sup = sortedSuppliers.find((s) => s.id === sid);
-                          const label = sup?.name || sid;
-                          return (
-                            <span
-                              key={sid}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#7A1C2E]/30 bg-[#7A1C2E]/5 text-xs font-medium text-[#171412]"
-                            >
-                              <span>{label}</span>
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveSupplierById(sid)}
-                                aria-label={`Quitar proveedor ${label}`}
-                                className="text-[#B91C1C] hover:opacity-80"
-                              >
-                                <X className="w-3 h-3" />
-                              </button>
-                            </span>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {showExtraSupplierPicker && (
-                      <select
-                        value=""
-                        onChange={(e) => handleAddExtraSupplier(e.target.value)}
-                        aria-label="Agregar proveedor adicional"
-                        className="w-full min-h-[38px] px-3 rounded-lg border border-[#7A1C2E]/40 bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                      >
-                        <option value="">Elegí un proveedor adicional para sumar...</option>
-                        {sortedSuppliers
-                          .filter((s) => !(form.supplierIds ?? []).includes(s.id))
-                          .map((s) => (
-                            <option key={s.id} value={s.id}>
-                              {s.name}
-                            </option>
-                          ))}
-                      </select>
-                    )}
-                  </div>
-                )}
-
-                {(form.supplierNames ?? [])
-                  .filter((n) => !suppliers.some((s) => s.name === n))
-                  .map((legacyName) => (
-                    <div
-                      key={legacyName}
-                      className="inline-flex items-center gap-1.5 self-start text-[11px] px-2 py-1 rounded-md border border-[#E6DFD5] bg-[#FAF8F5] text-[#6E655F]"
-                    >
-                      <span>Anterior: {legacyName}</span>
                       <button
                         type="button"
-                        onClick={() => removeLegacySupplier(legacyName, false)}
-                        aria-label={`Quitar ${legacyName}`}
-                        className="text-[#B91C1C] hover:opacity-80"
+                        onClick={() => setShowExtraSupplierPicker((v) => !v)}
+                        className="w-full h-[34px] px-2.5 rounded-lg border border-[#7A1C2E]/35 bg-[#7A1C2E]/5 text-xs font-semibold text-[#171412] text-left truncate"
                       >
-                        <X className="w-3 h-3" />
+                        {(form.supplierIds ?? [])
+                          .map((sid) => sortedSuppliers.find((s) => s.id === sid)?.name || sid)
+                          .join(", ")}
                       </button>
-                    </div>
-                  ))}
-              </div>
+                    )}
 
-              <label className="sm:col-span-2 flex flex-col gap-1">
-                <span className="text-xs font-medium text-[#6E655F]">Notas / Detalles</span>
-                <textarea
-                  rows={2}
-                  value={form.notas}
-                  onChange={(e) => setForm({ ...form, notas: e.target.value })}
-                  className="p-3 rounded-lg border border-[#E6DFD5] bg-white text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-                />
-              </label>
-            </div>
-          </div>
-
-          {/* Selective Global Catalog Update Check */}
-          {!disableGlobalCatalog && (
-            <div className="bg-white border border-[#E6DFD5] rounded-xl p-4 flex flex-col gap-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Globe className="w-4 h-4 text-[#7A1C2E] shrink-0" />
-                  <div>
-                    <h3 className="text-sm font-semibold text-[#171412]">
-                      Base Global de Productos
-                    </h3>
-                    <p className="text-xs text-[#6E655F]">
-                      Verificá si existen fotos, códigos de barra o ficha más completa sin tocar tu precio, costo ni stock actual.
-                    </p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={checkingGlobal}
-                    onClick={() => void handleCheckGlobalCatalog()}
-                    className="min-h-[38px] px-3.5 rounded-xl border border-[#7A1C2E]/35 bg-[#7A1C2E]/[0.06] hover:bg-[#7A1C2E]/10 text-xs font-semibold text-[#7A1C2E] inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${checkingGlobal ? "animate-spin" : ""}`}
-                    />
-                    <span>
-                      {checkingGlobal
-                        ? "Consultando..."
-                        : "Autocompletar desde Base Global"}
-                    </span>
-                  </button>
-
-                  {(form.globalId || globalSyncMatch) && (
-                    <button
-                      type="button"
-                      onClick={() => setShowReportBox((v) => !v)}
-                      className="min-h-[38px] px-3 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-medium text-[#6E655F] inline-flex items-center gap-1.5"
-                    >
-                      <Flag className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                      <span>Reportar error</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {showReportBox && (
-                <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3 flex flex-col gap-2">
-                  <p className="text-xs font-semibold text-[#92400E]">
-                    Reportar error en ficha de Base Global
-                  </p>
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="text"
-                      maxLength={500}
-                      value={reportDraft}
-                      onChange={(e) => setReportDraft(e.target.value)}
-                      placeholder="Describí el error detectado (EAN, marca, volumen, nombre)..."
-                      className="flex-1 min-h-[36px] px-3 rounded-lg border border-[#FDE68A] bg-white text-xs text-[#171412]"
-                    />
-                    <button
-                      type="button"
-                      disabled={sendingReport || reportDraft.trim().length < 3}
-                      onClick={() => void handleSendGlobalReport()}
-                      className="min-h-[36px] px-3 rounded-lg bg-[#7A1C2E] text-white text-xs font-semibold disabled:opacity-50"
-                    >
-                      {sendingReport ? "Enviando..." : "Enviar reporte"}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {globalSyncStatus && (
-                <p className="rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] px-3 py-2 text-xs text-[#57534E]">
-                  {globalSyncStatus}
-                </p>
-              )}
-
-              {globalSyncMatch && (
-                <div className="rounded-xl border border-[#7A1C2E]/25 bg-[#FAF8F5] p-3.5 flex flex-col gap-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-xs font-semibold text-[#171412]">
-                      Coincidencia encontrada: <span className="text-[#7A1C2E]">{globalSyncMatch.nombre}</span>
-                    </p>
-                    <span className="text-[11px] font-medium text-[#1E6B43]">
-                      Cosecha, precio, costo y stock permanecen privados
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                    {(
-                      [
-                        ["foto", "Foto del producto", globalSyncMatch.imagenPath ? "Disponible en Base Global" : ""],
-                        ["bodega", "Marca / Bodega", globalSyncMatch.marca],
-                        ["varietal", "Varietal / Tipo", globalSyncMatch.varietal],
-                        ["region", "Región", globalSyncMatch.region],
-                        ["volumen", "Volumen", globalSyncMatch.volumen],
-                        ["codigoBarra", "EAN unidad", globalSyncMatch.eanUnidad],
-                        ["codigoBarraCaja", "EAN caja", globalSyncMatch.eanCaja],
-                        ["unidadesPorCaja", "Unidades por caja", globalSyncMatch.unidadesPorCaja ? String(globalSyncMatch.unidadesPorCaja) : ""],
-                        ["nombre", "Nombre del producto", globalSyncMatch.nombre],
-                      ] as const
-                    )
-                      .filter(([, , val]) => Boolean(val))
-                      .map(([key, label, globalVal]) => (
-                        <label
-                          key={key}
-                          className="flex items-start gap-2 rounded-lg border border-[#E6DFD5] bg-white px-2.5 py-2 cursor-pointer"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={globalSyncSelected[key]}
-                            onChange={(e) =>
-                              setGlobalSyncSelected((prev) => ({
-                                ...prev,
-                                [key]: e.target.checked,
-                              }))
-                            }
-                            className="mt-0.5 w-3.5 h-3.5 accent-[#7A1C2E]"
-                          />
-                          <div className="min-w-0">
-                            <p className="font-semibold text-[#171412]">{label}</p>
-                            <p className="text-[11px] text-[#6E655F] truncate">
-                              {globalVal}
-                            </p>
+                    {showExtraSupplierPicker && sortedSuppliers.length > 0 && (
+                      <div className="absolute right-0 top-full mt-1 z-30 w-64 bg-white rounded-xl border border-[#E6DFD5] shadow-xl p-2.5 flex flex-col gap-2">
+                        {(form.supplierIds?.length ?? 0) > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {(form.supplierIds ?? []).map((sid) => {
+                              const sup = sortedSuppliers.find((s) => s.id === sid);
+                              const label = sup?.name || sid;
+                              return (
+                                <span
+                                  key={sid}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#7A1C2E]/30 bg-[#7A1C2E]/5 text-[11px] font-medium text-[#171412]"
+                                >
+                                  <span className="truncate max-w-[160px]">{label}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveSupplierById(sid)}
+                                    className="text-[#B91C1C]"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </span>
+                              );
+                            })}
                           </div>
-                        </label>
-                      ))}
-                  </div>
-
-                  <div className="flex flex-wrap justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setGlobalSyncMatch(null)}
-                      className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#6E655F]"
-                    >
-                      Cancelar
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleApplyGlobalFields}
-                      className="min-h-[36px] px-3.5 rounded-lg bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>Aplicar campos seleccionados</span>
-                    </button>
+                        )}
+                        <select
+                          value=""
+                          onChange={(e) => handleAddExtraSupplier(e.target.value)}
+                          aria-label="Agregar proveedor adicional"
+                          className="w-full h-[32px] px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412]"
+                        >
+                          <option value="">Sumar otro proveedor...</option>
+                          {sortedSuppliers
+                            .filter((s) => !(form.supplierIds ?? []).includes(s.id))
+                            .map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.name}
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+                    )}
                   </div>
                 </div>
-              )}
-            </div>
-          )}
 
-          {/* Independent Variant / Presentation Creator */}
-          {!isNewDraft && (
-            <div
-              ref={variantsSectionRef}
-              className="bg-white border border-[#E6DFD5] rounded-xl p-4 flex flex-col gap-3.5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-[#171412]">
-                    Crear variante o presentación como artículo independiente
-                  </h3>
-                  <p className="text-xs text-[#6E655F]">
-                    Copia bodega, proveedor, categoría y márgenes de este artículo, creando un producto separado con código de barras, precio, stock y foto propios.
-                  </p>
-                </div>
-              </div>
-
-              {variantFeedback && (
-                <div className="rounded-lg bg-[#ECFDF5] border border-[#A7F3D0] px-3 py-2 text-xs font-medium text-[#1E6B43] flex items-center justify-between gap-2">
-                  <span>{variantFeedback}</span>
-                  <button
-                    type="button"
-                    onClick={() => setVariantFeedback(null)}
-                    className="font-semibold opacity-75 hover:opacity-100"
-                  >
-                    Cerrar
-                  </button>
-                </div>
-              )}
-
-              {!variantDraft ? (
-                <div className="rounded-xl bg-[#FAF8F5] border border-[#E6DFD5] p-3 flex flex-col gap-2.5">
-                  <div className="flex flex-col sm:flex-row gap-2">
+                {/* Fila 2: Marca / Bodega + Peso / Presentación + Stock (unidades) + Disponibilidad para venta */}
+                <div className="grid grid-cols-2 sm:grid-cols-12 gap-2 items-end">
+                  <label className="col-span-2 sm:col-span-4 flex flex-col gap-0.5">
+                    <span className="text-[11px] font-medium text-[#6E655F] truncate">
+                      {profile.isWine ? "Marca / Bodega" : profile.brandLabel}
+                    </span>
                     <input
                       type="text"
-                      value={newVariantLabel}
-                      maxLength={120}
-                      onChange={(e) => setNewVariantLabel(e.target.value)}
+                      value={form.bodega}
+                      placeholder={profile.brandPlaceholder}
+                      onChange={(e) => setForm({ ...form, bodega: e.target.value })}
+                      className="w-full h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                    />
+                  </label>
+
+                  <label className="sm:col-span-3 flex flex-col gap-0.5">
+                    <span className="text-[11px] font-medium text-[#6E655F] truncate">
+                      Peso / Presentación
+                    </span>
+                    <input
+                      type="text"
+                      value={form.volumen}
+                      onChange={(e) => setForm({ ...form, volumen: e.target.value })}
+                      placeholder={profile.volumePlaceholder}
+                      className="w-full h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                    />
+                  </label>
+
+                  <label className="sm:col-span-2 flex flex-col gap-0.5">
+                    <span className="text-[11px] font-medium text-[#6E655F] truncate">
+                      Stock (unidades)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={form.cantidad}
+                      onChange={(e) => {
+                        const nextQty = Math.min(
+                          100_000,
+                          Math.max(0, Math.round(Number(e.target.value) || 0))
+                        );
+                        setForm({
+                          ...form,
+                          cantidad: nextQty,
+                          outOfStock:
+                            nextQty === 0
+                              ? true
+                              : form.outOfStock && form.cantidad === 0
+                                ? false
+                                : Boolean(form.outOfStock),
+                        });
+                      }}
+                      className="w-full h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs font-mono font-semibold tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                    />
+                  </label>
+
+                  <div className="col-span-2 sm:col-span-3 flex flex-col gap-0.5">
+                    <span className="text-[11px] font-medium text-[#6E655F] truncate">
+                      Disponibilidad para venta
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setForm((prev) => {
+                          const nextOut = !prev.outOfStock;
+                          return {
+                            ...prev,
+                            outOfStock: nextOut,
+                            cantidad: !nextOut && prev.cantidad === 0 ? 1 : prev.cantidad,
+                          };
+                        })
+                      }
+                      aria-pressed={Boolean(form.outOfStock)}
+                      className={`w-full h-[34px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+                        form.outOfStock
+                          ? "bg-[#FEF3C7] border-[#F59E0B]/50 text-[#92400E] hover:bg-[#ECFDF5] hover:border-[#A7F3D0] hover:text-[#065F46]"
+                          : "bg-[#ECFDF5] border-[#A7F3D0] text-[#1E6B43] hover:bg-[#FFFBEB] hover:border-[#F59E0B]/40 hover:text-[#92400E]"
+                      }`}
+                    >
+                      {form.outOfStock ? (
+                        <>
+                          <PackageX className="w-3.5 h-3.5 shrink-0" />
+                          <span>Sin stock</span>
+                        </>
+                      ) : (
+                        <>
+                          <PackageCheck className="w-3.5 h-3.5 shrink-0" />
+                          <span>✓ En stock</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Fila opcional compacta para Varietal, Añada y Región en bebidas */}
+                {showWineMetaRow && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-0.5">
+                    <label className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-[11px] font-medium text-[#6E655F] shrink-0">
+                        {profile.varietalLabel}:
+                      </span>
+                      <input
+                        type="text"
+                        value={form.varietal}
+                        placeholder={profile.varietalPlaceholder}
+                        onChange={(e) => setForm({ ...form, varietal: e.target.value })}
+                        className="flex-1 min-w-0 h-[30px] px-2 rounded-md border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                      />
+                    </label>
+
+                    <label className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-[11px] font-medium text-[#6E655F] shrink-0">
+                        Añada:
+                      </span>
+                      <input
+                        type="text"
+                        value={form.cosecha}
+                        placeholder="Ej. 2021"
+                        onChange={(e) => setForm({ ...form, cosecha: e.target.value })}
+                        className="flex-1 min-w-0 h-[30px] px-2 rounded-md border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                      />
+                    </label>
+
+                    <label className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-[11px] font-medium text-[#6E655F] shrink-0">
+                        Región:
+                      </span>
+                      <input
+                        type="text"
+                        value={form.region}
+                        placeholder="Valle de Uco, Mendoza"
+                        onChange={(e) => setForm({ ...form, region: e.target.value })}
+                        className="flex-1 min-w-0 h-[30px] px-2 rounded-md border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            </div>
+
+
+
+            {/* FRANJA 2 (Central): Costos/Precios (50%) y Códigos/Detalles (50%) */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 items-stretch shrink-0">
+              {/* Tarjeta Izquierda (50%): Costos, Márgenes y Precios */}
+              <ArticlePricingEditor
+                value={pricingValue}
+                onChange={handlePricingChange}
+                layout="modal"
+              />
+
+              {/* Tarjeta Derecha (50%): Códigos de Barra, Detalles y Base Global */}
+              <div className="bg-white border border-[#E6DFD5] rounded-xl p-3 flex flex-col justify-between gap-2 h-full">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5">
+                    <ScanBarcode className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                    <span>Códigos de Barra, Detalles y Base Global</span>
+                  </span>
+                  {codeClassification.kind === "ean" ? (
+                    <span className="text-[11px] font-medium text-[#1E6B43] whitespace-nowrap">
+                      EAN válido ({codeClassification.ean.length} dígitos)
+                    </span>
+                  ) : codeClassification.kind === "sku" ? (
+                    <span
+                      className={`text-[11px] font-medium whitespace-nowrap truncate max-w-[200px] ${
+                        codeClassification.warning ? "text-[#92400E]" : "text-[#6E655F]"
+                      }`}
+                    >
+                      {codeClassification.warning || "SKU privado"}
+                    </span>
+                  ) : null}
+                </div>
+
+                {/* Fila 1: EAN o SKU (Unidad) + [SKU] + [Escanear] */}
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-[11px] font-medium text-[#6E655F]">
+                    EAN o SKU (Unidad)
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      maxLength={64}
+                      value={form.codigoBarra ?? form.sku ?? ""}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          codigoBarra: e.target.value.slice(0, 64),
+                        })
+                      }
+                      placeholder="Escaneá EAN-8 / EAN-13 o ingresá SKU privado..."
+                      aria-label="EAN o SKU del producto"
+                      className="flex-1 min-w-0 h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          codigoBarra: generateInternalSku(prev),
+                        }))
+                      }
+                      className="h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                      <span>SKU</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBarcodeScannerTarget("main")}
+                      className="h-[34px] px-2.5 rounded-lg bg-[#171412] hover:bg-[#2F2A27] text-white text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <ScanBarcode className="w-3.5 h-3.5" />
+                      <span>Escanear</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Fila 2: Código de barras de caja + Unid/Caja + [Caja] */}
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-[11px] font-medium text-[#6E655F]">
+                    Código de barras de caja
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      maxLength={64}
+                      value={form.codigoBarraCaja ?? ""}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          codigoBarraCaja: e.target.value.slice(0, 64),
+                        })
+                      }
                       onKeyDown={(e) => {
                         if (e.key === "Enter") {
                           e.preventDefault();
-                          handlePrepareVariantDraft(newVariantLabel);
+                          setForm((prev) => ({
+                            ...prev,
+                            codigoBarraCaja: normalizeBarcode(prev.codigoBarraCaja ?? ""),
+                          }));
                         }
                       }}
-                      placeholder={
-                        profile.isWine
-                          ? "Ej. Cabernet Sauvignon, Chardonnay, 375 ml..."
-                          : "Ej. 500 ml, Sin alcohol, Lata 473 ml..."
-                      }
-                      aria-label="Nueva variante o presentación"
-                      className="flex-1 min-h-[40px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                      placeholder="Código de caja o pack (ITF-14 / EAN)..."
+                      aria-label="Código de barras de caja o pack del producto"
+                      className="flex-1 min-w-0 h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs font-mono tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
                     />
-                    <button
-                      type="button"
-                      disabled={!newVariantLabel.trim()}
-                      onClick={() => handlePrepareVariantDraft(newVariantLabel)}
-                      className="min-h-[40px] px-3.5 rounded-lg bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-45"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Preparar variante nueva</span>
-                    </button>
-                  </div>
-
-                  {profile.isWine && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] font-medium text-[#6E655F] mr-1">
-                        Rápido:
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span className="text-[11px] text-[#6E655F] whitespace-nowrap">
+                        Unid/Caja
                       </span>
-                      {COMMON_CEPA_PRESETS.filter(
-                        (preset) =>
-                          preset.toLowerCase() !== (form.varietal || "").trim().toLowerCase()
-                      )
-                        .slice(0, 8)
-                        .map((preset) => (
-                          <button
-                            key={preset}
-                            type="button"
-                            onClick={() => handlePrepareVariantDraft(preset)}
-                            className="min-h-[30px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white hover:border-[#7A1C2E] hover:text-[#7A1C2E] text-[11px] font-medium text-[#171412] transition-colors inline-flex items-center gap-1"
-                          >
-                            <Plus className="w-3 h-3" />
-                            <span>{preset}</span>
-                          </button>
-                        ))}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="rounded-xl border border-[#7A1C2E]/35 bg-[#FAF8F5] p-3.5 flex flex-col gap-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="text-xs font-bold text-[#7A1C2E]">
-                        Nuevo artículo independiente · Hereda Bodega ({form.bodega || "—"}) y Proveedor
-                      </p>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10000}
+                        value={form.unidadesPorCaja ?? 6}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            unidadesPorCaja: Math.min(
+                              10_000,
+                              Math.max(1, Math.round(Number(e.target.value) || 1))
+                            ),
+                          })
+                        }
+                        aria-label="Unidades por caja o pack"
+                        className="w-[60px] h-[34px] px-2 rounded-lg border border-[#E6DFD5] bg-white text-center text-xs font-mono font-semibold tabular-nums text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
+                      />
                     </div>
                     <button
                       type="button"
-                      onClick={() => {
-                        setVariantDraft(null);
-                        setImageTargetVariantDraft(false);
-                      }}
-                      className="text-xs font-medium text-[#6E655F] hover:text-[#171412]"
+                      onClick={() => setBarcodeScannerTarget("box")}
+                      className="h-[34px] px-2.5 rounded-lg bg-[#171412] hover:bg-[#2F2A27] text-white text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0"
                     >
-                      Cancelar variante
+                      <ScanBarcode className="w-3.5 h-3.5" />
+                      <span>Caja</span>
                     </button>
                   </div>
+                </div>
 
-                  <div className="flex flex-col sm:flex-row gap-3 items-start">
-                    <div className="flex sm:flex-col items-center gap-2 shrink-0">
-                      <div className="w-16 sm:w-20 aspect-[3/4] rounded-lg border border-[#E6DFD5] bg-white overflow-hidden flex items-center justify-center">
-                        {(variantDraft.useBasePhoto
-                          ? activePreview
-                          : variantDraft.imageDataUrl || variantDraft.imageUrl) ? (
-                          <img
-                            src={
-                              variantDraft.useBasePhoto
-                                ? activePreview
-                                : variantDraft.imageDataUrl || variantDraft.imageUrl
-                            }
-                            alt={variantDraft.nombre}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-contain"
-                          />
-                        ) : (
-                          <Wine className="w-6 h-6 text-[#C8B9AA]" />
-                        )}
-                      </div>
+                {/* Fila 3: Notas / Detalles en una sola línea */}
+                <label className="flex flex-col gap-0.5">
+                  <span className="text-[11px] font-medium text-[#6E655F]">
+                    Notas / Detalles
+                  </span>
+                  <input
+                    type="text"
+                    value={form.notas}
+                    onChange={(e) => setForm({ ...form, notas: e.target.value })}
+                    placeholder="Crianza, notas de cata, ubicación en depósito o aclaraciones..."
+                    className="w-full h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                  />
+                </label>
+
+                {/* Fila 4: Botón compacto Autocompletar desde Base Global */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {!disableGlobalCatalog && (
                       <button
                         type="button"
-                        onClick={handleSearchPhotoForVariantDraft}
-                        className="min-h-[30px] px-2 rounded-lg bg-[#7A1C2E] text-white text-[11px] font-medium hover:bg-[#9E2A3F] whitespace-nowrap"
+                        disabled={checkingGlobal}
+                        onClick={() => void handleCheckGlobalCatalog()}
+                        className="h-[34px] px-3 rounded-lg border border-[#7A1C2E]/35 bg-[#7A1C2E]/[0.06] hover:bg-[#7A1C2E]/10 text-xs font-semibold text-[#7A1C2E] inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
                       >
-                        Buscar foto
+                        <Globe className={`w-3.5 h-3.5 ${checkingGlobal ? "animate-spin" : ""}`} />
+                        <span>
+                          {checkingGlobal
+                            ? "Consultando..."
+                            : "Autocompletar desde Base Global"}
+                        </span>
                       </button>
-                      <label className="min-h-[30px] px-2 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-[11px] font-medium text-[#171412] cursor-pointer whitespace-nowrap inline-flex items-center">
-                        <span>Subir foto</span>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          className="hidden"
-                          onChange={(e) => {
-                            void handleUploadVariantDraftPhoto(e.target.files?.[0]);
-                            e.currentTarget.value = "";
-                          }}
-                        />
-                      </label>
-                      {(variantDraft.useBasePhoto
-                        ? Boolean(activePreview)
-                        : Boolean(variantDraft.imageDataUrl || variantDraft.imageUrl)) && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setVariantDraft((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    imageDataUrl: "",
-                                    imageUrl: "",
-                                    useBasePhoto: false,
-                                  }
-                                : prev
-                            )
-                          }
-                          className="min-h-[30px] px-2 rounded-lg border border-red-200 bg-red-50/70 hover:bg-red-100/80 text-[11px] font-medium text-[#B91C1C] whitespace-nowrap inline-flex items-center gap-1"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>Quitar</span>
-                        </button>
-                      )}
-                    </div>
+                    )}
 
-                    <div className="flex-1 min-w-0 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                      <label className="flex flex-col gap-1 sm:col-span-2">
-                        <span className="text-[11px] font-medium text-[#6E655F]">
-                          Nombre del nuevo producto
-                        </span>
-                        <input
-                          type="text"
-                          value={variantDraft.nombre}
-                          onChange={(e) =>
-                            setVariantDraft((prev) =>
-                              prev ? { ...prev, nombre: e.target.value } : prev
-                            )
-                          }
-                          className="min-h-[38px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs font-semibold text-[#171412]"
-                        />
-                      </label>
-
-                      <label className="flex flex-col gap-1">
-                        <span className="text-[11px] font-medium text-[#6E655F]">
-                          Varietal / Presentación
-                        </span>
-                        <input
-                          type="text"
-                          value={variantDraft.label}
-                          onChange={(e) =>
-                            setVariantDraft((prev) =>
-                              prev ? { ...prev, label: e.target.value } : prev
-                            )
-                          }
-                          className="min-h-[38px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412]"
-                        />
-                      </label>
-
-                      <label className="flex flex-col gap-1">
-                        <span className="text-[11px] font-medium text-[#6E655F]">
-                          Categoría
-                        </span>
-                        <select
-                          value={variantDraft.tipo}
-                          onChange={(e) =>
-                            setVariantDraft((prev) =>
-                              prev ? { ...prev, tipo: e.target.value as WineCategory } : prev
-                            )
-                          }
-                          className="min-h-[38px] px-2 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412]"
-                        >
-                          {ARTICLE_CATEGORY_GROUPS.map((group) => (
-                            <optgroup key={group.label} label={group.label}>
-                              {group.items.map((c) => (
-                                <option key={c} value={c}>
-                                  {c}
-                                </option>
-                              ))}
-                            </optgroup>
-                          ))}
-                        </select>
-                      </label>
-
-                      <label className="flex flex-col gap-1">
-                        <span className="text-[11px] font-medium text-[#6E655F]">
-                          Precio Minorista ($ ARS)
-                        </span>
-                        <input
-                          type="number"
-                          min={0}
-                          step={1}
-                          value={variantDraft.precio ?? ""}
-                          onChange={(e) => {
-                            const nextPrice = e.target.value
-                              ? Math.max(0, Math.round(Number(e.target.value)))
-                              : null;
-                            setVariantDraft((prev) =>
-                              prev ? { ...prev, precio: nextPrice } : prev
-                            );
-                          }}
-                          className="min-h-[38px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs font-mono tabular-nums text-[#171412]"
-                        />
-                      </label>
-
-                      <label className="flex flex-col gap-1">
-                        <span className="text-[11px] font-medium text-[#6E655F]">
-                          Stock inicial
-                        </span>
-                        <input
-                          type="number"
-                          min={0}
-                          step={1}
-                          value={variantDraft.cantidad}
-                          onChange={(e) =>
-                            setVariantDraft((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    cantidad: Math.max(0, Math.round(Number(e.target.value) || 0)),
-                                  }
-                                : prev
-                            )
-                          }
-                          className="min-h-[38px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs font-mono tabular-nums text-[#171412]"
-                        />
-                      </label>
-
-                      <div className="flex flex-col gap-1 sm:col-span-2 lg:col-span-3">
-                        <span className="text-[11px] font-medium text-[#6E655F]">
-                          Código de barras propio (Unidad)
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            maxLength={64}
-                            value={variantDraft.codigoBarra}
-                            onChange={(e) =>
-                              setVariantDraft((prev) =>
-                                prev ? { ...prev, codigoBarra: e.target.value.slice(0, 64) } : prev
-                              )
-                            }
-                            placeholder="Escaneá el código distinto de esta variante..."
-                            className="flex-1 min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs font-mono tabular-nums text-[#171412]"
-                          />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setVariantDraft((prev) =>
-                                prev
-                                  ? {
-                                      ...prev,
-                                      codigoBarra: generateInternalSku(form, prev.label),
-                                    }
-                                  : prev
-                              )
-                            }
-                            title="Generar SKU"
-                            className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-xs font-medium text-[#7A1C2E]"
-                          >
-                            SKU
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setBarcodeScannerTarget("variant_unit")}
-                            title="Escanear con cámara"
-                            className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-[#171412]"
-                          >
-                            <ScanBarcode className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-col gap-1 sm:col-span-2 lg:col-span-3">
-                        <span className="text-[11px] font-medium text-[#6E655F]">
-                          Código de barras de caja (opcional)
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            maxLength={64}
-                            value={variantDraft.codigoBarraCaja}
-                            onChange={(e) =>
-                              setVariantDraft((prev) =>
-                                prev
-                                  ? { ...prev, codigoBarraCaja: e.target.value.slice(0, 64) }
-                                  : prev
-                              )
-                            }
-                            placeholder="Código de caja o pack de esta variante..."
-                            className="flex-1 min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs font-mono tabular-nums text-[#171412]"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setBarcodeScannerTarget("variant_box")}
-                            title="Escanear código de caja"
-                            className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-[#171412]"
-                          >
-                            <ScanBarcode className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
+                    {(form.globalId || globalSyncMatch) && !disableGlobalCatalog && (
+                      <button
+                        type="button"
+                        onClick={() => setShowReportBox(true)}
+                        className="h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-[11px] font-medium text-[#6E655F] inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <Flag className="w-3 h-3 text-[#7A1C2E]" />
+                        <span>Reportar error</span>
+                      </button>
+                    )}
                   </div>
 
-                  <div className="flex items-center justify-end gap-2 pt-1 border-t border-[#E6DFD5]">
-                    <button
-                      type="button"
-                      disabled={creatingVariant || !variantDraft.nombre.trim()}
-                      onClick={() => void handleCreateVariantArticle()}
-                      className="min-h-[38px] px-4 rounded-lg bg-[#1E6B43] hover:bg-[#175434] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                    >
-                      {creatingVariant ? (
-                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Check className="w-3.5 h-3.5" />
-                      )}
-                      <span>Crear artículo independiente</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 10-Option Web / Google Images Picker */}
-          <div
-            ref={imagePickerSectionRef}
-            className="bg-white border border-[#E6DFD5] rounded-xl p-4 flex flex-col gap-3"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold text-[#171412]">
-                  {imageTargetVariantDraft && variantDraft
-                    ? `Buscar imagen para variante nueva: ${variantDraft.nombre} (10 opciones)`
-                    : "Buscar imagen del producto (10 opciones)"}
-                </h3>
-                <p className="text-xs text-[#6E655F]">
-                  {imageTargetVariantDraft && variantDraft
-                    ? `La foto que elijas se guardará en la nueva variante independiente.`
-                    : "Elegí la foto de botella que preferís para guardar en este producto."}
-                </p>
-              </div>
-              <a
-                href={`https://www.google.com/search?tbm=isch&q=${encodeURIComponent(
-                  (() => {
-                    const base = (
-                      imageQuery || [form.bodega, form.nombre, form.varietal].filter(Boolean).join(" ")
-                    ).trim();
-                    if (!base) return profile.isWine ? "vino" : "producto";
-                    if (!profile.isWine) return base;
-                    return /\b(vino|wine|espumante|champagne)\b/i.test(base)
-                      ? base
-                      : `${base} vino`;
-                  })()
-                )}`}
-                target="_blank"
-                rel="noreferrer"
-                className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-              >
-                <span>Ver en Google Imágenes</span>
-                <ExternalLink className="w-3.5 h-3.5 text-[#6E655F]" />
-              </a>
-            </div>
-
-            {variantDraft && (
-              <div className="flex flex-wrap items-center gap-1.5 p-2 rounded-xl bg-[#FAF8F5] border border-[#E6DFD5]">
-                <span className="text-[11px] font-semibold text-[#6E655F] mr-1">
-                  Aplicar foto a:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImageTargetVariantDraft(false);
-                    setImageAppliedFeedback(null);
-                  }}
-                  className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold transition-colors ${
-                    !imageTargetVariantDraft
-                      ? "bg-[#171412] text-white"
-                      : "bg-white border border-[#E6DFD5] text-[#171412] hover:bg-[#F2EEE8]"
-                  }`}
-                >
-                  Producto principal
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setImageTargetVariantDraft(true)}
-                  className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold transition-colors ${
-                    imageTargetVariantDraft
-                      ? "bg-[#7A1C2E] text-white"
-                      : "bg-white border border-[#E6DFD5] text-[#171412] hover:border-[#7A1C2E]"
-                  }`}
-                >
-                  Nueva variante: {variantDraft.label}
-                </button>
-              </div>
-            )}
-
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                value={imageQuery}
-                onChange={(e) => {
-                  setHasEditedImageQuery(true);
-                  setImageQuery(e.target.value);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void handleImageSearch(
-                      undefined,
-                      imageTargetVariantDraft && variantDraft ? variantDraft.label : undefined,
-                      imageTargetVariantDraft && variantDraft ? variantDraft.tipo : undefined
-                    );
-                  }
-                }}
-                aria-label="Consulta para buscar imágenes del producto"
-                placeholder={
-                  profile.isWine
-                    ? "Ej: Gimenez Riili Tío Excéntrico Corte de Tintas..."
-                    : "Ej: Cerveza Patagonia Amber Lager 473 ml..."
-                }
-                className="flex-1 min-h-[42px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-              />
-              <button
-                type="button"
-                disabled={searchingImages}
-                onClick={() =>
-                  void handleImageSearch(
-                    undefined,
-                    imageTargetVariantDraft && variantDraft ? variantDraft.label : undefined,
-                    imageTargetVariantDraft && variantDraft ? variantDraft.tipo : undefined
-                  )
-                }
-                className="min-h-[42px] px-4 rounded-lg bg-[#7A1C2E] text-white text-xs font-medium hover:bg-[#9E2A3F] transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-60"
-              >
-                {searchingImages ? (
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <ImageIcon className="w-3.5 h-3.5" />
-                )}
-                <span>{searchingImages ? "Buscando 10 fotos..." : "Buscar 10 imágenes"}</span>
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              {[
-                {
-                  label: "Bodega/Marca + Nombre",
-                  q: dedupeQueryWords([form.bodega, form.nombre].filter(Boolean).join(" ")),
-                },
-                {
-                  label: "Solo Nombre",
-                  q: form.nombre.trim(),
-                },
-                ...(form.varietal.trim()
-                  ? [
-                      {
-                        label: "+ Varietal",
-                        q: dedupeQueryWords(
-                          [form.bodega, form.nombre, form.varietal].filter(Boolean).join(" ")
-                        ),
-                      },
-                    ]
-                  : []),
-              ]
-                .filter((preset) => Boolean(preset.q))
-                .map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    disabled={searchingImages}
-                    onClick={() => {
-                      setHasEditedImageQuery(true);
-                      setImageQuery(preset.q);
-                      void handleImageSearch(
-                        preset.q,
-                        imageTargetVariantDraft && variantDraft ? variantDraft.label : undefined,
-                        imageTargetVariantDraft && variantDraft ? variantDraft.tipo : undefined
-                      );
-                    }}
-                    className="min-h-[28px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-[11px] font-medium text-[#564243] transition-colors"
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-2 pt-1 border-t border-[#F2EEE8]">
-              <input
-                type="url"
-                value={pastedImageUrl}
-                onChange={(e) => setPastedImageUrl(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void handleApplyPastedImageUrl();
-                  }
-                }}
-                aria-label="Pegar enlace directo de imagen"
-                placeholder="¿Encontraste la foto en Google Imágenes? Pegá acá la URL de la imagen..."
-                className="flex-1 min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E]"
-              />
-              <button
-                type="button"
-                disabled={applyingPastedUrl || !pastedImageUrl.trim()}
-                onClick={() => void handleApplyPastedImageUrl()}
-                className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-xs font-medium text-[#171412] whitespace-nowrap shrink-0 disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
-              >
-                {applyingPastedUrl && <RefreshCw className="w-3 h-3 animate-spin" />}
-                <span>{applyingPastedUrl ? "Cargando..." : "Usar enlace"}</span>
-              </button>
-            </div>
-
-            {imageAppliedFeedback && (
-              <div className="rounded-lg bg-[#ECFDF5] border border-[#A7F3D0] px-3 py-2 flex items-center justify-between gap-2 text-xs font-medium text-[#065F46]">
-                <span>{imageAppliedFeedback}</span>
-                {imageTargetVariantDraft && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      variantsSectionRef.current?.scrollIntoView({
-                        behavior: "smooth",
-                        block: "nearest",
-                      })
-                    }
-                    className="font-semibold underline whitespace-nowrap"
-                  >
-                    Ver variante nueva
-                  </button>
-                )}
-              </div>
-            )}
-
-            {imageSearchError && (
-              <p className="text-xs text-[#B91C1C]">{imageSearchError}</p>
-            )}
-
-            {searchingImages && imageOptions.length === 0 && (
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-                {Array.from({ length: 10 }).map((_, idx) => (
-                  <div
-                    key={idx}
-                    className="aspect-[3/4] rounded-xl border border-[#E6DFD5] bg-[#F2EEE8] animate-pulse"
-                  />
-                ))}
-              </div>
-            )}
-
-            {imageOptions.length > 0 && (
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-                {imageOptions.map((option, idx) => {
-                  const targetUrl =
-                    imageTargetVariantDraft && variantDraft
-                      ? variantDraft.imageUrl
-                      : form.storeImageUrl;
-                  const targetData =
-                    imageTargetVariantDraft && variantDraft
-                      ? variantDraft.imageDataUrl
-                      : form.storeImageDataUrl;
-                  const isSelected =
-                    selectedImageId === option.id ||
-                    (targetUrl === option.imageUrl && Boolean(targetData));
-                  const isApplying = applyingImageId === option.id;
-                  const isBroken = brokenImageIds[option.id];
-
-                  return (
-                    <button
-                      key={option.id}
-                      type="button"
-                      disabled={Boolean(applyingImageId)}
-                      onClick={() => void handleSelectImageOption(option)}
-                      className={`group relative rounded-xl border p-1.5 flex flex-col gap-1.5 text-left transition-colors min-h-[44px] ${
-                        isSelected
-                          ? "border-[#7A1C2E] ring-2 ring-[#7A1C2E]/25 bg-[#7A1C2E]/5"
-                          : "border-[#E6DFD5] bg-[#FAF8F5] hover:border-[#7A1C2E]/60"
-                      }`}
-                    >
-                      <div className="relative aspect-[3/4] w-full rounded-lg bg-white overflow-hidden flex items-center justify-center border border-[#F2EEE8]">
-                        {!isBroken ? (
-                          <img
-                            src={option.thumbUrl || option.imageUrl}
-                            alt={option.title}
-                            referrerPolicy="no-referrer"
-                            onError={() =>
-                              setBrokenImageIds((prev) => ({
-                                ...prev,
-                                [option.id]: true,
-                              }))
-                            }
-                            className="w-full h-full object-contain"
-                          />
-                        ) : (
-                          <Wine className="w-6 h-6 text-[#C8B9AA]" />
-                        )}
-
-                        {isApplying && (
-                          <div className="absolute inset-0 bg-black/55 text-white text-[11px] font-medium flex flex-col items-center justify-center gap-1">
-                            <RefreshCw className="w-4 h-4 animate-spin" />
-                            <span>Cargando...</span>
-                          </div>
-                        )}
-
-                        {isSelected && !isApplying && (
-                          <div className="absolute top-1.5 right-1.5 w-6 h-6 rounded-md bg-[#7A1C2E] text-white flex items-center justify-center shadow">
-                            <Check className="w-3.5 h-3.5" />
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="px-0.5 flex flex-col gap-0.5">
-                        <p className="text-[11px] font-medium text-[#171412] line-clamp-1">
-                          {option.title}
-                        </p>
-                        <div className="flex items-center justify-between gap-1 text-[10px] text-[#6E655F]">
-                          <span className="font-mono tabular-nums font-semibold text-[#171412]">
-                            #{idx + 1}
-                          </span>
-                          <span className="truncate">
-                            {option.sourceHost || "web"}
-                          </span>
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Store Enrichment Section (only wines / spirits / beers) */}
-          {profile.showStoreEnrich && (
-            <div className="bg-white border border-[#E6DFD5] rounded-xl p-4 flex flex-col gap-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-[#171412]">
-                    Consultar precio y foto en vinotecas
-                  </h3>
-                  <p className="text-xs text-[#6E655F]">
-                    Buscá foto del producto, detalles y precio de referencia en vinotecas online.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  disabled={searching}
-                  onClick={handleStoreLookup}
-                  className="min-h-[42px] px-4 rounded-lg bg-[#171412] text-white text-xs font-medium hover:bg-[#2F2A27] transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-60"
-                >
-                  {searching ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Search className="w-3.5 h-3.5" />
+                  {globalSyncStatus && (
+                    <span className="text-[11px] text-[#57534E] truncate max-w-[260px]">
+                      {globalSyncStatus}
+                    </span>
                   )}
-                  <span>{searching ? "Buscando..." : "Buscar precio y foto"}</span>
-                </button>
+                </div>
               </div>
+            </div>
 
-              {unavailableSources.length > 0 && (
-                <div className="flex items-start gap-2 text-[11px] text-[#6E655F]">
-                  <AlertTriangle className="w-3.5 h-3.5 text-[#9A5B13] shrink-0 mt-0.5" />
-                  <span>
-                    Sitios sin respuesta:{" "}
-                    {unavailableSources.map((u) => `${u.fuente} (${u.motivo})`).join(" · ")}
+            {/* FRANJA 3 (Inferior): Historial, Promociones y Variantes (3 tarjetas iguales, 33% c/u) */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5 items-stretch shrink-0">
+              {/* Tarjeta 1: Historial de cambios (N) */}
+              <div className="bg-white border border-[#E6DFD5] rounded-xl p-3 flex flex-col gap-1.5 min-h-[126px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 truncate">
+                    <History className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
+                    <span>Historial de cambios ({combinedAuditRows.length})</span>
                   </span>
                 </div>
-              )}
 
-              {searchError && <p className="text-xs text-[#7A1C2E]">{searchError}</p>}
+                <div className="flex items-center gap-2 text-[10px] font-mono tabular-nums text-[#6E655F] truncate">
+                  <span className="truncate">
+                    Creado: <strong className="text-[#171412]">{formatAuditDateTime(form.scannedAt)}</strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="truncate">
+                    Modificado: <strong className="text-[#1E6B43]">{formatAuditDateTime(form.updatedAt)}</strong>
+                  </span>
+                </div>
 
-              {matches.length > 0 && (
-                <div className="flex flex-col divide-y divide-[#F2EEE8]">
-                  {matches.map((m, idx) => (
-                    <div
-                      key={`${m.fuente}-${m.titulo}-${idx}`}
-                      className="py-2.5 flex items-center justify-between gap-3"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        {m.imagenUrl ? (
-                          <img
-                            src={m.imagenUrl}
-                            alt={m.titulo}
-                            referrerPolicy="no-referrer"
-                            className="w-11 h-11 rounded-lg object-contain border border-[#E6DFD5] bg-[#FAF8F5] shrink-0"
-                          />
-                        ) : (
-                          <div className="w-11 h-11 rounded-lg border border-[#E6DFD5] bg-[#F2EEE8] shrink-0" />
-                        )}
-                        <div className="min-w-0">
-                          <p className="text-xs font-semibold text-[#171412] truncate">
-                            {m.titulo}
-                          </p>
-                          <p className="text-[11px] text-[#6E655F] truncate">
-                            {[m.bodega, m.fuente].filter(Boolean).join(" · ")}
-                          </p>
-                          {(m.region || m.crianza) && (
-                            <p className="text-[11px] text-[#6E655F] truncate">
-                              {[m.region, m.crianza].filter(Boolean).join(" · ")}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="text-xs font-mono font-semibold tabular-nums text-[#171412]">
-                          {formatARS(m.precio)}
-                        </span>
-                        {m.productoUrl && (
-                          <a
-                            href={m.productoUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            aria-label="Abrir página del producto"
-                            className="min-h-[36px] min-w-[36px] rounded-lg border border-[#E6DFD5] flex items-center justify-center text-[#6E655F] hover:text-[#171412]"
-                          >
-                            <ExternalLink className="w-3.5 h-3.5" />
-                          </a>
-                        )}
-                        <button
-                          type="button"
-                          disabled={applyingMatchIdx === idx}
-                          onClick={() => applyMatch(m, idx)}
-                          className="min-h-[36px] px-3 rounded-lg bg-[#7A1C2E] text-white text-xs font-medium hover:bg-[#9E2A3F] inline-flex items-center gap-1 whitespace-nowrap"
+                <div className="h-[68px] overflow-y-auto border border-[#EFEAE2] rounded-lg divide-y divide-[#F2EEE8] bg-[#FAF8F5]/70">
+                  {combinedAuditRows.length === 0 ? (
+                    <div className="h-full px-2.5 flex items-center text-[11px] text-[#6E655F]">
+                      Sin ediciones registradas aún.
+                    </div>
+                  ) : (
+                    combinedAuditRows.map((row) => (
+                      <div
+                        key={row.id}
+                        className="px-2.5 py-1 flex items-center justify-between gap-2 text-[11px]"
+                      >
+                        <span
+                          className={`truncate font-medium ${
+                            row.tone === "emerald"
+                              ? "text-[#1E6B43]"
+                              : row.tone === "red"
+                                ? "text-[#B91C1C]"
+                                : row.tone === "amber"
+                                  ? "text-[#92400E]"
+                                  : "text-[#171412]"
+                          }`}
+                          title={row.text}
                         >
-                          <Check className="w-3.5 h-3.5" />
-                          <span>{applyingMatchIdx === idx ? "Aplicando..." : "Aplicar"}</span>
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Audit Timestamps & Cost / Price History */}
-          <div className="bg-white border border-[#E6DFD5] rounded-xl p-4 flex flex-col gap-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-[#171412] inline-flex items-center gap-1.5">
-                <History className="w-4 h-4 text-[#7A1C2E]" />
-                <span>Registro de creación, modificación y precios</span>
-              </h3>
-              <span className="text-[11px] font-mono text-[#6E655F]">
-                {(form.priceHistory?.length ?? 0)} registro(s)
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-              <div className="rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] px-3 py-2 flex items-center gap-2">
-                <Clock className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
-                <div className="min-w-0">
-                  <span className="text-[11px] text-[#6E655F] block">
-                    Creado en inventario
-                  </span>
-                  <span className="font-mono font-semibold text-[#171412]">
-                    {formatAuditDateTime(form.scannedAt)}
-                  </span>
-                </div>
-              </div>
-              <div className="rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] px-3 py-2 flex items-center gap-2">
-                <Clock className="w-3.5 h-3.5 text-[#1E6B43] shrink-0" />
-                <div className="min-w-0">
-                  <span className="text-[11px] text-[#6E655F] block">
-                    Última modificación
-                  </span>
-                  <span className="font-mono font-semibold text-[#171412]">
-                    {formatAuditDateTime(form.updatedAt)}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {!form.priceHistory || form.priceHistory.length === 0 ? (
-              <p className="text-xs text-[#6E655F]">
-                Cada modificación que hagas en el costo, precio minorista o precio mayorista quedará registrada acá automáticamente con fecha y hora.
-              </p>
-            ) : (
-              <div className="max-h-52 overflow-y-auto border border-[#E6DFD5] rounded-lg divide-y divide-[#F2EEE8]">
-                {form.priceHistory.map((entry) => {
-                  const costChanged = entry.previousCost !== entry.newCost;
-                  const retailChanged =
-                    entry.previousRetailPrice !== entry.newRetailPrice;
-                  const wholesaleChanged =
-                    entry.previousWholesalePrice !== entry.newWholesalePrice;
-                  return (
-                    <div
-                      key={entry.id}
-                      className="px-3 py-2 flex flex-col gap-1 text-xs bg-[#FAF8F5]/55"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-semibold text-[#171412]">
-                          {entry.source || "Actualización"}
+                          {row.text}
                         </span>
-                        <span className="font-mono text-[11px] text-[#6E655F]">
-                          {formatAuditDateTime(entry.changedAt)}
+                        <span className="font-mono tabular-nums text-[10px] text-[#6E655F] shrink-0">
+                          {formatCompactAuditTime(row.at)}
                         </span>
                       </div>
-                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums text-[#6E655F]">
-                        {(costChanged || entry.newCost !== null) && (
-                          <span>
-                            Costo:{" "}
-                            {entry.previousCost !== null
-                              ? formatARS(entry.previousCost)
-                              : "—"}{" "}
-                            →{" "}
-                            <strong className="text-[#171412]">
-                              {entry.newCost !== null
-                                ? formatARS(entry.newCost)
-                                : "—"}
-                            </strong>
-                          </span>
-                        )}
-                        {(retailChanged || entry.newRetailPrice !== null) && (
-                          <span>
-                            Minorista:{" "}
-                            {entry.previousRetailPrice !== null
-                              ? formatARS(entry.previousRetailPrice)
-                              : "—"}{" "}
-                            →{" "}
-                            <strong className="text-[#7A1C2E]">
-                              {entry.newRetailPrice !== null
-                                ? formatARS(entry.newRetailPrice)
-                                : "—"}
-                            </strong>
-                          </span>
-                        )}
-                        {(wholesaleChanged ||
-                          entry.newWholesalePrice !== null) && (
-                          <span>
-                            Mayorista:{" "}
-                            {entry.previousWholesalePrice !== null
-                              ? formatARS(entry.previousWholesalePrice)
-                              : "—"}{" "}
-                            →{" "}
-                            <strong className="text-[#1E6B43]">
-                              {entry.newWholesalePrice !== null
-                                ? formatARS(entry.newWholesalePrice)
-                                : "—"}
-                            </strong>
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Promotions & Combos Quick Access */}
-          {!isNewDraft && (
-            <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-[#171412]">
-                  <Tag className="w-3.5 h-3.5 text-[#7A1C2E]" />
-                  <span>Promociones y Combos</span>
+                    ))
+                  )}
                 </div>
-                {onOpenPromoBuilderFromWine && (
-                  <div className="flex flex-wrap items-center gap-1.5">
+              </div>
+
+              {/* Tarjeta 2: Promociones y Combos */}
+              <div className="bg-white border border-[#E6DFD5] rounded-xl p-3 flex flex-col justify-between gap-1.5 min-h-[126px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5">
+                    <Tag className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                    <span>Promociones y Combos</span>
+                  </span>
+                  {activePromosForWine.length > 0 && (
+                    <span className="text-[10px] font-mono font-semibold text-[#1E6B43]">
+                      {activePromosForWine.length} activa(s)
+                    </span>
+                  )}
+                </div>
+
+                {!isNewDraft && onOpenPromoBuilderFromWine ? (
+                  <div className="grid grid-cols-3 gap-1.5">
                     <button
                       type="button"
                       onClick={() => {
                         onOpenPromoBuilderFromWine(form, "combo");
                         onClose();
                       }}
-                      className="px-2.5 py-1 rounded-lg border border-[#7A1C2E]/30 bg-white hover:bg-[#7A1C2E]/5 text-[#7A1C2E] text-[11px] font-semibold"
+                      className="h-[30px] px-2 rounded-lg border border-[#7A1C2E]/30 bg-[#7A1C2E]/[0.05] hover:bg-[#7A1C2E]/10 text-[#7A1C2E] text-[11px] font-semibold truncate"
                     >
                       + Crear Combo
                     </button>
@@ -2778,82 +2047,112 @@ export default function WineDetailModal({
                         onOpenPromoBuilderFromWine(form, "product_qty");
                         onClose();
                       }}
-                      className="px-2.5 py-1 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-[#171412] text-[11px] font-semibold"
+                      className="h-[30px] px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-[#171412] text-[11px] font-semibold truncate"
                     >
                       + Promo Producto
                     </button>
-                    {form.bodega.trim() && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onOpenPromoBuilderFromWine(form, "winery_qty");
-                          onClose();
-                        }}
-                        className="px-2.5 py-1 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-[#171412] text-[11px] font-semibold"
-                      >
-                        + Promo Bodega {form.bodega.trim()}
-                      </button>
-                    )}
-                    {form.tipo.trim() && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onOpenPromoBuilderFromWine(form, "category_qty");
-                          onClose();
-                        }}
-                        className="px-2.5 py-1 rounded-lg border border-[#E6DFD5] bg-white hover:bg-[#F2EEE8] text-[#171412] text-[11px] font-semibold"
-                      >
-                        + Promo Categoría {form.tipo.trim()}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenPromoBuilderFromWine(form, "category_qty");
+                        onClose();
+                      }}
+                      className="h-[30px] px-2 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-[#171412] text-[11px] font-semibold truncate"
+                    >
+                      + Promo Categoría
+                    </button>
                   </div>
+                ) : (
+                  <p className="text-[11px] text-[#6E655F]">
+                    Guardá el producto para asociarlo a combos o promos.
+                  </p>
                 )}
-              </div>
-              {(() => {
-                const activeForWine = getPromotionsAffectingWine(
-                  promotions,
-                  form,
-                  "pos"
-                );
-                if (activeForWine.length === 0) {
-                  return (
-                    <p className="text-[11px] text-[#6E655F]">
-                      Este producto no participa aún en combos o reglas de descuento activas.
-                    </p>
-                  );
-                }
-                return (
-                  <div className="flex flex-col gap-1">
-                    {activeForWine.map((pr) => (
-                      <div
-                        key={pr.id}
-                        className="text-xs bg-white border border-[#E6DFD5] rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2"
-                      >
-                        <span className="font-semibold text-[#171412] truncate">
-                          {pr.name}
-                        </span>
-                        <span className="text-[11px] font-medium text-[#1E6B43] shrink-0">
-                          {formatPromoRuleShortLabel(pr)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                );
-              })()}
-            </div>
-          )}
 
-          {/* Sticky Action Footer */}
-          <div className="flex items-center justify-between gap-3 pt-2 border-t border-[#E6DFD5]">
+                <div className="h-[52px] overflow-y-auto border border-[#EFEAE2] rounded-lg bg-[#FAF8F5]/70 px-2.5 py-1 flex flex-col justify-center">
+                  {activePromosForWine.length === 0 ? (
+                    <span className="text-[11px] text-[#6E655F]">
+                      Sin combos ni descuentos activos para este artículo.
+                    </span>
+                  ) : (
+                    <div className="flex flex-col gap-0.5">
+                      {activePromosForWine.map((pr) => (
+                        <div
+                          key={pr.id}
+                          className="flex items-center justify-between gap-2 text-[11px]"
+                        >
+                          <span className="font-semibold text-[#171412] truncate">
+                            {pr.name}
+                          </span>
+                          <span className="font-mono text-[10px] font-semibold text-[#1E6B43] shrink-0">
+                            {formatPromoRuleShortLabel(pr)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Tarjeta 3: Crear Variante */}
+              <div className="bg-white border border-[#E6DFD5] rounded-xl p-3 flex flex-col justify-between gap-1.5 min-h-[126px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5">
+                    <Plus className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                    <span>Crear Variante</span>
+                  </span>
+                  {variantFeedback && (
+                    <span className="text-[10px] font-semibold text-[#1E6B43] truncate max-w-[180px]">
+                      {variantFeedback}
+                    </span>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-[#6E655F] truncate">
+                  Crea un artículo independiente heredando bodega, proveedor y márgenes.
+                </p>
+
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    disabled={isNewDraft}
+                    value={newVariantLabel}
+                    maxLength={120}
+                    onChange={(e) => setNewVariantLabel(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handlePrepareVariantDraft(newVariantLabel);
+                      }
+                    }}
+                    placeholder="Ej. 500 ml, Lata 473 ml..."
+                    aria-label="Nombre de la nueva variante o presentación"
+                    className="flex-1 min-w-0 h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white disabled:opacity-50"
+                  />
+                  <button
+                    type="button"
+                    disabled={isNewDraft || !newVariantLabel.trim()}
+                    onClick={() => handlePrepareVariantDraft(newVariantLabel)}
+                    className="h-[34px] px-3 rounded-lg bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 disabled:opacity-45"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Preparar variante</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Footer fijo */}
+          <div className="px-4 sm:px-5 py-2.5 bg-white border-t border-[#E6DFD5] flex items-center justify-between gap-3 shrink-0">
             <button
               type="button"
               onClick={() => {
                 onDelete(form.id);
                 onClose();
               }}
-              className="min-h-[44px] px-4 rounded-lg border border-[#E6DFD5] bg-white text-xs font-medium text-[#B91C1C] hover:bg-[#FEF2F2] inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="h-[38px] px-4 rounded-lg border border-red-200 bg-red-50/75 text-xs font-semibold text-[#B91C1C] hover:bg-red-100/80 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
             >
-              <Trash2 className="w-4 h-4" />
+              <Trash2 className="w-3.5 h-3.5" />
               <span>{isNewDraft ? "Descartar foto" : "Eliminar"}</span>
             </button>
 
@@ -2861,20 +2160,98 @@ export default function WineDetailModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="min-h-[44px] px-4 rounded-lg border border-[#E6DFD5] bg-white text-xs font-medium text-[#171412] hover:bg-[#F2EEE8] whitespace-nowrap"
+                className="h-[38px] px-4 rounded-lg border border-[#E6DFD5] bg-white text-xs font-medium text-[#171412] hover:bg-[#F2EEE8] whitespace-nowrap transition-colors"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
-                className="min-h-[44px] px-5 rounded-lg bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] whitespace-nowrap"
+                className="h-[38px] px-5 rounded-lg bg-[#7A1C2E] text-white text-xs font-semibold hover:bg-[#9E2A3F] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                {isNewDraft ? "Agregar al listado" : "Guardar cambios"}
+                <Check className="w-3.5 h-3.5" />
+                <span>{isNewDraft ? "Agregar al listado" : "Guardar cambios"}</span>
               </button>
             </div>
           </div>
         </form>
       </div>
+
+      {/* Overlays modales secundarios (sin alterar el layout fijo sin scroll del modal principal) */}
+      <ImageSearchOverlay
+        open={showImageSearchOverlay}
+        form={form}
+        isWineCategory={profile.isWine}
+        imageQuery={imageQuery}
+        onChangeImageQuery={(q) => {
+          setHasEditedImageQuery(true);
+          setImageQuery(q);
+        }}
+        searchingImages={searchingImages}
+        imageOptions={imageOptions}
+        imageSearchError={imageSearchError}
+        imageAppliedFeedback={imageAppliedFeedback}
+        applyingImageId={applyingImageId}
+        selectedImageId={selectedImageId}
+        brokenImageIds={brokenImageIds}
+        onMarkBroken={(id) =>
+          setBrokenImageIds((prev) => ({ ...prev, [id]: true }))
+        }
+        pastedImageUrl={pastedImageUrl}
+        onChangePastedImageUrl={setPastedImageUrl}
+        applyingPastedUrl={applyingPastedUrl}
+        variantDraft={variantDraft}
+        imageTargetVariantDraft={imageTargetVariantDraft}
+        onChangeImageTargetVariantDraft={(v) => {
+          setImageTargetVariantDraft(v);
+          setImageAppliedFeedback(null);
+        }}
+        onRunSearch={(overrideQ) =>
+          void handleImageSearch(
+            overrideQ,
+            imageTargetVariantDraft && variantDraft ? variantDraft.label : undefined,
+            imageTargetVariantDraft && variantDraft ? variantDraft.tipo : undefined,
+            true
+          )
+        }
+        onSelectImageOption={(opt) => void handleSelectImageOption(opt)}
+        onApplyPastedImageUrl={() => void handleApplyPastedImageUrl()}
+        onClose={() => setShowImageSearchOverlay(false)}
+        dedupeWords={dedupeQueryWords}
+      />
+
+      <GlobalCatalogOverlay
+        globalSyncMatch={globalSyncMatch}
+        globalSyncSelected={globalSyncSelected}
+        onToggleField={(key, checked) =>
+          setGlobalSyncSelected((prev) => ({ ...prev, [key]: checked }))
+        }
+        onApply={handleApplyGlobalFields}
+        onCloseMatch={() => setGlobalSyncMatch(null)}
+        showReportBox={showReportBox}
+        reportDraft={reportDraft}
+        onChangeReportDraft={setReportDraft}
+        sendingReport={sendingReport}
+        onSendReport={() => void handleSendGlobalReport()}
+        onCloseReport={() => setShowReportBox(false)}
+      />
+
+      <VariantDraftOverlay
+        variantDraft={variantDraft}
+        form={form}
+        activePreview={activePreview}
+        creatingVariant={creatingVariant}
+        onUpdateDraft={(updater) =>
+          setVariantDraft((prev) => (prev ? updater(prev) : prev))
+        }
+        onSearchPhoto={handleSearchPhotoForVariantDraft}
+        onUploadPhoto={(file) => void handleUploadVariantDraftPhoto(file)}
+        onOpenScanner={(target) => setBarcodeScannerTarget(target)}
+        onCreate={() => void handleCreateVariantArticle()}
+        onCancel={() => {
+          setVariantDraft(null);
+          setImageTargetVariantDraft(false);
+        }}
+      />
 
       {barcodeScannerTarget !== null && (
         <BarcodeCameraModal

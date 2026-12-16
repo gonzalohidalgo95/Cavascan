@@ -268,6 +268,7 @@ export default function PurchasesView({
 
   const [lines, setLines] = useState<DraftPurchaseLine[]>([]);
   const [taxes, setTaxes] = useState<DraftTaxConfig[]>(() => buildInitialTaxes(null));
+  const [showAllTaxes, setShowAllTaxes] = useState(false);
 
   // Custom tax builder
   const [customTaxLabel, setCustomTaxLabel] = useState("");
@@ -1235,65 +1236,78 @@ export default function PurchasesView({
     };
   }, [filteredPurchases]);
 
+  const hiddenInactiveTaxesCount = useMemo(
+    () =>
+      taxes.filter((t) => !t.enabled && t.id !== "iva_21" && !t.isCustom).length,
+    [taxes]
+  );
+  const visibleTaxes = useMemo(
+    () =>
+      showAllTaxes
+        ? taxes
+        : taxes.filter((t) => t.enabled || t.id === "iva_21" || t.isCustom),
+    [showAllTaxes, taxes]
+  );
+
   return (
-    <div className="flex flex-col gap-5">
-      {/* Header + Sub-tabs */}
-      <div className="bg-white border border-[#E6DFD5] rounded-2xl p-4 sm:p-5 flex flex-col gap-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-xl sm:text-2xl font-bold text-[#171412]">
+    <div className="flex flex-col gap-3">
+      {/* Compact Header + Module Quick Strip */}
+      <div className="bg-white border border-[#E6DFD5] rounded-2xl p-3 sm:p-4 flex flex-col gap-2.5">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5">
+          <div className="min-w-0">
+            <h1 className="text-base sm:text-lg font-bold text-[#171412] leading-tight">
               Compras y Recepción de Mercadería
             </h1>
-            <p className="text-xs sm:text-sm text-[#6E655F]">
-              Cargá boletas por unidad o por caja con cálculo automático de impuestos, plazos de pago y control por proveedor.
+            <p className="text-[11px] sm:text-xs text-[#6E655F] mt-0.5">
+              Cargá boletas por unidad o caja con cálculo automático de impuestos y plazos de pago.
             </p>
           </div>
-        </div>
 
-        <div className="flex flex-wrap gap-1.5 border-t border-[#F2EEE8] pt-3">
-          <button
-            type="button"
-            onClick={() => onChangeSubTab("register")}
-            className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              activeSubTab === "register"
-                ? "bg-[#7A1C2E] text-white"
-                : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#564243] hover:bg-[#F2EEE8]"
-            }`}
-          >
-            <PackagePlus className="w-4 h-4" />
-            <span>{editingPurchase ? "Editar boleta" : "Registro de compras"}</span>
-          </button>
-          {!disablePhotoPurchaseImport && (
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => onChangeSubTab("scan_invoice")}
-              className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                activeSubTab === "scan_invoice"
+              onClick={() => onChangeSubTab("register")}
+              className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                activeSubTab === "register"
                   ? "bg-[#7A1C2E] text-white"
                   : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#564243] hover:bg-[#F2EEE8]"
               }`}
             >
-              <ScanLine className="w-4 h-4" />
-              <span>Escanear factura</span>
+              <PackagePlus className="w-3.5 h-3.5" />
+              <span>{editingPurchase ? "Editar boleta" : "Registro de compras"}</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => onChangeSubTab("control")}
-            className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              activeSubTab === "control"
-                ? "bg-[#7A1C2E] text-white"
-                : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#564243] hover:bg-[#F2EEE8]"
-            }`}
-          >
-            <ListChecks className="w-4 h-4" />
-            <span>Control de compras ({purchases.length})</span>
-          </button>
+            {!disablePhotoPurchaseImport && (
+              <button
+                type="button"
+                onClick={() => onChangeSubTab("scan_invoice")}
+                className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  activeSubTab === "scan_invoice"
+                    ? "bg-[#7A1C2E] text-white"
+                    : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#564243] hover:bg-[#F2EEE8]"
+                }`}
+              >
+                <ScanLine className="w-3.5 h-3.5" />
+                <span>Escanear factura</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onChangeSubTab("control")}
+              className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                activeSubTab === "control"
+                  ? "bg-[#7A1C2E] text-white"
+                  : "bg-[#FAF8F5] border border-[#E6DFD5] text-[#564243] hover:bg-[#F2EEE8]"
+              }`}
+            >
+              <ListChecks className="w-3.5 h-3.5" />
+              <span>Control de compras ({purchases.length})</span>
+            </button>
+          </div>
         </div>
 
         {notice && (
           <div
-            className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium flex items-center justify-between gap-2 ${
+            className={`rounded-xl border px-3 py-2 text-xs font-medium flex items-center justify-between gap-2 ${
               notice.type === "ok"
                 ? "border-[#A7F3D0] bg-[#ECFDF5] text-[#1E6B43]"
                 : "border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C]"
@@ -1315,11 +1329,11 @@ export default function PurchasesView({
       {activeSubTab === "register" && (
         <form
           onSubmit={(e) => void handleSubmitPurchase(e)}
-          className="grid grid-cols-1 xl:grid-cols-[1fr_380px] gap-5 items-start"
+          className="grid grid-cols-1 xl:grid-cols-[1fr_360px] gap-3.5 items-start"
         >
-          <div className="flex flex-col gap-5">
+          <div className="flex flex-col gap-3">
             {editingPurchase && (
-              <div className="rounded-2xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400E]">
+              <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400E]">
                 <span>
                   Editando boleta{" "}
                   <strong>
@@ -1330,18 +1344,18 @@ export default function PurchasesView({
                 <button
                   type="button"
                   onClick={resetRegisterForm}
-                  className="px-3 py-1 rounded-lg bg-white border border-[#FCD34D] font-semibold text-[#92400E]"
+                  className="px-2.5 py-1 rounded-lg bg-white border border-[#FCD34D] font-semibold text-[#92400E]"
                 >
                   Cancelar edición
                 </button>
               </div>
             )}
 
-            {/* Header: Supplier, Dates, Receipt & Term */}
-            <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4">
+            {/* 1. Datos del proveedor, boleta y condiciones de pago */}
+            <div className="bg-white border border-[#E6DFD5] rounded-2xl p-3.5 sm:p-4 flex flex-col gap-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-[#171412]">
-                  1. Datos del proveedor, boleta y condiciones de pago
+                <h2 className="text-xs sm:text-sm font-semibold text-[#171412]">
+                  1. Datos del proveedor, boleta y pago
                 </h2>
                 <button
                   type="button"
@@ -1354,8 +1368,8 @@ export default function PurchasesView({
               </div>
 
               {showQuickSupplier && (
-                <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 grid grid-cols-1 sm:grid-cols-4 gap-2.5 items-end">
-                  <label className="flex flex-col gap-1 sm:col-span-2">
+                <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3 grid grid-cols-2 sm:grid-cols-4 gap-2 items-end">
+                  <label className="flex flex-col gap-1 col-span-2">
                     <span className="text-[11px] font-medium text-[#6E655F]">
                       Nombre / Razón social *
                     </span>
@@ -1364,7 +1378,7 @@ export default function PurchasesView({
                       value={quickSupName}
                       onChange={(e) => setQuickSupName(e.target.value)}
                       placeholder="Ej. Distribuidora Cuyo"
-                      className="min-h-[38px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412]"
+                      className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412]"
                     />
                   </label>
                   <label className="flex flex-col gap-1">
@@ -1374,7 +1388,7 @@ export default function PurchasesView({
                       value={quickSupCuit}
                       onChange={(e) => setQuickSupCuit(e.target.value)}
                       placeholder="30-..."
-                      className="min-h-[38px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs font-mono text-[#171412]"
+                      className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs font-mono text-[#171412]"
                     />
                   </label>
                   <label className="flex flex-col gap-1">
@@ -1384,17 +1398,17 @@ export default function PurchasesView({
                       value={quickSupPhone}
                       onChange={(e) => setQuickSupPhone(e.target.value)}
                       placeholder="Ej. 223..."
-                      className="min-h-[38px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412]"
+                      className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412]"
                     />
                   </label>
-                  <label className="flex flex-col gap-1 sm:col-span-2">
+                  <label className="flex flex-col gap-1 col-span-2">
                     <span className="text-[11px] font-medium text-[#6E655F]">
                       Plazo habitual
                     </span>
                     <select
                       value={quickSupTerm}
                       onChange={(e) => setQuickSupTerm(e.target.value as PaymentTermType)}
-                      className="min-h-[38px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412]"
+                      className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs text-[#171412]"
                     >
                       {PAYMENT_TERM_OPTIONS.map((opt) => (
                         <option key={opt.id} value={opt.id}>
@@ -1403,12 +1417,12 @@ export default function PurchasesView({
                       ))}
                     </select>
                   </label>
-                  <div className="sm:col-span-2 flex justify-end">
+                  <div className="col-span-2 flex justify-end">
                     <button
                       type="button"
                       disabled={creatingQuickSup || !quickSupName.trim()}
                       onClick={() => void handleQuickCreateSupplierSubmit()}
-                      className="min-h-[38px] px-4 rounded-lg bg-[#171412] text-white text-xs font-semibold hover:bg-[#2F2A27] disabled:opacity-45"
+                      className="min-h-[34px] px-3.5 rounded-lg bg-[#171412] text-white text-xs font-semibold hover:bg-[#2F2A27] disabled:opacity-45"
                     >
                       {creatingQuickSup ? "Creando..." : "Crear y seleccionar"}
                     </button>
@@ -1416,9 +1430,10 @@ export default function PurchasesView({
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <label className="flex flex-col gap-1 sm:col-span-2">
-                  <span className="text-xs font-medium text-[#6E655F]">
+              {/* Compact 2-column rows on mobile and md/lg */}
+              <div className="grid grid-cols-2 gap-2 sm:gap-2.5">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-[#6E655F]">
                     Proveedor *
                   </span>
                   <select
@@ -1438,7 +1453,7 @@ export default function PurchasesView({
                         setPaidImmediately(sup.defaultTerm === "immediate");
                       }
                     }}
-                    className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412]"
+                    className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs sm:text-sm text-[#171412]"
                   >
                     <option value="">Seleccionar proveedor...</option>
                     {suppliers.map((s) => (
@@ -1450,7 +1465,21 @@ export default function PurchasesView({
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className="text-xs font-medium text-[#6E655F]">
+                  <span className="text-[11px] font-medium text-[#6E655F]">
+                    N° de boleta / comprobante
+                  </span>
+                  <input
+                    type="text"
+                    maxLength={60}
+                    value={receiptNumber}
+                    onChange={(e) => setReceiptNumber(e.target.value)}
+                    placeholder="Ej. 0004-00018245"
+                    className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs sm:text-sm font-mono text-[#171412]"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-[#6E655F]">
                     Fecha de compra *
                   </span>
                   <input
@@ -1463,12 +1492,12 @@ export default function PurchasesView({
                       const nextDue = addDaysToIsoDate(next, resolvedTermDays);
                       setDueDate(nextDue);
                     }}
-                    className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono text-[#171412]"
+                    className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs sm:text-sm font-mono text-[#171412]"
                   />
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className="text-xs font-medium text-[#6E655F]">
+                  <span className="text-[11px] font-medium text-[#6E655F]">
                     Tipo de boleta / comp.
                   </span>
                   <select
@@ -1476,7 +1505,7 @@ export default function PurchasesView({
                     onChange={(e) =>
                       setReceiptType(e.target.value as PurchaseReceiptType)
                     }
-                    className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412]"
+                    className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs sm:text-sm text-[#171412]"
                   >
                     {PURCHASE_RECEIPT_TYPES.map((rt) => (
                       <option key={rt} value={rt}>
@@ -1487,21 +1516,7 @@ export default function PurchasesView({
                 </label>
 
                 <label className="flex flex-col gap-1">
-                  <span className="text-xs font-medium text-[#6E655F]">
-                    N° de boleta / comprobante
-                  </span>
-                  <input
-                    type="text"
-                    maxLength={60}
-                    value={receiptNumber}
-                    onChange={(e) => setReceiptNumber(e.target.value)}
-                    placeholder="Ej. 0004-00018245"
-                    className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono text-[#171412]"
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1 sm:col-span-2">
-                  <span className="text-xs font-medium text-[#6E655F]">
+                  <span className="text-[11px] font-medium text-[#6E655F]">
                     Modalidad / plazo de pago
                   </span>
                   <select
@@ -1509,7 +1524,7 @@ export default function PurchasesView({
                     onChange={(e) =>
                       handleTermSelect(e.target.value as PaymentTermType)
                     }
-                    className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412]"
+                    className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs sm:text-sm text-[#171412]"
                   >
                     {PAYMENT_TERM_OPTIONS.map((opt) => (
                       <option key={opt.id} value={opt.id}>
@@ -1521,7 +1536,7 @@ export default function PurchasesView({
 
                 {paymentTerm === "custom" ? (
                   <label className="flex flex-col gap-1">
-                    <span className="text-xs font-medium text-[#6E655F]">
+                    <span className="text-[11px] font-medium text-[#6E655F]">
                       Días personalizados
                     </span>
                     <input
@@ -1534,27 +1549,27 @@ export default function PurchasesView({
                         const days = Math.max(0, Math.round(Number(e.target.value) || 0));
                         setDueDate(addDaysToIsoDate(purchaseDate, days));
                       }}
-                      className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono text-[#171412]"
+                      className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs sm:text-sm font-mono text-[#171412]"
                     />
                   </label>
                 ) : (
                   <label className="flex flex-col gap-1">
-                    <span className="text-xs font-medium text-[#6E655F]">
+                    <span className="text-[11px] font-medium text-[#6E655F]">
                       Vencimiento principal
                     </span>
                     <input
                       type="date"
                       value={dueDate}
                       onChange={(e) => setDueDate(e.target.value)}
-                      className="min-h-[42px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm font-mono text-[#171412]"
+                      className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] text-xs sm:text-sm font-mono text-[#171412]"
                     />
                   </label>
                 )}
               </div>
 
-              {/* Payment Status & Multiple Payment Dates (Fecha/s Pago/s) */}
+              {/* Compact Payment Status & Scheduled Dates */}
               {paymentTerm === "immediate" ? (
-                <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
                   <label className="inline-flex items-center gap-2 text-xs font-medium text-[#171412] cursor-pointer">
                     <input
                       type="checkbox"
@@ -1562,11 +1577,11 @@ export default function PurchasesView({
                       onChange={(e) => setPaidImmediately(e.target.checked)}
                       className="h-4 w-4 accent-[#7A1C2E]"
                     />
-                    <span>Boleta pagada totalmente en el momento (Contado)</span>
+                    <span>Pagada totalmente en el momento (Contado)</span>
                   </label>
                   {!paidImmediately && (
-                    <label className="inline-flex items-center gap-2 text-xs">
-                      <span className="text-[#6E655F]">Anticipo entregado ($):</span>
+                    <label className="inline-flex items-center gap-1.5 text-xs">
+                      <span className="text-[#6E655F]">Anticipo ($):</span>
                       <input
                         type="number"
                         min={0}
@@ -1574,39 +1589,39 @@ export default function PurchasesView({
                         value={advancePaidStr}
                         onChange={(e) => setAdvancePaidStr(e.target.value)}
                         placeholder="0"
-                        className="w-32 min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white font-mono text-right text-xs font-semibold"
+                        className="w-28 min-h-[30px] px-2 rounded-lg border border-[#E6DFD5] bg-white font-mono text-right text-xs font-semibold"
                       />
                     </label>
                   )}
                 </div>
               ) : (
-                <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <CalendarClock className="w-4 h-4 text-[#7A1C2E]" />
-                      <span className="text-xs font-semibold text-[#171412]">
+                <div className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-2.5 flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <CalendarClock className="w-3.5 h-3.5 text-[#7A1C2E]" />
+                      <span className="text-[11px] font-semibold text-[#171412]">
                         Fecha/s de Pago programadas ({paymentSchedule.length})
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1">
                       <button
                         type="button"
                         onClick={() => generateInstallments(1)}
-                        className="px-2.5 py-1 rounded-lg border border-[#E6DFD5] bg-white text-[11px] font-medium hover:bg-[#F2EEE8]"
+                        className="px-2 py-0.5 rounded-md border border-[#E6DFD5] bg-white text-[11px] font-medium hover:bg-[#F2EEE8]"
                       >
                         1 cuota
                       </button>
                       <button
                         type="button"
                         onClick={() => generateInstallments(2)}
-                        className="px-2.5 py-1 rounded-lg border border-[#E6DFD5] bg-white text-[11px] font-medium hover:bg-[#F2EEE8]"
+                        className="px-2 py-0.5 rounded-md border border-[#E6DFD5] bg-white text-[11px] font-medium hover:bg-[#F2EEE8]"
                       >
                         2 cuotas
                       </button>
                       <button
                         type="button"
                         onClick={() => generateInstallments(3)}
-                        className="px-2.5 py-1 rounded-lg border border-[#E6DFD5] bg-white text-[11px] font-medium hover:bg-[#F2EEE8]"
+                        className="px-2 py-0.5 rounded-md border border-[#E6DFD5] bg-white text-[11px] font-medium hover:bg-[#F2EEE8]"
                       >
                         3 cuotas
                       </button>
@@ -1624,20 +1639,20 @@ export default function PurchasesView({
                             },
                           ])
                         }
-                        className="px-2.5 py-1 rounded-lg bg-[#7A1C2E] text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                        className="px-2 py-0.5 rounded-md bg-[#7A1C2E] text-white text-[11px] font-semibold inline-flex items-center gap-1"
                       >
                         <Plus className="w-3 h-3" />
-                        <span>Agregar fecha</span>
+                        <span>Agregar</span>
                       </button>
                     </div>
                   </div>
 
                   {paymentSchedule.length > 0 && (
-                    <div className="flex flex-col gap-2">
+                    <div className="flex flex-col gap-1.5">
                       {paymentSchedule.map((row, idx) => (
                         <div
                           key={row.id}
-                          className="grid grid-cols-1 sm:grid-cols-[145px_120px_1fr_auto_28px] gap-2 items-center bg-white border border-[#E6DFD5] rounded-xl p-2"
+                          className="grid grid-cols-2 sm:grid-cols-[135px_105px_1fr_auto_24px] gap-1.5 items-center bg-white border border-[#E6DFD5] rounded-lg p-1.5"
                         >
                           <input
                             type="date"
@@ -1649,7 +1664,7 @@ export default function PurchasesView({
                                 )
                               )
                             }
-                            className="min-h-[34px] px-2 rounded-lg border border-[#E6DFD5] text-xs font-mono"
+                            className="min-h-[30px] px-2 rounded-md border border-[#E6DFD5] text-xs font-mono"
                           />
                           <input
                             type="number"
@@ -1666,7 +1681,7 @@ export default function PurchasesView({
                                 )
                               )
                             }
-                            className="min-h-[34px] px-2 rounded-lg border border-[#E6DFD5] text-right text-xs font-mono font-semibold"
+                            className="min-h-[30px] px-2 rounded-md border border-[#E6DFD5] text-right text-xs font-mono font-semibold"
                           />
                           <input
                             type="text"
@@ -1679,9 +1694,9 @@ export default function PurchasesView({
                                 )
                               )
                             }
-                            className="min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] text-xs"
+                            className="col-span-2 sm:col-span-1 min-h-[30px] px-2 rounded-md border border-[#E6DFD5] text-xs"
                           />
-                          <label className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2 cursor-pointer">
+                          <label className="inline-flex items-center gap-1.5 text-[11px] font-medium px-1 cursor-pointer">
                             <input
                               type="checkbox"
                               checked={row.paid}
@@ -1704,7 +1719,7 @@ export default function PurchasesView({
                               )
                             }
                             aria-label="Quitar fecha de pago"
-                            className="h-7 w-7 rounded-lg text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center"
+                            className="h-6 w-6 rounded-md text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center justify-self-end"
                           >
                             <X className="w-3.5 h-3.5" />
                           </button>
@@ -1713,12 +1728,14 @@ export default function PurchasesView({
                     </div>
                   )}
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#E6DFD5]/70">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#E6DFD5]/70">
                     <span className="text-[11px] text-[#6E655F]">
-                      Si entregaste una seña o pago parcial inicial en esta boleta:
+                      Seña o pago parcial inicial
                     </span>
-                    <label className="inline-flex items-center gap-2 text-xs">
-                      <span className="text-[#6E655F]">Anticipo abonado ($):</span>
+                    <label className="inline-flex items-center gap-1.5 text-xs">
+                      <span className="text-[11px] font-medium text-[#6E655F]">
+                        Anticipo abonado ($):
+                      </span>
                       <input
                         type="number"
                         min={0}
@@ -1726,7 +1743,7 @@ export default function PurchasesView({
                         value={advancePaidStr}
                         onChange={(e) => setAdvancePaidStr(e.target.value)}
                         placeholder="0"
-                        className="w-32 min-h-[34px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white font-mono text-right text-xs font-semibold"
+                        className="w-28 min-h-[30px] px-2 rounded-lg border border-[#E6DFD5] bg-white font-mono text-right text-xs font-semibold"
                       />
                     </label>
                   </div>
@@ -1734,72 +1751,70 @@ export default function PurchasesView({
               )}
             </div>
 
-            {/* Products & Quantities (Unit / Box + Net / Tax-Included Price) */}
-            <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-semibold text-[#171412]">
-                    2. Productos, cantidades (unidad o caja) y precios
-                  </h2>
-                  <p className="text-xs text-[#6E655F]">
-                    Buscá o escaneá artículos del inventario. Elegí por línea si cargás por unidad o por caja, y si el precio ya incluye impuestos o es neto.
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowCameraScanner(true)}
-                    className="min-h-[36px] px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5"
-                  >
-                    <ScanBarcode className="w-4 h-4 text-[#7A1C2E]" />
-                    <span>Escanear cámara</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onGoToManualArticle}
-                    className="min-h-[36px] px-3 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-medium text-[#7A1C2E] inline-flex items-center gap-1"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Nuevo artículo</span>
-                  </button>
-                </div>
+            {/* 2. Productos, cantidades y precios */}
+            <div className="bg-white border border-[#E6DFD5] rounded-2xl p-3.5 sm:p-4 flex flex-col gap-2.5">
+              <div className="flex flex-wrap items-baseline justify-between gap-1.5">
+                <h2 className="text-xs sm:text-sm font-semibold text-[#171412]">
+                  2. Productos, cantidades (unidad o caja) y precios
+                </h2>
+                <span className="text-[11px] text-[#6E655F]">
+                  Cargá por unidad o caja · precio neto o final
+                </span>
               </div>
 
-              {/* Search Bar + Quick Suggestion Strip */}
-              <div className="relative">
-                <Search className="w-4 h-4 text-[#6E655F] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  ref={productSearchRef}
-                  type="text"
-                  value={productSearch}
-                  onChange={(e) => setProductSearch(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && productSearch.trim()) {
-                      e.preventDefault();
-                      const match = findWineByBarcode(wines, productSearch.trim());
-                      if (match) {
-                        handleBarcodeMatch(productSearch.trim());
-                      } else if (wineResults.length === 1) {
-                        addWineToLines(wineResults[0], "box");
-                        setProductSearch("");
-                      } else if (
-                        /^[A-Za-z0-9_-]{4,}$/.test(
-                          normalizeBarcode(productSearch.trim())
-                        )
-                      ) {
-                        handleBarcodeMatch(productSearch.trim());
+              {/* Search Bar + Camera & New Article inline */}
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 sm:gap-2">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="w-3.5 h-3.5 text-[#6E655F] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    ref={productSearchRef}
+                    type="text"
+                    value={productSearch}
+                    onChange={(e) => setProductSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && productSearch.trim()) {
+                        e.preventDefault();
+                        const match = findWineByBarcode(wines, productSearch.trim());
+                        if (match) {
+                          handleBarcodeMatch(productSearch.trim());
+                        } else if (wineResults.length === 1) {
+                          addWineToLines(wineResults[0], "box");
+                          setProductSearch("");
+                        } else if (
+                          /^[A-Za-z0-9_-]{4,}$/.test(
+                            normalizeBarcode(productSearch.trim())
+                          )
+                        ) {
+                          handleBarcodeMatch(productSearch.trim());
+                        }
                       }
-                    }
-                  }}
-                  placeholder="Escaneá código de unidad o caja, o escribí nombre / bodega..."
-                  className="w-full min-h-[42px] pl-10 pr-4 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
-                />
+                    }}
+                    placeholder="Escaneá código de unidad o caja, o escribí nombre / bodega..."
+                    className="w-full min-h-[38px] pl-9 pr-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs sm:text-sm text-[#171412] focus:outline-none focus:border-[#7A1C2E] focus:bg-white"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCameraScanner(true)}
+                  className="min-h-[38px] px-2.5 sm:px-3 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-xs font-semibold text-[#171412] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <ScanBarcode className="w-4 h-4 text-[#7A1C2E]" />
+                  <span>Escanear cámara</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onGoToManualArticle}
+                  className="min-h-[38px] px-2.5 sm:px-3 rounded-xl border border-[#E6DFD5] bg-white hover:bg-[#FAF8F5] text-xs font-medium text-[#7A1C2E] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Nuevo artículo</span>
+                </button>
               </div>
 
               {globalBarcodeCandidate && (
-                <div className="rounded-xl border border-[#7A1C2E]/35 bg-[#7A1C2E]/[0.05] p-3.5 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <div className="w-11 h-12 rounded-lg border border-[#E6DFD5] bg-white overflow-hidden flex items-center justify-center shrink-0">
+                <div className="rounded-xl border border-[#7A1C2E]/35 bg-[#7A1C2E]/[0.05] p-3 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <div className="w-10 h-11 rounded-lg border border-[#E6DFD5] bg-white overflow-hidden flex items-center justify-center shrink-0">
                       {globalBarcodeCandidate.product.imageDataUrl ||
                       globalBarcodeCandidate.product.imageUrl ? (
                         <img
@@ -1812,15 +1827,15 @@ export default function PurchasesView({
                           className="w-full h-full object-contain"
                         />
                       ) : (
-                        <Wine className="w-5 h-5 text-[#7A1C2E]" />
+                        <Wine className="w-4 h-4 text-[#7A1C2E]" />
                       )}
                     </div>
                     <div className="min-w-0">
-                      <p className="text-xs font-bold text-[#7A1C2E] inline-flex items-center gap-1">
-                        <Globe className="w-3.5 h-3.5" />
-                        <span>Coincidencia en Base Global · Cód. {globalBarcodeCandidate.code}</span>
+                      <p className="text-[11px] font-bold text-[#7A1C2E] inline-flex items-center gap-1">
+                        <Globe className="w-3 h-3" />
+                        <span>Base Global · Cód. {globalBarcodeCandidate.code}</span>
                       </p>
-                      <p className="text-sm font-semibold text-[#171412] truncate">
+                      <p className="text-xs sm:text-sm font-semibold text-[#171412] truncate">
                         {globalBarcodeCandidate.product.nombre}
                       </p>
                       <p className="text-[11px] text-[#6E655F] truncate">
@@ -1836,27 +1851,27 @@ export default function PurchasesView({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       disabled={globalBarcodeCandidate.creating}
                       onClick={() => void handleCreateAndAddFromGlobalCandidate()}
-                      className="min-h-[38px] px-3.5 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 shadow-xs whitespace-nowrap"
+                      className="min-h-[34px] px-3 rounded-lg bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
                     >
                       {globalBarcodeCandidate.creating ? (
                         <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                       ) : (
                         <Plus className="w-3.5 h-3.5" />
                       )}
-                      <span>Crear artículo y sumar a la compra</span>
+                      <span>Crear y sumar</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setGlobalBarcodeCandidate(null)}
                       aria-label="Descartar sugerencia de Base Global"
-                      className="min-h-[38px] min-w-[38px] rounded-xl border border-[#E6DFD5] bg-white text-[#6E655F] hover:text-[#171412] flex items-center justify-center"
+                      className="min-h-[34px] min-w-[34px] rounded-lg border border-[#E6DFD5] bg-white text-[#6E655F] hover:text-[#171412] flex items-center justify-center"
                     >
-                      <X className="w-4 h-4" />
+                      <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>
@@ -1864,14 +1879,14 @@ export default function PurchasesView({
 
               {selectedSupplierObj && supplierMatchedWineIds.size > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="text-[#6E655F]">
+                  <span className="text-[11px] text-[#6E655F]">
                     {supplierMatchedWineIds.size} artículo(s) vinculado(s) a{" "}
                     <strong className="text-[#171412]">{selectedSupplierObj.name}</strong>
                   </span>
                   <button
                     type="button"
                     onClick={() => setOnlySupplierCatalog((v) => !v)}
-                    className={`min-h-[30px] px-2.5 rounded-lg border text-[11px] font-semibold transition-colors ${
+                    className={`min-h-[28px] px-2.5 rounded-lg border text-[11px] font-semibold transition-colors ${
                       onlySupplierCatalog
                         ? "border-[#7A1C2E] bg-[#7A1C2E] text-white"
                         : "border-[#E6DFD5] bg-[#FAF8F5] text-[#171412] hover:bg-[#F2EEE8]"
@@ -1891,23 +1906,23 @@ export default function PurchasesView({
                         key={w.id}
                         type="button"
                         onClick={() => addWineToLines(w)}
-                        className={`px-2.5 py-1.5 rounded-xl border text-left text-xs transition-colors inline-flex items-center gap-2 ${
+                        className={`px-2.5 py-1 rounded-lg border text-left text-xs transition-colors inline-flex items-center gap-1.5 ${
                           fromSupplier
                             ? "border-[#7A1C2E]/40 bg-[#7A1C2E]/5 hover:border-[#7A1C2E] hover:bg-white"
                             : "border-[#E6DFD5] bg-[#FAF8F5] hover:border-[#7A1C2E] hover:bg-white"
                         }`}
                       >
-                        <Plus className="w-3.5 h-3.5 text-[#7A1C2E] shrink-0" />
-                        <span className="font-medium text-[#171412] truncate max-w-[200px]">
+                        <Plus className="w-3 h-3 text-[#7A1C2E] shrink-0" />
+                        <span className="font-medium text-[#171412] truncate max-w-[190px]">
                           {w.nombre}
                         </span>
                         {fromSupplier && (
                           <span className="text-[10px] font-semibold text-[#7A1C2E]">
-                            · Del proveedor
+                            · Prov.
                           </span>
                         )}
                         <span className="font-mono text-[10px] text-[#6E655F]">
-                          (Stock: {w.cantidad})
+                          ({w.cantidad})
                         </span>
                       </button>
                     );
@@ -1917,52 +1932,63 @@ export default function PurchasesView({
 
               {/* Purchase Lines */}
               {lines.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-[#E6DFD5] bg-[#FAF8F5] p-6 text-center text-xs text-[#6E655F]">
-                  Todavía no agregaste productos a esta compra. Seleccioná arriba o escaneá un código de barras.
+                <div className="rounded-xl border border-dashed border-[#E6DFD5] bg-[#FAF8F5] py-2.5 px-3 text-center text-xs text-[#6E655F]">
+                  Sin productos cargados aún — buscá arriba o escaneá un código de barras.
                 </div>
               ) : (
-                <div className="flex flex-col gap-3">
+                <div className="flex flex-col gap-2">
                   {lines.map((line, idx) => {
                     const computed = totals.items[idx];
                     return (
                       <div
                         key={line.lineId}
-                        className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3.5 flex flex-col gap-3"
+                        className="rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-2.5 flex flex-col gap-2"
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <p className="text-sm font-semibold text-[#171412] truncate">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs sm:text-sm font-semibold text-[#171412] truncate">
                               {line.nombre}
                             </p>
-                            <p className="text-[11px] font-mono text-[#6E655F]">
-                              {line.codigoBarra ? `Cód: ${line.codigoBarra} · ` : ""}
-                              Total ingreso:{" "}
+                            <p className="text-[11px] font-mono text-[#6E655F] truncate">
+                              {line.codigoBarra ? `${line.codigoBarra} · ` : ""}
+                              Ingreso:{" "}
                               <strong className="text-[#171412]">
-                                {computed?.totalUnits ?? 0} unid.
+                                {computed?.totalUnits ?? 0} u.
                               </strong>{" "}
-                              · Costo neto unitario:{" "}
+                              · Costo u.:{" "}
                               <strong className="text-[#7A1C2E]">
                                 {formatARS(computed?.netUnitCost ?? 0)}
                               </strong>
                             </p>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setLines((prev) =>
-                                prev.filter((l) => l.lineId !== line.lineId)
-                              )
-                            }
-                            aria-label="Quitar línea"
-                            className="h-8 w-8 rounded-lg border border-[#FECACA] bg-white text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center shrink-0"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <div className="text-right leading-tight font-mono">
+                              <p className="text-[10px] text-[#6E655F] tabular-nums">
+                                Neto {formatARS(computed?.netLineTotal ?? 0)}
+                              </p>
+                              <p className="text-xs font-bold text-[#7A1C2E] tabular-nums">
+                                {formatARS(computed?.lineTotal ?? 0)}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLines((prev) =>
+                                  prev.filter((l) => l.lineId !== line.lineId)
+                                )
+                              }
+                              aria-label="Quitar línea"
+                              className="h-7 w-7 rounded-lg border border-[#FECACA] bg-white text-[#B91C1C] hover:bg-[#FEF2F2] flex items-center justify-center shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
 
-                        <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 items-end">
+                        <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 items-end">
                           {/* Entry Mode */}
-                          <div className="flex flex-col gap-1">
+                          <div className="flex flex-col gap-0.5">
                             <span className="text-[10px] font-medium text-[#6E655F]">
                               Carga por
                             </span>
@@ -2013,7 +2039,7 @@ export default function PurchasesView({
                           </div>
 
                           {/* Quantity */}
-                          <label className="flex flex-col gap-1">
+                          <label className="flex flex-col gap-0.5">
                             <span className="text-[10px] font-medium text-[#6E655F]">
                               {line.entryMode === "box" ? "Cant. Cajas" : "Cant. Unid."}
                             </span>
@@ -2036,13 +2062,13 @@ export default function PurchasesView({
                                   )
                                 )
                               }
-                              className="min-h-[34px] px-2 rounded-lg border border-[#E6DFD5] bg-white font-mono text-right text-xs font-semibold"
+                              className="min-h-[30px] px-2 rounded-lg border border-[#E6DFD5] bg-white font-mono text-right text-xs font-semibold"
                             />
                           </label>
 
                           {/* Units per box */}
                           {line.entryMode === "box" ? (
-                            <label className="flex flex-col gap-1">
+                            <label className="flex flex-col gap-0.5">
                               <span className="text-[10px] font-medium text-[#6E655F]">
                                 Unid. / Caja
                               </span>
@@ -2065,22 +2091,22 @@ export default function PurchasesView({
                                     )
                                   )
                                 }
-                                className="min-h-[34px] px-2 rounded-lg border border-[#E6DFD5] bg-white font-mono text-right text-xs font-semibold"
+                                className="min-h-[30px] px-2 rounded-lg border border-[#E6DFD5] bg-white font-mono text-right text-xs font-semibold"
                               />
                             </label>
                           ) : (
-                            <div className="flex flex-col gap-1">
+                            <div className="flex flex-col gap-0.5">
                               <span className="text-[10px] font-medium text-[#6E655F]">
-                                Equivalencia
+                                Total unid.
                               </span>
-                              <div className="min-h-[34px] px-2 rounded-lg bg-white/70 border border-[#E6DFD5]/60 flex items-center text-[11px] font-mono text-[#6E655F]">
-                                {line.boxCount} unid.
+                              <div className="min-h-[30px] px-2 rounded-lg bg-white/70 border border-[#E6DFD5]/60 flex items-center justify-end text-[11px] font-mono text-[#6E655F]">
+                                {line.boxCount} u.
                               </div>
                             </div>
                           )}
 
                           {/* Price Input Mode */}
-                          <div className="flex flex-col gap-1">
+                          <div className="flex flex-col gap-0.5">
                             <span className="text-[10px] font-medium text-[#6E655F]">
                               Precio por
                             </span>
@@ -2128,9 +2154,9 @@ export default function PurchasesView({
                           </div>
 
                           {/* Tax Mode */}
-                          <div className="flex flex-col gap-1">
+                          <div className="flex flex-col gap-0.5">
                             <span className="text-[10px] font-medium text-[#6E655F]">
-                              Impuestos en precio
+                              Impuestos
                             </span>
                             <div className="grid grid-cols-2 p-0.5 rounded-lg bg-[#E6DFD5]/60">
                               <button
@@ -2175,7 +2201,7 @@ export default function PurchasesView({
                           </div>
 
                           {/* Entered Price */}
-                          <label className="flex flex-col gap-1">
+                          <label className="flex flex-col gap-0.5">
                             <span className="text-[10px] font-medium text-[#6E655F]">
                               Precio $ ({line.priceIncludesTax ? "Final" : "Neto"})
                             </span>
@@ -2200,22 +2226,9 @@ export default function PurchasesView({
                                   )
                                 )
                               }
-                              className="min-h-[34px] px-2 rounded-lg border border-[#E6DFD5] bg-white font-mono text-right text-xs font-bold text-[#171412]"
+                              className="min-h-[30px] px-2 rounded-lg border border-[#E6DFD5] bg-white font-mono text-right text-xs font-bold text-[#171412]"
                             />
                           </label>
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono pt-1 border-t border-[#E6DFD5]/60">
-                          <span className="text-[#6E655F]">
-                            Neto línea:{" "}
-                            <strong className="text-[#171412]">
-                              {formatARS(computed?.netLineTotal ?? 0)}
-                            </strong>
-                          </span>
-                          <span className="text-[#7A1C2E]">
-                            Total línea c/ % imp.:{" "}
-                            <strong>{formatARS(computed?.lineTotal ?? 0)}</strong>
-                          </span>
                         </div>
                       </div>
                     );
@@ -2224,24 +2237,45 @@ export default function PurchasesView({
               )}
             </div>
 
-            {/* Multi-Tax Panel */}
-            <div className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4">
-              <div>
-                <h2 className="text-sm font-semibold text-[#171412]">
-                  3. Panel de impuestos, percepciones y tasas
-                </h2>
-                <p className="text-xs text-[#6E655F]">
-                  Activá todos los impuestos que figuren en la boleta (IVA 21%, 10,5%, Percepción IVA, IIBB, Impuestos Internos, etc.). El sistema calcula automáticamente el total final.
-                </p>
+            {/* 3. Multi-Tax Panel */}
+            <div className="bg-white border border-[#E6DFD5] rounded-2xl p-3.5 sm:p-4 flex flex-col gap-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-xs sm:text-sm font-semibold text-[#171412]">
+                    3. Panel de impuestos, percepciones y tasas
+                  </h2>
+                  <p className="text-[11px] text-[#6E655F]">
+                    Activá IVA, percepciones o tasas de la boleta para el cálculo automático.
+                  </p>
+                </div>
+                {hiddenInactiveTaxesCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllTaxes((v) => !v)}
+                    className="min-h-[30px] px-2.5 rounded-lg border border-[#E6DFD5] bg-[#FAF8F5] hover:bg-[#F2EEE8] text-[11px] font-semibold text-[#7A1C2E] inline-flex items-center gap-1 shrink-0 transition-colors"
+                  >
+                    {showAllTaxes ? (
+                      <>
+                        <ChevronUp className="w-3.5 h-3.5" />
+                        <span>Ocultar otros impuestos</span>
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Más impuestos y percepciones ({hiddenInactiveTaxesCount})</span>
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {taxes.map((tax) => {
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {visibleTaxes.map((tax) => {
                   const computedTax = totals.taxes.find((t) => t.id === tax.id);
                   return (
                     <div
                       key={tax.id}
-                      className={`rounded-xl border p-3 flex flex-col gap-2 transition-colors ${
+                      className={`rounded-xl border px-2.5 py-2 flex flex-col gap-1.5 transition-colors ${
                         tax.enabled
                           ? "border-[#7A1C2E] bg-[#7A1C2E]/5"
                           : "border-[#E6DFD5] bg-[#FAF8F5]"
@@ -2261,7 +2295,7 @@ export default function PurchasesView({
                                 )
                               )
                             }
-                            className="h-4 w-4 accent-[#7A1C2E] shrink-0"
+                            className="h-3.5 w-3.5 accent-[#7A1C2E] shrink-0"
                           />
                           <span className="truncate">{tax.label}</span>
                         </label>
@@ -2272,7 +2306,7 @@ export default function PurchasesView({
                               setTaxes((prev) => prev.filter((t) => t.id !== tax.id))
                             }
                             aria-label="Quitar impuesto personalizado"
-                            className="text-[#B91C1C] hover:opacity-75"
+                            className="text-[#B91C1C] hover:opacity-75 shrink-0"
                           >
                             <X className="w-3.5 h-3.5" />
                           </button>
@@ -2302,9 +2336,9 @@ export default function PurchasesView({
                                   )
                                 )
                               }
-                              className="w-20 min-h-[30px] px-2 rounded-lg border border-[#E6DFD5] bg-white text-right font-mono text-xs font-semibold"
+                              className="w-16 min-h-[28px] px-2 rounded-lg border border-[#E6DFD5] bg-white text-right font-mono text-xs font-semibold"
                             />
-                            <span className="text-xs font-mono text-[#6E655F]">
+                            <span className="text-[11px] font-mono text-[#6E655F]">
                               {tax.kind === "percent" ? "%" : "$"}
                             </span>
                           </div>
@@ -2319,20 +2353,20 @@ export default function PurchasesView({
               </div>
 
               {/* Custom Tax Adder */}
-              <div className="rounded-xl border border-dashed border-[#E6DFD5] bg-[#FAF8F5] p-3 flex flex-wrap items-center gap-2">
+              <div className="rounded-xl border border-dashed border-[#E6DFD5] bg-[#FAF8F5] p-2 flex flex-wrap sm:flex-nowrap items-center gap-1.5">
                 <input
                   type="text"
                   value={customTaxLabel}
                   onChange={(e) => setCustomTaxLabel(e.target.value)}
                   placeholder="Agregar otro impuesto / percepción (ej. Perc. SIRCREB)..."
-                  className="flex-1 min-w-[200px] min-h-[36px] px-3 rounded-lg border border-[#E6DFD5] bg-white text-xs"
+                  className="flex-1 min-w-[180px] min-h-[32px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs"
                 />
                 <select
                   value={customTaxKind}
                   onChange={(e) =>
                     setCustomTaxKind(e.target.value as "percent" | "fixed")
                   }
-                  className="min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-xs"
+                  className="min-h-[32px] px-2 rounded-lg border border-[#E6DFD5] bg-white text-xs"
                 >
                   <option value="percent">% Porcentaje</option>
                   <option value="fixed">$ Monto fijo</option>
@@ -2344,13 +2378,13 @@ export default function PurchasesView({
                   value={customTaxValStr}
                   onChange={(e) => setCustomTaxValStr(e.target.value)}
                   placeholder={customTaxKind === "percent" ? "Alícuota %" : "Importe $"}
-                  className="w-28 min-h-[36px] px-2.5 rounded-lg border border-[#E6DFD5] bg-white text-right font-mono text-xs"
+                  className="w-24 min-h-[32px] px-2 rounded-lg border border-[#E6DFD5] bg-white text-right font-mono text-xs"
                 />
                 <button
                   type="button"
                   onClick={handleAddCustomTax}
                   disabled={!customTaxLabel.trim()}
-                  className="min-h-[36px] px-3 rounded-lg bg-[#171412] text-white text-xs font-semibold disabled:opacity-40"
+                  className="min-h-[32px] px-3 rounded-lg bg-[#171412] text-white text-xs font-semibold disabled:opacity-40 whitespace-nowrap"
                 >
                   + Agregar
                 </button>
@@ -2359,12 +2393,12 @@ export default function PurchasesView({
           </div>
 
           {/* Right Summary & Confirm Card */}
-          <aside className="bg-white border border-[#E6DFD5] rounded-2xl p-5 flex flex-col gap-4 xl:sticky xl:top-20">
-            <h2 className="text-sm font-semibold text-[#171412] border-b border-[#F2EEE8] pb-2.5">
+          <aside className="bg-white border border-[#E6DFD5] rounded-2xl p-3.5 sm:p-4 flex flex-col gap-3 xl:sticky xl:top-16">
+            <h2 className="text-xs sm:text-sm font-semibold text-[#171412] border-b border-[#F2EEE8] pb-2">
               Resumen de la boleta
             </h2>
 
-            <div className="flex flex-col gap-2 text-xs">
+            <div className="flex flex-col gap-1.5 text-xs">
               <div className="flex items-center justify-between text-[#6E655F]">
                 <span>Artículos ({lines.length} líneas)</span>
                 <span className="font-mono tabular-nums font-semibold text-[#171412]">
@@ -2392,24 +2426,24 @@ export default function PurchasesView({
                 </div>
               ))}
 
-              <div className="flex items-center justify-between pt-2 border-t border-[#F2EEE8] text-[#6E655F]">
+              <div className="flex items-center justify-between pt-1.5 border-t border-[#F2EEE8] text-[#6E655F]">
                 <span>Total impuestos</span>
                 <span className="font-mono tabular-nums font-semibold text-[#171412]">
                   {formatARS(totals.taxTotal)}
                 </span>
               </div>
 
-              <div className="flex items-baseline justify-between pt-2 border-t border-[#E6DFD5]">
-                <span className="text-sm font-bold text-[#171412]">
+              <div className="flex items-baseline justify-between pt-1.5 border-t border-[#E6DFD5]">
+                <span className="text-xs sm:text-sm font-bold text-[#171412]">
                   TOTAL BOLETA
                 </span>
-                <span className="text-2xl font-mono font-bold tabular-nums text-[#7A1C2E]">
+                <span className="text-xl sm:text-2xl font-mono font-bold tabular-nums text-[#7A1C2E]">
                   {formatARS(totals.total)}
                 </span>
               </div>
             </div>
 
-            <label className="flex items-start gap-2.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-3 cursor-pointer">
+            <label className="flex items-start gap-2 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] p-2.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={stockApplied}
@@ -2422,7 +2456,7 @@ export default function PurchasesView({
             </label>
 
             <label className="flex flex-col gap-1">
-              <span className="text-xs font-medium text-[#6E655F]">
+              <span className="text-[11px] font-medium text-[#6E655F]">
                 Observaciones de compra
               </span>
               <textarea
@@ -2430,14 +2464,14 @@ export default function PurchasesView({
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 placeholder="Ej. Remito adjunto, bonificación por volumen..."
-                className="p-2.5 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412] resize-y"
+                className="p-2 rounded-xl border border-[#E6DFD5] bg-[#FAF8F5] text-xs text-[#171412] resize-y"
               />
             </label>
 
             <button
               type="submit"
               disabled={saving || lines.length === 0 || !supplierId}
-              className="min-h-[46px] px-5 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-45 transition-colors"
+              className="min-h-[42px] px-4 rounded-xl bg-[#7A1C2E] hover:bg-[#9E2A3F] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-45 transition-colors"
             >
               {saving ? (
                 <RefreshCw className="w-4 h-4 animate-spin" />

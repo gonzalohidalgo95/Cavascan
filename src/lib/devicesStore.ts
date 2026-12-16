@@ -2,6 +2,8 @@ import {
   collection,
   deleteDoc,
   doc,
+  limit,
+  orderBy,
   query,
   serverTimestamp,
   Timestamp,
@@ -14,7 +16,7 @@ import {
   isFirestoreOfflineError,
   isFirestoreQuotaError,
   OperationType,
-  subscribeResilientQuery,
+  subscribeIndexedQueryWithFallback,
 } from "./firebase";
 import { authFetch } from "./authFetch";
 import { getActiveDeviceContext, setActiveDeviceContext } from "./deviceIdentity";
@@ -80,16 +82,25 @@ function docToTenantDevice(id: string, data: Record<string, unknown>): TenantDev
 export function subscribeTenantDevices(
   ownerUid: string,
   onData: (devices: TenantDeviceRecord[]) => void,
-  onError?: (err: unknown) => void
+  onError?: (err: unknown) => void,
+  maxItems = 50
 ): () => void {
   const safeOwner = sanitizeFirestoreId(ownerUid, "owner");
-  const q = query(
+  const safeLimit = Math.max(10, Math.min(200, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, "tenantDevices"),
+    where("ownerId", "==", safeOwner),
+    orderBy("lastSeenAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(
     collection(db, "tenantDevices"),
     where("ownerId", "==", safeOwner)
   );
 
-  return subscribeResilientQuery(
-    q,
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const items = snapshot.docs
         .map((d) => docToTenantDevice(d.id, d.data() as Record<string, unknown>))

@@ -35,6 +35,11 @@ interface SyncStatusIndicatorProps {
   uid: string | null;
   getLatestWines?: () => WineItem[];
   onSyncComplete?: () => void;
+  syncStatus?: "idle" | "saving" | "saved" | "error";
+  syncMessage?: string | null;
+  isSuperAdmin?: boolean;
+  syncQuotaExceeded?: boolean;
+  upgradeUrl?: string;
 }
 
 function getErrorBadgeMeta(kind?: SyncErrorKind): {
@@ -74,6 +79,11 @@ export const SyncStatusIndicator: React.FC<SyncStatusIndicatorProps> = ({
   uid,
   getLatestWines,
   onSyncComplete,
+  syncStatus = "idle",
+  syncMessage = null,
+  isSuperAdmin = false,
+  syncQuotaExceeded = false,
+  upgradeUrl,
 }) => {
   const [isOnline, setIsOnline] = useState(
     typeof navigator !== "undefined" ? navigator.onLine : true
@@ -202,21 +212,23 @@ export const SyncStatusIndicator: React.FC<SyncStatusIndicatorProps> = ({
     (o) => o.errorKind === "permission" && o.retryCount >= 3
   ).length;
   const permissionOpsCount = queueState.ops.filter((o) => o.errorKind === "permission").length;
-  const isQuotaError = queueState.lastErrorKind === "quota";
+  const isQuotaError = queueState.lastErrorKind === "quota" || syncQuotaExceeded;
+  const hasLiveError = syncStatus === "error" && isSuperAdmin;
+  const isSavingLive = queueState.flushing || syncStatus === "saving";
 
   return (
     <>
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-1.5">
         {!isOnline ? (
           <button
             type="button"
             onClick={() => setIsModalOpen(true)}
-            className="min-h-[36px] flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#171412] hover:bg-[#2B2521] text-white text-xs font-medium shrink-0 transition-colors"
+            className="h-8 flex items-center gap-1.5 px-2.5 rounded-full bg-[#171412] hover:bg-[#2B2521] text-white text-[11px] font-medium shrink-0 transition-colors whitespace-nowrap"
             title="Sin conexión a internet. Todos tus registros se guardan primero en esta PC. Tocá para ver la cola."
           >
             <WifiOff className="w-3.5 h-3.5 text-[#D49B54] shrink-0" />
             <span>
-              Sin internet{pendingCount > 0 ? ` · ${pendingCount} en PC` : " · Guardado en PC"}
+              Sin red{pendingCount > 0 ? ` · ${pendingCount}` : ""}
             </span>
           </button>
         ) : (
@@ -228,23 +240,31 @@ export const SyncStatusIndicator: React.FC<SyncStatusIndicatorProps> = ({
               setConfirmBulkAction(null);
               setIsModalOpen(true);
             }}
-            className={`min-h-[36px] px-3 rounded-lg border text-xs font-medium transition-colors inline-flex items-center gap-1.5 shrink-0 ${
+            className={`h-8 px-2.5 rounded-full border text-[11px] font-medium transition-colors inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap ${
               pendingCount > 0
                 ? isQuotaError || blockedCount > 0
                   ? "border-[#FECACA] bg-[#FEF2F2] text-[#991B1B] hover:bg-[#FEE2E2]"
                   : "border-[#FCD34D] bg-[#FFFBEB] text-[#92400E] hover:bg-[#FEF3C7]"
-                : "border-[#E6DFD5] bg-white text-[#171412] hover:bg-[#F2EEE8]"
+                : hasLiveError
+                  ? "border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C] hover:bg-[#FEE2E2]"
+                  : isSavingLive
+                    ? "border-[#7A1C2E]/25 bg-[#7A1C2E]/5 text-[#7A1C2E] hover:bg-[#7A1C2E]/10"
+                    : "border-[#E6DFD5] bg-white text-[#171412] hover:bg-[#F2EEE8]"
             }`}
             title={
               pendingCount > 0
                 ? queueState.lastErrorMessage ||
                   `${pendingCount} cambio(s) guardados en esta PC pendientes de subir a Firebase. Tocá para revisar y reintentar.`
-                : "Sincronización al día con Firebase. Tocá para ver detalles."
+                : hasLiveError
+                  ? syncMessage || "Error de guardado en Firebase"
+                  : syncStatus === "saved" && syncMessage
+                    ? syncMessage
+                    : "Nube sincronizada con Firebase. Tocá para ver detalles."
             }
           >
-            {queueState.flushing ? (
+            {isSavingLive ? (
               <RefreshCw className="w-3.5 h-3.5 text-[#7A1C2E] animate-spin shrink-0" />
-            ) : pendingCount > 0 && (isQuotaError || blockedCount > 0) ? (
+            ) : (pendingCount > 0 && (isQuotaError || blockedCount > 0)) || hasLiveError ? (
               <AlertCircle className="w-3.5 h-3.5 text-[#DC2626] shrink-0" />
             ) : pendingCount > 0 ? (
               <Cloud className="w-3.5 h-3.5 text-[#D49B54] shrink-0" />
@@ -254,18 +274,26 @@ export const SyncStatusIndicator: React.FC<SyncStatusIndicatorProps> = ({
             <span className="hidden sm:inline">
               {queueState.flushing
                 ? "Sincronizando..."
-                : pendingCount > 0
-                  ? isQuotaError
-                    ? `Límite Firebase · ${pendingCount} en PC`
-                    : `En PC (${pendingCount} pend.) · Revisar`
-                  : "Sincronizado"}
+                : syncStatus === "saving"
+                  ? "Guardando..."
+                  : pendingCount > 0
+                    ? isQuotaError
+                      ? `Límite · ${pendingCount} en PC`
+                      : `En PC (${pendingCount})`
+                    : hasLiveError
+                      ? "Error nube"
+                      : syncStatus === "saved"
+                        ? "Guardado"
+                        : "Sincronizado"}
             </span>
             <span className="sm:hidden">
-              {queueState.flushing
-                ? "Sync..."
+              {isSavingLive
+                ? "Guardando"
                 : pendingCount > 0
                   ? `${pendingCount} pend.`
-                  : "Sync OK"}
+                  : hasLiveError
+                    ? "Error"
+                    : "Nube OK"}
             </span>
           </button>
         )}
@@ -369,6 +397,22 @@ export const SyncStatusIndicator: React.FC<SyncStatusIndicatorProps> = ({
 
             {/* Body */}
             <div className="flex-1 overflow-y-auto p-5 space-y-3 bg-[#FAF8F5]/40">
+              {hasLiveError && syncMessage && (
+                <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-xs font-medium text-rose-900 flex flex-wrap items-center justify-between gap-2">
+                  <span>{syncMessage}</span>
+                  {syncQuotaExceeded && upgradeUrl && (
+                    <a
+                      href={upgradeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline font-semibold text-[#7A1C2E]"
+                    >
+                      Ampliar plan en Firebase
+                    </a>
+                  )}
+                </div>
+              )}
+
               {feedbackMsg && (
                 <div
                   className={`p-3 rounded-xl border text-xs font-medium flex items-center justify-between gap-2 ${

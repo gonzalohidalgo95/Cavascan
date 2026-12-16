@@ -2619,7 +2619,7 @@ export function useListImport({
         if (doPriceEnrich && finalPrice === null && supportsStoreEnrich && !enrichQuotaExhausted) {
           updateItem(entry.id, {
             status: "importing",
-            statusDetail: "Buscando precio en vinotecas...",
+            statusDetail: "Buscando precio de referencia...",
             foundImageDataUrl: storeImageDataUrl,
             foundImageUrl: storeImageUrl || undefined,
           });

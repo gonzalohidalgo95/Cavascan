@@ -190,7 +190,11 @@ function hasWineChanged(existing: WineItem, incoming: WineItem): boolean {
     JSON.stringify(existing.variants ?? []) !== JSON.stringify(incoming.variants ?? []) ||
     JSON.stringify(existing.supplierIds ?? []) !== JSON.stringify(incoming.supplierIds ?? []) ||
     JSON.stringify(existing.supplierNames ?? []) !== JSON.stringify(incoming.supplierNames ?? []) ||
-    JSON.stringify(existing.priceHistory ?? []) !== JSON.stringify(incoming.priceHistory ?? [])
+    JSON.stringify(existing.priceHistory ?? []) !== JSON.stringify(incoming.priceHistory ?? []) ||
+    (existing.estado ?? "activo") !== (incoming.estado ?? "activo") ||
+    Boolean(existing.discontinuado) !== Boolean(incoming.discontinuado) ||
+    (existing.fechaEliminacion ?? null) !== (incoming.fechaEliminacion ?? null) ||
+    JSON.stringify(existing.historialCambios ?? []) !== JSON.stringify(incoming.historialCambios ?? [])
   );
 }
 

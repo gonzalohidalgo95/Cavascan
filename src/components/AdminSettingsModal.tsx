@@ -30,6 +30,7 @@ import {
   DEFAULT_WHATSAPP_NUMBER,
   PUBLIC_STORE_NAME,
   compressDataUrlForFirestore,
+  getCatalogDisplaySlugSource,
   getCatalogPublicPath,
   getShareableAppOrigin,
   normalizeInstagramUrlInput,
@@ -48,11 +49,13 @@ import StoragePersistencePanel from "./StoragePersistencePanel";
 
 interface AdminSettingsModalProps {
   publishedCatalog: PublicCatalogSummary | null;
+  publishedCatalogs?: PublicCatalogSummary[];
   arcaConfig?: ArcaConfig | null;
   globalCatalogEnabled?: boolean;
   globalCatalogLockedBySuperAdmin?: boolean;
   compartirEnGlobal?: boolean;
   onSaveSettings: (input: {
+    catalogId?: string;
     storeName: string;
     ntfyTopic: string;
     whatsappNumber: string;
@@ -72,7 +75,8 @@ interface AdminSettingsModalProps {
   }) => Promise<PublicCatalogSummary>;
   localProductCount?: number;
   pendingSyncCount?: number;
-  onOpenPublishCatalog: () => void;
+  onOpenPublishCatalog: (catalogId?: string) => void;
+  onOpenCatalogDesigner?: () => void;
   onOpenArcaSettings?: () => void;
   onOpenMigrationModal?: () => void;
   onClose: () => void;
@@ -80,6 +84,7 @@ interface AdminSettingsModalProps {
 
 export default function AdminSettingsModal({
   publishedCatalog,
+  publishedCatalogs,
   arcaConfig = null,
   globalCatalogEnabled = true,
   globalCatalogLockedBySuperAdmin = false,
@@ -88,53 +93,66 @@ export default function AdminSettingsModal({
   pendingSyncCount,
   onSaveSettings,
   onOpenPublishCatalog,
+  onOpenCatalogDesigner,
   onOpenArcaSettings,
   onOpenMigrationModal,
   onClose,
 }: AdminSettingsModalProps) {
   const logoFileInputRef = useRef<HTMLInputElement | null>(null);
+  const availableCatalogs =
+    publishedCatalogs && publishedCatalogs.length > 0
+      ? publishedCatalogs
+      : publishedCatalog
+        ? [publishedCatalog]
+        : [];
+  const [selectedCatalogId, setSelectedCatalogId] = useState<string>(
+    availableCatalogs[0]?.catalogId || DEFAULT_PUBLIC_CATALOG_ID
+  );
+  const activeCatalog =
+    availableCatalogs.find((c) => c.catalogId === selectedCatalogId) ??
+    publishedCatalog;
 
   const [storeName, setStoreName] = useState(
-    publishedCatalog?.storeName || PUBLIC_STORE_NAME
+    activeCatalog?.storeName || PUBLIC_STORE_NAME
   );
   const [logoDataUrl, setLogoDataUrl] = useState(
-    publishedCatalog?.logoDataUrl || ""
+    activeCatalog?.logoDataUrl || ""
   );
-  const [logoUrl, setLogoUrl] = useState(publishedCatalog?.logoUrl || "");
+  const [logoUrl, setLogoUrl] = useState(activeCatalog?.logoUrl || "");
   const [logoPreviewError, setLogoPreviewError] = useState(false);
 
   const [whatsappNumber, setWhatsappNumber] = useState(
-    publishedCatalog?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER
+    activeCatalog?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER
   );
   const [storeAddress, setStoreAddress] = useState(
-    publishedCatalog?.storeAddress || ""
+    activeCatalog?.storeAddress || ""
   );
   const [googleMapsUrl, setGoogleMapsUrl] = useState(
-    publishedCatalog?.googleMapsUrl || ""
+    activeCatalog?.googleMapsUrl || ""
   );
   const [instagramUrl, setInstagramUrl] = useState(
-    publishedCatalog?.instagramUrl || ""
+    activeCatalog?.instagramUrl || ""
   );
   const [storeInfoText, setStoreInfoText] = useState(
-    publishedCatalog?.storeInfoText || ""
+    activeCatalog?.storeInfoText || ""
   );
 
   const [defaultShippingCostStr, setDefaultShippingCostStr] = useState(
-    publishedCatalog?.defaultShippingCost !== undefined
-      ? String(publishedCatalog.defaultShippingCost)
+    activeCatalog?.defaultShippingCost !== undefined
+      ? String(activeCatalog.defaultShippingCost)
       : "0"
   );
   const [freeShippingEnabled, setFreeShippingEnabled] = useState(
-    Boolean(publishedCatalog?.freeShippingEnabled)
+    Boolean(activeCatalog?.freeShippingEnabled)
   );
   const [freeShippingThresholdStr, setFreeShippingThresholdStr] = useState(
-    publishedCatalog?.freeShippingThreshold !== undefined
-      ? String(publishedCatalog.freeShippingThreshold)
+    activeCatalog?.freeShippingThreshold !== undefined
+      ? String(activeCatalog.freeShippingThreshold)
       : "0"
   );
 
   const [ntfyTopic, setNtfyTopic] = useState(
-    publishedCatalog?.ntfyTopic || DEFAULT_NTFY_TOPIC
+    activeCatalog?.ntfyTopic || DEFAULT_NTFY_TOPIC
   );
   const [globalCatalogEnabledState, setGlobalCatalogEnabledState] = useState(
     globalCatalogEnabled
@@ -142,6 +160,26 @@ export default function AdminSettingsModal({
   const [compartirEnGlobalState, setCompartirEnGlobalState] = useState(
     compartirEnGlobal
   );
+
+  const syncFieldsFromCatalog = (cat: PublicCatalogSummary | null | undefined) => {
+    setStoreName(cat?.storeName || PUBLIC_STORE_NAME);
+    setLogoDataUrl(cat?.logoDataUrl || "");
+    setLogoUrl(cat?.logoUrl || "");
+    setLogoPreviewError(false);
+    setWhatsappNumber(cat?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER);
+    setStoreAddress(cat?.storeAddress || "");
+    setGoogleMapsUrl(cat?.googleMapsUrl || "");
+    setInstagramUrl(cat?.instagramUrl || "");
+    setStoreInfoText(cat?.storeInfoText || "");
+    setDefaultShippingCostStr(
+      cat?.defaultShippingCost !== undefined ? String(cat.defaultShippingCost) : "0"
+    );
+    setFreeShippingEnabled(Boolean(cat?.freeShippingEnabled));
+    setFreeShippingThresholdStr(
+      cat?.freeShippingThreshold !== undefined ? String(cat.freeShippingThreshold) : "0"
+    );
+    setNtfyTopic(cat?.ntfyTopic || DEFAULT_NTFY_TOPIC);
+  };
 
   useEffect(() => {
     setGlobalCatalogEnabledState(globalCatalogEnabled);
@@ -179,10 +217,13 @@ export default function AdminSettingsModal({
     setUpdateCheckStatus(status);
   };
 
-  const catalogId = publishedCatalog?.catalogId || DEFAULT_PUBLIC_CATALOG_ID;
+  const catalogId = activeCatalog?.catalogId || DEFAULT_PUBLIC_CATALOG_ID;
   const publicPath = getCatalogPublicPath(
     catalogId,
-    storeName.trim() || PUBLIC_STORE_NAME
+    getCatalogDisplaySlugSource({
+      storeName: storeName.trim() || PUBLIC_STORE_NAME,
+      catalogLabel: activeCatalog?.catalogLabel,
+    })
   );
   const shareableOrigin = getShareableAppOrigin();
   const shareableFullUrl = shareableOrigin
@@ -251,27 +292,7 @@ export default function AdminSettingsModal({
   };
 
   const handleResetToSaved = () => {
-    setStoreName(publishedCatalog?.storeName || PUBLIC_STORE_NAME);
-    setLogoDataUrl(publishedCatalog?.logoDataUrl || "");
-    setLogoUrl(publishedCatalog?.logoUrl || "");
-    setLogoPreviewError(false);
-    setWhatsappNumber(publishedCatalog?.whatsappNumber || DEFAULT_WHATSAPP_NUMBER);
-    setStoreAddress(publishedCatalog?.storeAddress || "");
-    setGoogleMapsUrl(publishedCatalog?.googleMapsUrl || "");
-    setInstagramUrl(publishedCatalog?.instagramUrl || "");
-    setStoreInfoText(publishedCatalog?.storeInfoText || "");
-    setDefaultShippingCostStr(
-      publishedCatalog?.defaultShippingCost !== undefined
-        ? String(publishedCatalog.defaultShippingCost)
-        : "0"
-    );
-    setFreeShippingEnabled(Boolean(publishedCatalog?.freeShippingEnabled));
-    setFreeShippingThresholdStr(
-      publishedCatalog?.freeShippingThreshold !== undefined
-        ? String(publishedCatalog.freeShippingThreshold)
-        : "0"
-    );
-    setNtfyTopic(publishedCatalog?.ntfyTopic || DEFAULT_NTFY_TOPIC);
+    syncFieldsFromCatalog(activeCatalog);
     setGlobalCatalogEnabledState(globalCatalogEnabled);
     setCompartirEnGlobalState(compartirEnGlobal);
     setError(null);
@@ -422,6 +443,7 @@ export default function AdminSettingsModal({
     setSaving(true);
     try {
       await onSaveSettings({
+        catalogId: activeCatalog?.catalogId,
         storeName: trimmedName,
         ntfyTopic: cleanTopicPreview,
         whatsappNumber: trimmedWa,
@@ -494,6 +516,51 @@ export default function AdminSettingsModal({
 
         <form onSubmit={handleSubmit} className="flex flex-col flex-1 overflow-y-auto">
           <div className="p-5 flex flex-col gap-5">
+            {availableCatalogs.length > 1 && (
+              <div className="rounded-2xl border border-[#7A1C2E]/25 bg-[#7A1C2E]/[0.04] p-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-col gap-1 min-w-0">
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-[#7A1C2E]">
+                    Catálogo seleccionado
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {availableCatalogs.map((cat, idx) => {
+                      const active = cat.catalogId === catalogId;
+                      return (
+                        <button
+                          key={cat.catalogId}
+                          type="button"
+                          onClick={() => {
+                            setSelectedCatalogId(cat.catalogId);
+                            syncFieldsFromCatalog(cat);
+                            clearFeedback();
+                          }}
+                          className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold border ${
+                            active
+                              ? "bg-[#7A1C2E] border-[#7A1C2E] text-white"
+                              : "bg-white border-[#E6DFD5] text-[#171412]"
+                          }`}
+                        >
+                          {idx + 1}. {cat.catalogLabel?.trim() || (cat.priceTier === "wholesale" ? "Mayorista" : "Minorista")}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                {onOpenCatalogDesigner && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenCatalogDesigner();
+                    }}
+                    className="min-h-[34px] px-3 rounded-lg border border-[#7A1C2E]/40 bg-white text-xs font-semibold text-[#7A1C2E] hover:bg-[#FAF8F5]"
+                  >
+                    Editar diseño y portada →
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Sección 1: Identidad y Logo */}
             <section className="rounded-2xl border border-[#E6DFD5] bg-[#FAF8F5] p-4 flex flex-col gap-3.5">
               <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-[#7A1C2E]">
@@ -923,24 +990,38 @@ export default function AdminSettingsModal({
               <div className="pt-3 border-t border-[#E6DFD5] flex flex-col gap-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-[#171412]">
-                    {publishedCatalog?.published
-                      ? `Catálogo publicado: «${publishedCatalog.sourceListName}» (${publishedCatalog.itemCount} productos)`
+                    {activeCatalog?.published
+                      ? `Catálogo publicado: «${activeCatalog.sourceListName}» (${activeCatalog.itemCount} productos)`
                       : "Catálogo público aún sin listado publicado"}
                   </span>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onOpenPublishCatalog();
-                    }}
-                    className="text-xs font-semibold text-[#7A1C2E] hover:underline inline-flex items-center gap-1"
-                  >
-                    <Store className="w-3.5 h-3.5" />
-                    <span>
-                      {publishedCatalog?.published ? "Cambiar listado" : "Publicar ahora"}
-                    </span>
-                  </button>
+                  <div className="flex items-center gap-3">
+                    {onOpenCatalogDesigner && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenCatalogDesigner();
+                        }}
+                        className="text-xs font-semibold text-[#171412] hover:underline"
+                      >
+                        Personalizar página
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenPublishCatalog(activeCatalog?.catalogId);
+                      }}
+                      className="text-xs font-semibold text-[#7A1C2E] hover:underline inline-flex items-center gap-1"
+                    >
+                      <Store className="w-3.5 h-3.5" />
+                      <span>
+                        {activeCatalog?.published ? "Cambiar listado" : "Publicar ahora"}
+                      </span>
+                    </button>
+                  </div>
                 </div>
 
                 <p className="text-[11px] text-[#6E655F] font-mono truncate">

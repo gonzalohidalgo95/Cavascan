@@ -1,6 +1,8 @@
 import {
   collection,
   doc,
+  limit,
+  orderBy,
   query,
   serverTimestamp,
   updateDoc,
@@ -36,8 +38,8 @@ import {
   db,
   handleFirestoreError,
   OperationType,
+  subscribeIndexedQueryWithFallback,
   subscribeResilientDoc,
-  subscribeResilientQuery,
 } from "./firebase";
 import {
   clampAmount,
@@ -572,12 +574,21 @@ function docToArcaInvoice(docId: string, data: Record<string, unknown>): ArcaInv
 export function subscribeUserArcaInvoices(
   ownerUid: string,
   onData: (invoices: ArcaInvoiceRecord[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 200
 ): Unsubscribe {
   const path = "arcaInvoices";
-  const q = query(collection(db, path), where("ownerId", "==", ownerUid));
-  return subscribeResilientQuery(
-    q,
+  const safeLimit = Math.max(20, Math.min(1000, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, path),
+    where("ownerId", "==", ownerUid),
+    orderBy("createdAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, path), where("ownerId", "==", ownerUid));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const items = snapshot.docs.map((d) =>
         docToArcaInvoice(d.id, d.data() as Record<string, unknown>)
@@ -1004,12 +1015,21 @@ export async function commitArcaCreditNoteWithStockReturn(
 export function subscribeUserArcaCashShifts(
   uid: string,
   onData: (shifts: CashShift[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 100
 ): Unsubscribe {
   const path = "arcaCashShifts";
-  const q = query(collection(db, path), where("ownerId", "==", uid));
-  return subscribeResilientQuery(
-    q,
+  const safeLimit = Math.max(10, Math.min(500, Math.round(maxItems)));
+  const indexedQ = query(
+    collection(db, path),
+    where("ownerId", "==", uid),
+    orderBy("openedAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, path), where("ownerId", "==", uid));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snapshot) => {
       const items = snapshot.docs.map((d) =>
         docToCashShift(d.id, d.data() as Record<string, unknown>)

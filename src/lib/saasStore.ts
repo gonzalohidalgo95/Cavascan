@@ -4,6 +4,8 @@ import {
   doc,
   getDoc,
   getDocFromServer,
+  limit,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -19,6 +21,7 @@ import {
   isFirestoreOfflineError,
   isFirestoreQuotaError,
   OperationType,
+  subscribeIndexedQueryWithFallback,
   subscribeResilientDoc,
   subscribeResilientQuery,
 } from "./firebase";
@@ -160,6 +163,12 @@ export async function loadCachedSaasTenantAsync(
   return null;
 }
 
+export function normalizeSaasTenantStatus(rawStatus: unknown): SaasTenantStatus {
+  if (rawStatus === "active") return "active";
+  if (rawStatus === "suspended") return "suspended";
+  return "pending";
+}
+
 function docToSaasTenant(id: string, data: Record<string, unknown>): SaasTenant {
   const planIdRaw = data.planId;
   const planId: SaasPlanId =
@@ -170,12 +179,7 @@ function docToSaasTenant(id: string, data: Record<string, unknown>): SaasTenant 
       ? planIdRaw
       : "trial";
 
-  const status: SaasTenantStatus =
-    data.status === "suspended"
-      ? "suspended"
-      : data.status === "pending"
-        ? "pending"
-        : "active";
+  const status = normalizeSaasTenantStatus(data.status);
 
   const defaultMod = status === "active";
   const modRaw = (data.modules as Record<string, unknown> | undefined) ?? {};
@@ -494,6 +498,31 @@ export async function ensureSaasTenantForOwner(
     const snap = await getDoc(ref);
     if (snap.exists()) {
       const parsed = docToSaasTenant(snap.id, snap.data() as Record<string, unknown>);
+      if (superAdmin && parsed.status !== "active") {
+        await updateDoc(ref, {
+          planId: preset.planId,
+          status: "active",
+          modules: preset.modules,
+          limite_productos: preset.limite_productos,
+          limite_ventas_mes: preset.limite_ventas_mes,
+          limite_empleados: preset.limite_empleados,
+          limite_escaneos_mes: preset.limite_escaneos_mes,
+          updatedAt: serverTimestamp(),
+        });
+        const activated: SaasTenant = {
+          ...parsed,
+          planId: preset.planId,
+          status: "active",
+          modules: preset.modules,
+          limite_productos: preset.limite_productos,
+          limite_ventas_mes: preset.limite_ventas_mes,
+          limite_empleados: preset.limite_empleados,
+          limite_escaneos_mes: preset.limite_escaneos_mes,
+          updatedAt: nowIso,
+        };
+        saveCachedSaasTenant(safeUid, activated);
+        return activated;
+      }
       saveCachedSaasTenant(safeUid, parsed);
       return parsed;
     }
@@ -624,7 +653,7 @@ export function subscribeTenantEntitlement(
     doc(db, "saasTenants", safeUid),
     (snap) => {
       if (!snap.exists()) {
-        onData(loadCachedSaasTenant(safeUid));
+        onData(snap.metadata.fromCache ? loadCachedSaasTenant(safeUid) : null);
         return;
       }
       const parsed = docToSaasTenant(snap.id, snap.data() as Record<string, unknown>);
@@ -646,10 +675,19 @@ export function subscribeTenantEntitlement(
 
 export function subscribeAllSaasTenants(
   onData: (tenants: SaasTenant[]) => void,
-  onError: (err: unknown) => void
+  onError: (err: unknown) => void,
+  maxItems = 150
 ): () => void {
-  return subscribeResilientQuery(
+  const safeLimit = Math.max(20, Math.min(500, Math.round(maxItems)));
+  const indexedQ = query(
     collection(db, "saasTenants"),
+    orderBy("updatedAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, "saasTenants"), limit(safeLimit));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snap) => {
       const items = snap.docs
         .map((d) => docToSaasTenant(d.id, d.data() as Record<string, unknown>))
@@ -665,10 +703,19 @@ export function subscribeAllSaasTenants(
 
 export function subscribePlanRequests(
   onData: (requests: PlanRequest[]) => void,
-  onError: (err: unknown) => void
+  onError: (err: unknown) => void,
+  maxItems = 150
 ): () => void {
-  return subscribeResilientQuery(
+  const safeLimit = Math.max(20, Math.min(500, Math.round(maxItems)));
+  const indexedQ = query(
     collection(db, "planRequests"),
+    orderBy("createdAt", "desc"),
+    limit(safeLimit)
+  );
+  const fallbackQ = query(collection(db, "planRequests"), limit(safeLimit));
+  return subscribeIndexedQueryWithFallback(
+    indexedQ,
+    fallbackQ,
     (snap) => {
       const items = snap.docs
         .map((d) => docToPlanRequest(d.id, d.data() as Record<string, unknown>))

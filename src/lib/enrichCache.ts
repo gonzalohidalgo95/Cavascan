@@ -394,7 +394,7 @@ export async function fetchEnrichWithCache(
 
   const data = (await res.json()) as Partial<EnrichApiResponse> & { error?: string };
   if (!res.ok) {
-    throw new Error(data.error || "Error al consultar vinotecas online.");
+    throw new Error(data.error || "Error al consultar referencias online.");
   }
 
   const normalizedResponse: EnrichApiResponse = {
